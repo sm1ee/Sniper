@@ -26,7 +26,7 @@ function fixture(name = 'Original name') {
     return { innerHTML: '', textContent: '', disabled: false, listeners: {}, querySelectorAll: () => [],
       classList: { toggle: (key, on) => on ? classes.add(key) : classes.delete(key), contains: key => classes.has(key),
         add: key => classes.add(key), remove: (...keys) => keys.forEach(key => classes.delete(key)) },
-      addEventListener(type, callback) { this.listeners[type] = callback; } };
+      replaceChildren() {}, addEventListener(type, callback) { this.listeners[type] = callback; } };
   };
   const document = { activeElement: null, body: {}, getElementById: id => nodes.get(id) || nodes.set(id, node()).get(id) };
   const input = node(); let inputValue = '';
@@ -96,7 +96,7 @@ function fixture(name = 'Original name') {
     const binding = appSource.match(new RegExp(`  onClickWithProgress\\(document\\.getElementById\\("${id}"\\), \\(\\) =>\\n    ${handler}\\(\\)\\.catch\\(handleSequenceActionError\\)\\);`));
     assert.ok(binding); vm.runInContext(binding[0], c);
   }
-  vm.runInContext(appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(\) => \{[^]*?\n  \}\);/)[0], c);
+  vm.runInContext(appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(event\) => \{[^]*?\n  \}\);/)[0], c);
   c.renderSequencePanel();
   return { c, state, document, input, list, container, requests, saves, creates, runs, errors, notices, remote,
     savePromises, newPromises, runPromises, selections, card: () => cards[0],
@@ -135,6 +135,8 @@ test('field is labelled, static outside step markup, unconstrained, and scoped t
   assert.match(css, /\.sequence-editor-heading h2 \{[^]*?text-overflow: ellipsis;/);
   const list = css.match(/\.sequence-shell \.seq-select \{([^]*?)\}/)[1];
   assert.match(list, /overflow-wrap: anywhere/); assert.doesNotMatch(list, /ellipsis|nowrap|overflow: hidden/);
+  // One is named after its first request: a path of 9,000 characters filled the list.
+  assert.match(css, /\.sequence-list-card \.seq-select \{\s*overflow: hidden;\s*text-overflow: ellipsis;\s*white-space: nowrap;/);
 });
 
 test('no selection hides/disables the field and ignores input/change', () => {

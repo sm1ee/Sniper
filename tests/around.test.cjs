@@ -5,6 +5,8 @@ const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 require("../web/at-once.js");
 const { finding, fits, open, wayLine } = require("../web/around.js");
+require("../web/other-site.js");
+const checkToken = require("../web/check-token.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -44,16 +46,20 @@ class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
   append(...nodes) { this.children.push(...nodes); }
-  replaceChildren(...nodes) { this.children = nodes; }
+  // What leaves the page loses the focus, also when it comes back at once.
+  replaceChildren(...nodes) {
+    if (this.children.includes(Node.focused)) Node.focused = null;
+    this.children = nodes;
+  }
   setAttribute() {}
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
   all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
 }
 
-async function dialog(answer, preview = () => plan) {
+async function dialog(answer, preview = () => plan, show = open) {
   const it = { asked: [], opened: [], found: [], runs: [], ids: 0, closes: 0 };
-  open({
+  show({
     document: { createElement: (tag) => new Node(tag) }, formatSize,
     sessionId: () => "s1",
     newId: () => `run-${it.ids += 1}`,
@@ -130,12 +136,22 @@ test("nothing is offered where nothing got through, and an error is said", async
   assert.equal(it.lines()[1], "0 of at most 50 requests");
 });
 
+test("Check token has the word of its title on the button, as Check inputs has", async () => {
+  const it = await dialog(() => ({ ...plan, says: "Refused without a signature." }), () => plan, checkToken.open);
+  assert.deepEqual(it.buttons(), ["Cancel", "Check"]);
+  const run = it.submit();
+  assert.deepEqual(it.buttons(), ["Stop", "Check"]);
+  await run;
+  assert.deepEqual(it.buttons(), ["Check again", "Close"]);
+});
+
 test("Stop asks for what got through by then, and the window shows it", async () => {
   let done;
   const it = await dialog(() => new Promise((answer) => { done = answer; }));
   const says = "Stopped after 43 requests. 2 got through.";
   it.stopped = () => done({ ...found, says });
   await it.submit();
+  assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
   it.button("Stop").listeners.click();
   await settle();
   assert.deepEqual(it.runs, [["POST", `/api/access/runs/${it.run}`]]);
@@ -147,7 +163,7 @@ test("the menu has it for the row it is opened on", () => {
   const hidden = [];
   const rows = { r1: { method: "GET", status: 403 }, r2: { method: "GET", status: 200 } };
   const { openContextMenu } = loadFunctions(["openContextMenu"], {
-    SniperAround: { fits }, SniperInputs: { guesses: () => false }, getHistoryItem: (id) => rows[id] || null, currentSessionId: () => "s1",
+    SniperAround: { fits }, SniperOtherSite: { fits: () => false }, SniperCheckToken: { fits: () => false }, SniperInputs: { guesses: () => false }, getHistoryItem: (id) => rows[id] || null, currentSessionId: () => "s1",
     createTransactionRecordMenuTarget() {}, renderContextMenuNotes() {}, loadUserNote() {}, positionContextMenu() {},
     contextMenuTargetId: null, contextMenuSessionId: null, contextMenuRecordTarget: null, contextMenuAnchor: null,
     els: {

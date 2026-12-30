@@ -28,6 +28,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -37,6 +38,7 @@ sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
@@ -175,7 +177,7 @@ with `--async`). Do not send it again for that.
 
 ## Findings and the event log
 
-The `findings` and `event-log` commands but `findings retest`, `check-inputs`,
+The `findings` and `event-log` commands but `findings add`, `retest`, `check-inputs`,
 `guess-parameters`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
@@ -183,27 +185,50 @@ paging. `findings get` returns evidence as captured, unredacted, so review it
 before you give it to an agent or save it.
 
 `findings report` prints findings in Markdown, as **Copy report** in
-[Findings](http-debugging.md#findings-in-the-history) copies them. The values that
-sign in are replaced with `[hidden]`, and so are the secrets that were found.
+[Findings](http-debugging.md#findings-in-the-history) copies them. Values whose name says
+that they sign in are replaced with `[hidden]`, and the body of a file, a secret or an
+error is left out.
+
+`findings add` writes a finding of your own for a captured request, as **Add finding…**
+in the menu of a request does. `--control` names a captured request where the bug must
+not show, and each `--shows` a part of the response that tells the two apart:
+
+```bash
+sniper-cli findings add --record 14 --title 'Any order can be read' --severity high \
+  --detail 'Another account gets the order.' --control 12 \
+  --shows '{"status":200}' --shows '{"text":"\"owner\":\"bob\""}' --yes
+```
+
+`text` is a text of the body, and `{"header":{"name":"Location","value":"…"}}` one of a
+header. It sends nothing. Findings lists it under **You**, or under **Agent** where an
+agent drives `sniper-cli`.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,
-and `says` the same in words. It works for a finding the agent wrote with a
+and `says` the same in words. `sent` counts all the requests that went out, and
+`--dry-run` says how many can. It works for a finding with a
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
 
-`findings check-inputs --request <id or number>` is **Check inputs…** in the
-[menu of a request](http-debugging.md#checking-the-values-of-a-request). `says` is the
-result, and each of `values` has `came`: `reacts`, with the `finding` it wrote,
-`nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
-While OAST is on, a value that can be an address goes out with one at the OAST server
-too. `addresses` names those values and the server, also with `--dry-run`, or says why
-none went out.
+The checks in the menu of a request have commands too. The links say what each one sends
+and what its results mean. Where an answer has `says`, that is the result in words, and
+`finding` is one that the check wrote:
 
-`findings guess-parameters --request <id or number>` is **Guess parameters…** in the
-[same menu](http-debugging.md#guessing-parameters), for a GET or HEAD. `--in headers`
-guesses headers. `values` has the names that did something, and `came` is `changes`,
-`comes_back` or `unclear`. `finding` is the one that lists them.
+- [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request) needs
+  `--can-change` for a request that can change data, such as a POST. Each of `values` has
+  `came`: `reacts`, `nothing` or `unclear`. `tries` and `addresses` say what else goes out,
+  what a password in it risks and what is not tried.
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values` has the
+  names that did something, and `came` is `changes`, `comes_back` or `unclear`.
+- [`access check`](http-debugging.md#checking-who-else-gets-the-same) and
+  [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run` counts what
+  they send.
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) and
+  [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` is `found`,
+  `not_found` or `unclear`, and `shown_by` the request that shows it.
+- [`access change --as-another-site`](http-debugging.md#as-another-site) has no `says` and
+  writes no finding. `goes` of `--dry-run` says how the write goes and what stays behind,
+  and `went` how it went. `verdict` is `sent`, and `why` and `changes` say what came of it.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.

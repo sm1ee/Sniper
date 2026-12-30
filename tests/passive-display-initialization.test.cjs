@@ -745,12 +745,12 @@ test("a conflicting theme save preserves the other window's font and shows it", 
 
 test("a save refused for another window's leaves this window's search, filters and columns alone", async () => {
   const f = fixture();
-  await f.ready(windowSettings(7));
+  await f.ready(windowSettings(7, { search_session_id: "s-1" }));
   f.state.query = "login";
   f.context.uiSettingsDirty = true;
   const saving = f.context.persistUiSettings();
   f.respond(1, windowSettings(8, {
-    http_query: "other", http_method: "POST", history_column_widths: { host: 400 }, websocket_query: "chat",
+    http_query: "other", search_session_id: "s-2", http_method: "POST", history_column_widths: { host: 400 }, websocket_query: "chat",
   }));
   await nextTurn();
   assert.equal(f.state.query, "login");
@@ -759,6 +759,7 @@ test("a save refused for another window's leaves this window's search, filters a
   assert.equal(f.state.historyColumnWidths.host, 276);
   assert.equal(f.payload(2).server_revision, 8);
   assert.equal(f.payload(2).http_query, "login");
+  assert.equal(f.payload(2).search_session_id, "s-1");
   f.succeed(2, 9);
   await saving;
   f.runTimers();

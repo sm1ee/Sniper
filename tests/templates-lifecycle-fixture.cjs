@@ -27,7 +27,7 @@ async function fixture() {
   let session = 'session-a', intercept = () => undefined;
   const els = new Map(), requests = [], timers = new Map(), jobs = new Map();
   let timerId = 0;
-  const doc = Object.assign(element(), { createElement: element });
+  const doc = Object.assign(element(), { createElement: (tag) => Object.assign(element(), { tag, focus() { doc.activeElement = this; } }) });
   const root = { ownerDocument: doc, querySelector(selector) { if (!els.has(selector)) els.set(selector, element()); return els.get(selector); } };
   const controller = templates.createController({
     root, getSessionId: () => session, getScopeIncludeCount: () => 1,
@@ -50,7 +50,7 @@ async function fixture() {
   get('ScanTargets').value = 'https://app.example.com'; get('ScanSelection').value = 'on';
   get('ScanRate').value = '10'; get('ScanConcurrency').value = '4'; get('ScanMaxRequests').value = '10000'; get('ScanKeepAll').checked = true;
   controller.setVisible(true); await settle();
-  return { controller, get, requests, jobs, timers,
+  return { controller, doc, get, requests, jobs, timers,
     intercept(fn) { intercept = fn; },
     async session(id) { session = id; await controller.syncSession(); await settle(); },
     runTimers() { const current = [...timers.values()]; timers.clear(); current.forEach((fn) => fn()); },

@@ -19,6 +19,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -28,6 +29,7 @@ sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
@@ -110,15 +112,29 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findingsとイベントログ
 
-`findings` と `event-log` コマンドは、`findings retest`、`check-inputs`、`guess-parameters`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
+`findings` と `event-log` コマンドは、`findings add`、`retest`、`check-inputs`、`guess-parameters`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
 
-`findings report` は検出結果をMarkdownで出力します。内容は [Findings](http-debugging.md#findings-in-the-history) の **Copy report** と同じです。サインインに使う値と、見つかったシークレットは `[hidden]` に置き換わります。
+`findings report` は検出結果をMarkdownで出力します。内容は [Findings](http-debugging.md#findings-in-the-history) の **Copy report** と同じです。サインインに使うと名前から分かる値は `[hidden]` に置き換わり、ファイル、シークレット、エラーのボディは省かれます。
 
-`findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。対象は、エージェントが [対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きで記録した検出結果です。POSTのようにデータを変える可能性があるリクエストには `--once` が必要で、1回だけ送ります。
+`findings add` は、キャプチャしたリクエストについて、自分で検出結果を書きます。リクエストのメニューの **Add finding…** と同じです。`--control` には、その問題が出ないはずのキャプチャ済みリクエストを指定します。`--shows` には、この2つを見分けられるレスポンスの部分を1つずつ指定します。
 
-`findings check-inputs --request <id or number>` は、[リクエストのメニュー](http-debugging.md#checking-the-values-of-a-request) の **Check inputs…** と同じです。`says` に結果が入り、`values` の各項目には `came` が付きます。値は `reacts`（記録した `finding` 付き）、`nothing`、`unclear` のどれかです。POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。OASTがオンの間は、アドレスになりうる値をOASTサーバーのアドレスに置き換えたものも送ります。`addresses` には、その値の名前とサーバーが入ります（`--dry-run` でも同じ）。送らなかった場合は、その理由が入ります。
+```bash
+sniper-cli findings add --record 14 --title 'Any order can be read' --severity high \
+  --detail 'Another account gets the order.' --control 12 \
+  --shows '{"status":200}' --shows '{"text":"\"owner\":\"bob\""}' --yes
+```
 
-`findings guess-parameters --request <id or number>` は、[同じメニュー](http-debugging.md#guessing-parameters) の **Guess parameters…** と同じです。対象はGETとHEADです。`--in headers` を付けると、ヘッダーを推測します。`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。`finding` は、それらの名前をまとめた検出結果です。
+`text` はボディ内のテキスト、`{"header":{"name":"Location","value":"…"}}` はヘッダー内のテキストです。何も送信しません。Findingsでは **You** の下に並びます。エージェントが `sniper-cli` を操作している場合は、**Agent** の下に並びます。
+
+`findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。`sent` は送ったリクエストの総数です。`--dry-run` を付けると、送信する最大件数が分かります。対象は、[対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きの検出結果です。POSTのようにデータを変える可能性があるリクエストには `--once` が必要で、1回だけ送ります。
+
+リクエストのメニューにある検査には、コマンドもあります。それぞれが何を送るかと、結果の意味は、リンク先を参照してください。出力に `says` があれば、それが結果を文で表したものです。`finding` は、その検査が記録した検出結果です。
+
+- [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。`values` の各項目に付く `came` は、`reacts`、`nothing`、`unclear` のどれかです。`tries` と `addresses` には、ほかに何を送るか、リクエスト内のパスワードにどのような危険があるか、何を試さないかが入ります。
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。
+- [`access check`](http-debugging.md#checking-who-else-gets-the-same) と [`access around`](http-debugging.md#trying-ways-around-a-403)：`--dry-run` は、送信する件数を示します。
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) と [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` は `found`、`not_found`、`unclear` のどれかで、`shown_by` はそれを示すリクエストです。
+- [`access change --as-another-site`](http-debugging.md#as-another-site)：`says` はなく、検出結果も記録しません。`--dry-run` の `goes` は書き込みの送り方と外すものを、`went` は実際の送り方を示します。`verdict` は `sent` で、結果は `why` と `changes` に入ります。
 
 `findings hide` は、検出結果を一覧と件数から外します。再スキャンしても戻りません。`findings list --hidden` で非表示のものを一覧し、`findings unhide` で1件ずつ戻します。
 

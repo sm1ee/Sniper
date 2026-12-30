@@ -54,7 +54,7 @@ test("a WebSocket Replay frame shows its JSON as it was sent", () => {
   const els = { wsFrameDetail: {}, wsReplayFrameResizer: {}, wsFrameDetailPath: {}, wsFrameDetailTitle: {}, wsFrameDetailView: {} };
   const show = (body, more = {}) => {
     const frame = { index: 0, direction: "server_to_client", kind: "text", body, body_size: body.length, ...more };
-    loadFunctions(["renderWsFrameDetail", "decodeWsFrameBody", "prettyJsonText"], {
+    loadFunctions(["renderWsFrameDetail", "prettyJsonText"], {
       els,
       getActiveReplayTab: () => ({ type: "websocket", wsSelectedFrameIndex: 0 }),
       getWsReplayFrames: () => [frame],

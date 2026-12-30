@@ -62,7 +62,7 @@ fn is_identity_provider(record: &TransactionRecord, link: &Url) -> bool {
     link.query_pairs().any(issued)
         || (record.host.split('.').next()).is_some_and(|it| {
             matches!(
-                it,
+                &*it.to_ascii_lowercase(),
                 "accounts" | "auth" | "id" | "identity" | "idp" | "login" | "signin" | "sso"
             )
         })
@@ -270,6 +270,14 @@ mod tests {
                 "idp.example.org",
                 "/logo.svg".to_string(),
                 "https://shop.example.com/callback?code=4a7d1ed414474e40&state=1&iss=https%3A%2F%2Fidp.example.org",
+                NOTHING,
+                None,
+            ),
+            (
+                "as its host is called, with a port and in capitals",
+                "LOGIN.example.org:443",
+                "/logo.svg".to_string(),
+                back,
                 NOTHING,
                 None,
             ),

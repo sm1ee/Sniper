@@ -307,6 +307,34 @@ test("the list has the focus after a button of the empty list was pressed", () =
   }
 });
 
+// By keys the button was 36 presses of Tab from the search.
+test("Enter in the search looks in the bodies once hosts, paths and headers have nothing", () => {
+  const source = readFileSync(join(__dirname, "../web/app.js"), "utf8").replaceAll("\r\n", "\n");
+  const start = source.indexOf('  els.searchInput.addEventListener("keydown"');
+  const handler = source.slice(start, source.indexOf("\n  });\n", start) + 7);
+  const press = ({ typed = "kettle", offered = true, loading = false, drawnFor = "kettle", key = {} } = {}) => {
+    const did = [];
+    let listener;
+    const state = { query: "kettle", historyPaging: { loading, querySignature: drawnFor } };
+    new Function("els", "state", "withButtonProgress", "searchHistoryBodies", "isCurrentHistoryQuerySignature", "scheduleRefresh", "handleWorkspaceActionError",
+      "clearTimeout", "scheduleUiSettingsSave", "clearHttpHistorySelectionPreview", `let _searchDebounce;${handler}`)(
+      { searchInput: { value: typed, addEventListener: (_, added) => { listener = added; } }, historyTableBody: { querySelector: () => (offered ? {} : null) } },
+      state, (_, work) => Promise.resolve(work()), () => did.push("bodies"), (signature) => signature === state.query, () => did.push("list"), assert.fail,
+      () => {}, () => {}, () => {},
+    );
+    listener({ key: "Enter", preventDefault() {}, ...key });
+    return did;
+  };
+  assert.deepEqual(press(), ["bodies"]);
+  assert.deepEqual(press({ offered: false }), ["list"]);
+  // What stands there is of the text before.
+  assert.deepEqual(press({ typed: "kettles" }), ["list"]);
+  assert.deepEqual(press({ drawnFor: "kettl" }), ["list"]);
+  assert.deepEqual(press({ loading: true }), ["list"]);
+  assert.deepEqual(press({ key: { keyCode: 229 } }), ["list"], "it ends a composition");
+  assert.deepEqual(press({ key: { key: "a" } }), []);
+});
+
 test("a search of the bodies that finds nothing says what it looked at", async () => {
   for (const [complete, message] of [
     [true, "Not found in hosts, paths, headers and bodies."],

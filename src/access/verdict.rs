@@ -132,7 +132,8 @@ fn compared(
     let this = compare(other.into(), owner.into());
     let many = |why: &Stopped| *why != Stopped::ManyChanges;
     if let Some(why) = own.stopped.or(this.stopped.filter(many)) {
-        return (Unclear, Some(why.sentence()));
+        // Who shows it puts the full stop, as behind each other reason.
+        return (Unclear, Some(why.sentence().trim_end_matches('.')));
     }
     let by_itself: Option<Vec<_>> = in_body(&own).map(|change| change.range.clone()).collect();
     let Some(mut by_itself) = by_itself else {
@@ -905,7 +906,8 @@ mod tests {
         ] {
             let (verdict, why) = judge(of[0], of[1], of[2], false);
             assert_eq!(verdict, Verdict::Unclear);
-            assert!(why.unwrap().contains("beginning of a body"));
+            let why = why.unwrap();
+            assert!(why.contains("beginning of a body") && !why.ends_with('.'));
         }
     }
 }

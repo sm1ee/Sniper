@@ -290,6 +290,22 @@ test("the selected card's own gold arrows flow toward their targets, and only wh
   assert.doesNotMatch(css.replace(motion, ''), /\.service-map-edge\.selected[^{]*\{[^}]*animation/, 'no animation outside the motion-allowed block');
 });
 
+test('the arrows stand still while another window is in front', async () => {
+  const listeners = {};
+  const other = vm.createContext({ URL, URLSearchParams, AbortController, console, getComputedStyle: context.getComputedStyle, ResizeObserver: context.ResizeObserver, addEventListener: (type, call) => { listeners[type] = call; } });
+  vm.runInContext(source, other);
+  const f = fixture({}, other.SniperServiceMap);
+  await f.load(snapshot(relatedOrigins()));
+  const isBehind = () => f.els.canvas.classList.contains('is-behind');
+  assert.equal(isBehind(), false);
+  listeners.blur?.({ type: 'blur' });
+  assert.equal(isBehind(), true);
+  listeners.focus?.({ type: 'focus' });
+  assert.equal(isBehind(), false);
+  const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
+  assert.match(css, /\.service-map-canvas\.is-behind \.service-map-edge\.selected \{ animation-play-state: paused; \}/);
+});
+
 test('ctrl+wheel and WebKit pinch gestures zoom around the fingers; a plain wheel only scrolls', async () => {
   const f = fixture();
   await f.load(snapshot(unrelated.map(id => origin(id))));

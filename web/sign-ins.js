@@ -15,7 +15,7 @@
   }
 
   function createController(app) {
-    const [menu, divider, line, text, button, title] = ["Menu", "Divider", "Line", "Text", "Update", "Name"]
+    const [menu, part, line, text, button, title] = ["Menu", "Part", "Line", "Text", "Update", "Name"]
       .map((part) => app.document.getElementById("replaySignIn" + part));
     // By tab: the response `of` which the line is, the `name` and `host` that
     // look signed out, and what it `said` instead, of the request's `text`.
@@ -42,11 +42,13 @@
 
     async function save(at, id, session) {
       try {
-        const request = await carriedBy(id, session);
-        if (!request.signs_in) throw new Error(NOTHING_TO_SAVE);
+        const { signs_in, owner } = await carriedBy(id, session);
+        if (!signs_in) throw new Error(NOTHING_TO_SAVE);
         const own = (await call("/api/sign-ins")).filter((it) => it.session_id === session);
         own.sort((a, b) => Date.parse(b.saved_at) - Date.parse(a.saved_at));
-        app.askName(at, own[0]?.name || "", (name) =>
+        // Under another's name it would take the place of that account.
+        const offered = owner ? own.find((it) => it.name === owner) : own[0];
+        app.askName(at, offered?.name || "", (name) =>
           tell(call("/api/sign-ins", { session_id: session, request: id, name }), `Saved ${name}`));
       } catch (error) {
         app.fail(error);
@@ -73,12 +75,7 @@
       node.type = "button";
       node.className = "context-menu-item";
       node.textContent = label;
-      if (mark) {
-        const shown = app.document.createElement("span");
-        shown.className = "context-menu-shortcut";
-        shown.textContent = "✓";
-        node.append(shown);
-      }
+      if (mark !== undefined) node.setAttribute("aria-checked", String(mark));
       node.addEventListener("click", press);
       return node;
     }
@@ -88,14 +85,10 @@
       const mine = ++drawn;
       // Hex has no undo, and what was typed before it could not come back.
       const hex = app.isHex();
-      for (const part of [menu, divider]) part.classList.toggle("hidden", hex);
+      part.classList.toggle("hidden", hex);
       if (hex) return menu.replaceChildren();
       const show = (names, carries, any) => {
-        const label = app.document.createElement("span");
-        label.className = "context-menu-label";
-        label.textContent = "Sign in as";
-        menu.replaceChildren(label,
-          ...names.map((name) => item(name, () => tell(signIn(tab, name)), name === carries)),
+        menu.replaceChildren(...names.map((name) => item(name, () => tell(signIn(tab, name)), name === carries)),
           item("Signed out", () => tell(signIn(tab, null))),
           ...(any ? [item("Rename or remove…", () => tell(change(at)))] : []));
       };
@@ -183,6 +176,16 @@
     }
     const nameOf = (tab) => nameFor(app.draft(tab));
 
+    // The rows of a menu for a handshake. A WebSocket tab has headers and no text
+    // of a request, so `change` gets those.
+    async function handshakeRows(request, change) {
+      const { names, carries } = await call("/api/sign-ins/for", { request });
+      const pick = (name) => () => tell(
+        call("/api/sign-ins/put", { request, name }).then((changed) => change(changed.request.headers)));
+      return [...names.map((name) => ({ label: name, on: name === carries, pick: pick(name) })),
+        { label: "Signed out", pick: pick(null) }];
+    }
+
     // Typing asks once, when it pauses. Another tab is named at once.
     function showName() {
       const mine = ++asked, tab = app.tab(), isSame = tab === named;
@@ -196,7 +199,7 @@
       }, isSame ? 300 : 0);
     }
 
-    return { drawMenu, nameFor, nameOf, save, signIn, sync };
+    return { drawMenu, handshakeRows, nameFor, nameOf, save, signIn, sync };
   }
 
   const api = { ago, createController };

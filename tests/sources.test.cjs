@@ -65,9 +65,10 @@ function fixture(t, answers) {
   const before = globalThis.document;
   globalThis.document = { createElement: element };
   t.after(() => { globalThis.document = before; });
-  const f = { shell: element(), asked: [], drawn: 0, waiting: [] };
+  const f = { shell: element(), asked: [], drawn: 0, waiting: [], tabs: {} };
   f.controller = createController({
     shell: f.shell,
+    inTab: (id) => Object.values(f.tabs).flat().includes(id),
     changed: () => { f.drawn += 1; },
     load: (id, name) => {
       f.asked.push(name ? `${id} ${name}` : id);
@@ -75,10 +76,12 @@ function fixture(t, answers) {
       return Promise.resolve().then(() => answers(id, name));
     },
   });
-  f.show = (id) => f.controller.show({ id });
+  f.show = (id, tab) => f.controller.show({ id }, tab);
   const part = (className) => f.shell.all((node) => node.className === className);
-  f.rows = () => part("source-file").map((row) => row.text());
-  f.chosen = () => part("source-file").find((row) => row.attributes["aria-selected"] === "true")?.text();
+  // The name can be in two parts, with nothing between them.
+  const words = ({ children: [name, folder] }) => `${name.children.map((it) => it.text()).join("")} ${folder.text()}`;
+  f.rows = () => part("source-file").map(words);
+  f.chosen = () => part("source-file").filter((row) => row.attributes["aria-selected"] === "true").map(words)[0];
   f.part = (className) => part(className)[0];
   f.input = (type) => f.shell.all((node) => node.tag === "input" && node.attributes.type === type)[0];
   f.key = (key, target = f.part("source-list")) => {
@@ -200,6 +203,36 @@ test("a map of 5,000 files draws the rows in view and can be filtered", async (t
   f.key("ArrowDown", filter);
 });
 
+test("a long name keeps its end, and the title of its row has all of it", async (t) => {
+  const long = "a-screen-of-the-settings-".repeat(12);
+  const names = {
+    [`${long}10.stories.tsx`]: "s-10.stories.tsx",
+    [`${long}11.stories.tsx`]: "s-11.stories.tsx",
+    // All of its hash, which is one of the extensions.
+    [`${long}.3f9a8b7c.js`]: "ngs-.3f9a8b7c.js",
+    "main.3f9a8b7c.js": "main.3f9a8b7c.js",
+    // No more than a narrow list has room for.
+    [`page.${"0123456789abcdef".repeat(3)}.chunk.js`]: "9abcdef.chunk.js",
+    [`${long}Makefile`]: "kefile",
+    [`${long}...`]: "tings-...",
+    [".".repeat(40)]: ".".repeat(16),
+    // The start has to have room in a list of 110 pixels, or these are one name.
+    "login-form.component.spec.ts": "omponent.spec.ts",
+    "summary of today.ts": "\u00a0today.ts",
+    "x🧪34567.tsx": "34567.tsx",
+    "App.tsx": "App.tsx",
+  };
+  const f = fixture(t, answer(Object.keys(names).map((name) => file(`src/${name}`))));
+  f.show("m");
+  await settle();
+  const rows = f.shell.all((node) => node.className === "source-file");
+  const parts = rows.map(({ children: [name] }) => name.children.map((part) => part.textContent));
+  assert.deepEqual(parts.map((all) => all.at(-1)), Object.values(names));
+  assert.deepEqual(parts.map((all) => all.join("").replaceAll("\u00a0", " ")), Object.keys(names), "nothing is lost");
+  assert.equal(rows[0].attributes.title, `webpack://shop/./src/${long}10.stories.tsx`);
+  assert.equal(rows[0].attributes["aria-label"], `src/${long}10.stories.tsx`, "a reader says it whole");
+});
+
 test("the pane says why there are no files, and what is missing", async (t) => {
   const failed = fixture(t, () => { throw new Error("The session is not there."); });
   failed.show("m");
@@ -288,6 +321,132 @@ test("another view takes the list away, and it comes back as it was", async (t) 
   assert.equal(f.chosen(), "orders.ts src/api");
 });
 
+test("a response that is in a tab opens at the file that was chosen last", async (t) => {
+  const many = Array.from({ length: 20 }, (_, at) => file(`src/f${at}.ts`));
+  const f = fixture(t, answer([...many, file("node_modules/a.js", true)]));
+  const go = async (id, tab) => { f.show(id, tab); await settle(); };
+  f.tabs = { one: ["a", "b"], two: ["c"], copy: ["a"] };
+  await go("a", "one");
+  f.click(5);
+  const filter = f.input("search");
+  filter.value = "f1";
+  filter.listeners.input();
+  await go("c", "two");
+  assert.equal(filter.value, "", "it is of the other tab");
+  assert.equal(f.chosen(), "f0.ts src");
+  f.click(7);
+  await go("a", "one");
+  assert.deepEqual([f.chosen(), f.controller.file().name, filter.value], ["f5.ts src", "src/f5.ts", ""]);
+  filter.value = "f1";
+  await go("a", "copy");
+  assert.deepEqual([f.chosen(), filter.value], ["f5.ts src", ""], "a copy of the tab has the same response");
+  // An earlier send of the same tab.
+  await go("b", "one");
+  assert.equal(f.chosen(), "f0.ts src");
+  await go("c", "two");
+  assert.equal(f.chosen(), "f7.ts src");
+  // It is behind the switch now.
+  const libraries = f.input("checkbox");
+  libraries.checked = true;
+  libraries.listeners.change();
+  f.key("End");
+  assert.equal(f.chosen(), "a.js node_modules");
+  await go("a", "one");
+  libraries.checked = false;
+  libraries.listeners.change();
+  await go("c", "two");
+  assert.equal(f.chosen(), "f0.ts src");
+  // The tab is closed, or a row of HTTP is left, which is in none.
+  f.click(7);
+  f.tabs = { one: ["a"] };
+  await go("a", "one");
+  await go("c", "two");
+  assert.equal(f.chosen(), "f0.ts src");
+});
+
+test("Replay's tabs say which responses they have still", () => {
+  let given;
+  const [a, b, c] = ["a", "b", "c"].map((id) => ({ id }));
+  const app = loadFunctions(["replaySources"], {
+    _replaySources: null, renderReplayViewContent() {}, els: { replayResponseCM: { closest: () => null } },
+    state: { replayTabs: [{ type: "websocket" }, { responseRecord: a, historyEntries: [{ responseRecord: b }, { responseRecord: null }] }] },
+    SniperSources: { createController: (options) => { given = options; return given; } },
+  });
+  app.replaySources();
+  assert.deepEqual([a, b, c].map(({ id }) => given.inTab(id)), [true, true, false]);
+});
+
+test("Replay's response has the same list, only where the answer has a source map", () => {
+  const map = { id: "map", path: "/a.js.map", response: { headers: [], body_preview: '{"sourcesContent":["let a"]}' } };
+  const page = { id: "page", path: "/", response: { headers: [], body_preview: "<p>hello</p>" } };
+  const tab = { id: "t", responseRecord: map }, made = [], lists = [];
+  const files = {
+    show(record) { lists.push(record.id); return this.now; }, hide() { lists.push("hidden"); }, now: { text: "Loading the files…", name: "" },
+  };
+  class CodeView {
+    constructor(_container, options) { made.push(options.sourceName ?? "message"); }
+    setContent(text) { this.text = text; }
+    applySearch() { return {}; }
+    destroy() {}
+  }
+  const c = loadFunctions(["renderReplayResponseView", "shownResponseView", "responseRenders"], {
+    state: { replayMessageViews: { response: "sources" } }, els: { replayResponseCM: { closest: () => null } }, getActiveReplayTab: () => tab,
+    SniperCodeView: CodeView, _replayResponseCMView: null, _replayResponseCMMode: null, syncReplayResponsePreview() {},
+    SniperSources: { hasSources, createController: () => files },
+  });
+  c.renderReplayResponseView("the map");
+  assert.equal(c._replayResponseCMView.text, "Loading the files…");
+  files.now = { text: "let a", name: "src/a.ts" };
+  c.renderReplayResponseView("the map");
+  assert.equal(c._replayResponseCMView.text, "let a");
+  files.now = { text: "let b", name: "src/b.ts" };
+  c.renderReplayResponseView("the map");
+  assert.deepEqual(made, ["", "src/a.ts", "src/b.ts"], "each file has an editor of its own, with its colours");
+  tab.responseRecord = page;
+  c.renderReplayResponseView("the page");
+  assert.equal(c._replayResponseCMView.text, "the page");
+  tab.responseRecord = null;
+  c.renderReplayResponseView("Cancelled.");
+  assert.equal(c._replayResponseCMView.text, "Cancelled.");
+  assert.deepEqual(lists, ["map", "map", "map", "hidden", "hidden"]);
+  assert.deepEqual(made.slice(3), ["message"]);
+});
+
+test("Replay has the tab Sources for an answer with a source map, and Pretty for the next one", () => {
+  const tabs = ["pretty", "raw", "sources"].map((replayView) => {
+    const names = new Set();
+    return { dataset: { replayTarget: "response", replayView }, hidden: false, names, classList: { toggle: (name, on) => (on ? names.add(name) : names.delete(name)) } };
+  });
+  const tab = { responseRecord: { path: "/a.js.map", response: { body_preview: '{"sourcesContent":["let a"]}' } } };
+  const c = loadFunctions(["renderReplayViewTabs", "shownResponseView", "responseRenders"], {
+    state: { replayMessageViews: { request: "pretty", response: "sources" } }, document: { querySelectorAll: () => tabs }, getActiveReplayTab: () => tab, SniperSources: { hasSources },
+  });
+  const shown = () => { c.renderReplayViewTabs(); return tabs.filter((it) => !it.hidden).map((it) => it.dataset.replayView + (it.names.has("active") ? "*" : "")); };
+  assert.deepEqual(shown(), ["pretty", "raw", "sources*"]);
+  tab.responseRecord = { path: "/", response: { body_preview: "<p>hello</p>" } };
+  assert.deepEqual(shown(), ["pretty*", "raw"]);
+  tab.responseRecord = null;
+  assert.deepEqual(shown(), ["pretty*", "raw"]);
+});
+
+test("a list that is out of sight draws nothing, and two lists have no id in common", async (t) => {
+  const f = fixture(t, answer(shop)), other = fixture(t, answer(shop));
+  f.show("m");
+  other.show("m");
+  await settle();
+  assert.equal(f.drawn, 1);
+  f.hold = true;
+  f.click(1);
+  f.controller.hide();
+  f.waiting.shift()();
+  await settle();
+  assert.equal(f.drawn, 1, "another view, and its search, stay where they are");
+  assert.equal(f.show("m").name, "src/api/client.ts");
+  const ids = (from) => from.shell.all((node) => node.className === "source-file").map((row) => row.id);
+  assert.deepEqual(ids(f).filter((id) => ids(other).includes(id)), []);
+  assert.ok(ids(f).includes(f.part("source-list").attributes["aria-activedescendant"]));
+});
+
 test("the colours of a file go over its lines", () => {
   const colours = (name, lines) => {
     const { read } = fileLanguage(name, {});
@@ -329,9 +488,11 @@ test("a body that the editor cannot take whole shows its start", () => {
   assert.equal(file.text, "0123456789abcde", "Copy file copies all of it");
 });
 
-test("the page has the tab in HTTP's response, hidden, and the script before app.js", () => {
+test("the page has the tab in HTTP's response and in Replay's, hidden, and the script before app.js", () => {
   const html = read("web/index.html");
   const response = html.slice(html.indexOf('id="responseColumn"'), html.indexOf('id="responseViewCM"'));
-  assert.match(response, /data-view="sources"[^>]* hidden>Sources</);
+  const button = /data-view="sources"( title="[^"]*" hidden>Sources<)/.exec(response);
+  assert.ok(button);
+  assert.ok(html.includes(`data-replay-target="response" data-replay-view="sources"${button[1]}`), "in Replay, in the same words");
   assert.ok(html.indexOf('src="/sources.js"') > 0 && html.indexOf('src="/sources.js"') < html.indexOf('src="/app.js"'));
 });

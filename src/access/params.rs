@@ -25,11 +25,15 @@ use super::{
     around::RULE,
     cache::shows_a_cache,
     ended_early,
-    inputs::{is_secret, to_send_again, Answer, Asker, Ended, MOVES},
+    inputs::{
+        can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again, warns, without,
+        Answer, Asker, Ended, Secret, IT_ANSWERS, MOVES,
+    },
     number_of, random_name, session_load_error, wait_for, with_why,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
+    api::agent_token,
     at_once::AtOnceRequest,
     event_log::count_of,
     model::{HeaderRecord, TransactionRecord, PARAMS_NOTE},
@@ -77,8 +81,46 @@ const ROUNDS: usize = 5;
 /// changes with.
 const HOLDS: usize = 8;
 
+/// Names that an app can compare with one of the values of `ON`, by which a value
+/// of its own does nothing.
+const FLAGS: [&str; 32] = [
+    "admin",
+    "all",
+    "beta",
+    "debug",
+    "debug_mode",
+    "details",
+    "dev",
+    "dev_mode",
+    "developer",
+    "draft",
+    "explain",
+    "full",
+    "hidden",
+    "include_deleted",
+    "internal",
+    "isAdmin",
+    "is_admin",
+    "preview",
+    "raw",
+    "sandbox",
+    "show_all",
+    "show_deleted",
+    "show_hidden",
+    "staff",
+    "staging",
+    "superuser",
+    "test",
+    "test_mode",
+    "testing",
+    "trace",
+    "unpublished",
+    "verbose",
+];
+const ON: [&str; 2] = ["1", "true"];
+
 /// Words of names that make some old apps do it, whatever the value is.
-const ACTS: [&str; 48] = [
+pub(super) const ACTS: [&str; 48] = [
     "add",
     "approve",
     "buy",
@@ -151,8 +193,16 @@ static IN_A_ROW: LazyLock<Regex> = LazyLock::new(|| {
     let cut = r"(?:…|\.\.\.|&hellip;|&#8230;)";
     pattern(format!(
         "(?:({STARTS})|{AND}){pair}(?:{AND}{pair})*\
-         (?:(?:{AND}(?:{NAME}{part})?)?{cut}|({AND})({NAME}{part})?)?\
+         (?:(?:{AND}(?:{NAME}(?:{part}|{IS}(?:1|tr?u?)))?)?{cut}|({AND})({NAME}{part})?)?\
          |(?:{STARTS}|{AND})(?:a|aa[0-9a-f]{{0,7}}{part})?{cut}"
+    ))
+});
+/// The flags in an address. `Plan::with` has a name with a value of its own on
+/// each side of them.
+static ON_IN_A_ROW: LazyLock<Regex> = LazyLock::new(|| {
+    let (flags, on) = (FLAGS.join("|"), ON.join("|"));
+    pattern(format!(
+        r"{AND}(?:{flags}|[a-z_]{{2}}[0-9a-f]{{4,}}){IS}(?:{on})\b"
     ))
 });
 /// All others.
@@ -182,7 +232,8 @@ pub(super) fn without_sent(text: &str, sent: &Regex) -> String {
             _ => String::new(),
         }
     };
-    let text = IN_A_ROW.replace_all(text, without);
+    let text = ON_IN_A_ROW.replace_all(text, "");
+    let text = IN_A_ROW.replace_all(&text, without);
     sent.replace_all(&text, "").into_owned()
 }
 
@@ -203,6 +254,10 @@ pub struct GuessParameters {
     pub request: String,
     #[serde(default, rename = "in")]
     pub part: Part,
+    /// The person knows that each request has a password, a PIN or a code, by which an
+    /// account can lock.
+    #[serde(default)]
+    pub can_lock: bool,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -350,8 +405,13 @@ pub(crate) struct Plan {
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
     names: Vec<String>,
-    /// How many of them, from the first, the session has.
+    /// Those of `FLAGS` that no request to it had.
+    flags: Vec<&'static str>,
+    /// How many of the names, from the first, the session has.
     of_the_session: usize,
+    /// What it has that a server counts the wrong ones of, and what it got with that.
+    secrets: Vec<Secret>,
+    captured: Option<Answer>,
     /// The captured answer was one to somebody signed out.
     is_signed_out: bool,
 }
@@ -371,11 +431,15 @@ impl GuessParameters {
                 "Only a GET or HEAD is guessed at: a {method} can change data each time."
             ));
         }
+        // Basic, or a PIN in a header, goes out with each name.
+        let secrets = secrets_in(session, &captured, &request.request).await?;
         let mut names: Vec<String> = Vec::new();
         let mut of_the_session = 0;
+        let mut flags = Vec::new();
         match self.part {
             Part::Query => {
                 let (own, mut known) = self::of_the_session(session, &captured).await;
+                flags.extend(FLAGS.into_iter().filter(|it| !known.contains(*it)));
                 names.extend(own.into_iter().filter(|it| known.insert(it.clone())));
                 names.truncate(MOST_OF_THE_SESSION);
                 of_the_session = names.len();
@@ -400,7 +464,10 @@ impl GuessParameters {
             number: captured.sequence,
             sign_in,
             names,
+            flags,
             of_the_session,
+            captured: measure(&captured),
+            secrets,
             is_signed_out: looks_signed_out(&captured),
         })
     }
@@ -427,14 +494,27 @@ impl Plan {
         }
     }
 
+    /// The flags with each value, `debug=1`. A server takes one value of a name, so
+    /// they go out apart from each other and from the names.
+    fn flags(&self) -> impl Iterator<Item = Vec<String>> + '_ {
+        let with = |on: &'static str| self.flags.iter().map(move |it| format!("{it}={on}"));
+        let flags = ON.into_iter().map(move |on| with(on).collect::<Vec<_>>());
+        flags.filter(|it| !it.is_empty())
+    }
+
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
-        FIRST + groups(&self.names, self.room()).len() + NAMES_FOUND * FOR_A_NAME
+        self.usual() + FIRST + NAMES_FOUND * FOR_A_NAME
+    }
+
+    /// What the person has to know of the password in it.
+    pub(crate) fn warns(&self) -> Option<String> {
+        warns(&self.secrets, self.sends(), None)
     }
 
     /// How many go out where no name does anything.
     fn usual(&self) -> usize {
-        3 + groups(&self.names, self.room()).len()
+        3 + groups(&self.names, self.room()).len() + 2 * self.flags().count()
     }
 
     /// The request with these names, and each with its value. Two that no app has
@@ -451,7 +531,11 @@ impl Plan {
         let around = around.map(|(it, more)| [made_up(&it.repeat(SHORTEST_NAME + more))]);
         let [first, last] = &around;
         let pairs = [&first[..], names, last].concat().into_iter();
-        let pairs: Vec<_> = pairs.map(|name| (name, value())).collect();
+        let pair = |name: String| match name.split_once('=') {
+            Some((name, on)) => (name.to_string(), on.to_string()),
+            None => (name, value()),
+        };
+        let pairs: Vec<_> = pairs.map(pair).collect();
         let mut asks = self.request.clone();
         let request = &mut asks.request;
         let mut add = |pairs: &[(String, String)]| {
@@ -504,12 +588,14 @@ fn value() -> String {
 }
 
 /// A name as long as this one that no app has. It begins as this one does: a page
-/// can cut the address that it shows right there.
+/// can cut the address that it shows right there. One for a flag is on as well.
 fn made_up(name: &str) -> String {
+    let (name, on) = name.split_at(name.find('=').unwrap_or(name.len()));
     let random = random_name();
     let rest = random[1..].chars().cycle();
     let begins = name.chars().take(2);
-    begins.chain(rest).take(name.len().max(6)).collect()
+    let made_up = begins.chain(rest).take(name.len().max(6));
+    made_up.chain(on.chars()).collect()
 }
 
 // ── The run ──
@@ -581,7 +667,7 @@ fn come_back(record: &TransactionRecord, pairs: &[(String, String)]) -> Vec<(Str
     let headers = response.headers.iter().map(|it| (&*it.name, &*it.value));
     for (place, text) in std::iter::once(("the page", &*body)).chain(headers) {
         // By its random end, however the rest of it is written.
-        let end = |value: &str| value[value.len() - 15..].to_ascii_lowercase();
+        let end = |value: &str| value[value.len().saturating_sub(15)..].to_ascii_lowercase();
         let mut times: HashMap<String, usize> = HashMap::new();
         for value in VALUES.find_iter(text) {
             *times.entry(end(value.as_str())).or_default() += 1;
@@ -605,20 +691,33 @@ type Pieces = HashSet<String>;
 type News = HashSet<(bool, String)>;
 
 /// A body without what was sent, cut where a tag, a line or a part of JSON ends.
-/// All numbers are one, and so are long random words.
-fn pieces(body: &str) -> Pieces {
+pub(super) fn cut(body: &str, sent: &Regex) -> Vec<String> {
+    let body = without_sent(body, sent);
+    let pieces = body.split(|it| "<>{}[],\r\n".contains(it)).map(str::trim);
+    let pieces = pieces.filter(|it| !it.is_empty());
+    pieces.map(str::to_string).collect()
+}
+
+/// A piece with all numbers as one, and so are long random words.
+pub(super) fn flat(piece: &str) -> String {
     static COUNTS: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"[0-9A-Za-z_-]{16,}|[0-9]+(?:[.:][0-9]+)*").expect("valid"));
     let plain = |it: &Captures| match it[0].bytes().any(|it| it.is_ascii_digit()) {
-        true => "0".to_string(),
+        true => "#".to_string(),
         false => it[0].to_string(),
     };
-    let body = without_sent(body, &SENT);
-    let pieces = body.split(|it| "<>{}[],\r\n".contains(it)).map(str::trim);
-    let pieces = pieces.filter(|it| !it.is_empty());
-    pieces
-        .map(|it| COUNTS.replace_all(it, plain).into_owned())
-        .collect()
+    COUNTS.replace_all(piece, plain).into_owned()
+}
+
+fn pieces(body: &str) -> Pieces {
+    cut(body, &SENT).iter().map(|it| flat(it)).collect()
+}
+
+/// Whether less than half of what an answer had is left in another one.
+pub(crate) fn is_another_page(was: &TransactionRecord, now: &TransactionRecord) -> bool {
+    let of = |it: &TransactionRecord| pieces(&text(it.response.as_ref()).unwrap_or_default());
+    let (steady, known) = (of(was), Pieces::new());
+    !Still { steady, known }.learn(of(now))
 }
 
 /// Those of an answer, away from the proxy: a long body takes a while to read.
@@ -637,11 +736,11 @@ fn shows(piece: &str, name: &str) -> bool {
 
 /// What of a page that changes by itself can be compared. One answer never
 /// tells: what comes or goes in one of two alone does so by itself.
-struct Still {
+pub(super) struct Still {
     /// Each answer without a name, or with made-up ones, had these.
-    steady: Pieces,
+    pub(super) steady: Pieces,
     /// At least one answer had these, and not because of a name.
-    known: Pieces,
+    pub(super) known: Pieces,
 }
 
 impl Still {
@@ -662,7 +761,7 @@ impl Still {
 
     /// Takes the pieces of an answer without a name that an app can have. False
     /// when it is another page, or less than half of it holds still.
-    fn learn(&mut self, pieces: Pieces) -> bool {
+    pub(super) fn learn(&mut self, pieces: Pieces) -> bool {
         let steady: Pieces = self.steady.intersection(&pieces).cloned().collect();
         if steady.len() * 2 < pieces.len().max(self.steady.len()) {
             return false;
@@ -679,7 +778,7 @@ impl Still {
         }
     }
 
-    fn news(&self, pieces: Pieces) -> News {
+    pub(super) fn news(&self, pieces: Pieces) -> News {
         let gone = self.steady.difference(&pieces).cloned();
         let mut news: News = gone.map(|it| (false, it)).collect();
         news.extend(pieces.into_iter().map(|it| (true, it)));
@@ -819,6 +918,20 @@ impl Run {
             self.look(group).await?;
             self.asked += count;
         }
+        let flags: Vec<_> = self.plan.flags().collect();
+        for mut flags in flags {
+            let told = self.found.iter().map(|it| &it.0);
+            let told: HashSet<_> = told.chain(self.unclear.iter().map(|it| &it.0)).collect();
+            let name = |it: &str| it.split('=').next().unwrap_or_default().to_string();
+            let told: HashSet<_> = told.into_iter().map(|it| name(it)).collect();
+            flags.retain(|it| !told.contains(&name(it)));
+            // A page can show each value that it was sent, and 1 is no value to tell
+            // from others.
+            let any: Vec<_> = flags.iter().map(|it| made_up(it)).collect();
+            if !flags.is_empty() && self.refuses(&any).await?.is_none() {
+                self.look(flags).await?;
+            }
+        }
         Ok(())
     }
 
@@ -829,15 +942,25 @@ impl Run {
         // What stands in front can let nothing through any more, or answer 200 with a
         // page of its own. By that no name would do anything from here on.
         let renewed = match first(&mut self.asker, true).await {
-            Ok((base, _)) if base.status != self.base.status => {
-                let status = base.status.unwrap_or_default();
-                Err(format!("the request as it is answers {status} now"))
-            }
+            Ok((base, _)) if base.status != self.base.status => Err(format!(
+                "{IT_ANSWERS} {} now",
+                base.status.unwrap_or_default()
+            )),
             Ok((base, Some(_))) if !self.is_like(&base).await => {
                 Err("the request as it is gets another page now".to_string())
             }
             renewed => renewed,
         };
+        // The same request had its page when the run began.
+        let has_session = |it: &HeaderRecord| it.name.eq_ignore_ascii_case("cookie");
+        let has_session = self.asker.request.request.headers.iter().any(has_session);
+        let renewed = renewed.map_err(|why| match why.starts_with(IT_ANSWERS) && has_session {
+            true => format!(
+                "{} now: the app can have kept a name in your session, so sign in again",
+                why.trim_end_matches(" now")
+            ),
+            false => why,
+        });
         if renewed.is_err() {
             self.asker.by_status = by_status;
         }
@@ -1320,7 +1443,10 @@ impl Run {
         }
         match found {
             0 if !says.is_empty() => {}
-            0 => says.push("Nothing found".to_string()),
+            0 => {
+                let refusal = self.asker.refusal(&self.base);
+                says.push(refusal.unwrap_or_else(|| "Nothing found".to_string()));
+            }
             _ => says.push(format!("{} found", count_of(found, "name"))),
         }
         if let Some((_, first)) = self.unclear.first() {
@@ -1357,7 +1483,8 @@ impl Run {
             Some(number) => format!("{} (#{number})", it.says),
             None => it.says.clone(),
         };
-        let path = request.path.split(['?', '#']).next().unwrap_or_default();
+        let shown = without(&request.path, &self.plan.secrets);
+        let path = shown.split(['?', '#']).next().unwrap_or_default();
         let (title, what) = match self.plan.part {
             Part::Query => ("Parameters that nothing shows", "parameters"),
             Part::Headers => ("Headers that nothing shows", "headers"),
@@ -1379,11 +1506,12 @@ impl Run {
             evidence: evidence.join("\n"),
             scheme: first.scheme.clone(),
             host: first.host.clone(),
-            path: request.path.clone(),
+            path: shown.clone(),
             location: None,
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         };
         let generation = session.scanner.clear_generation();
         let id = match session.scanner.listed_request(&finding).await {
@@ -1433,19 +1561,33 @@ async fn guessed(
         "in": plan.part,
         "names": plan.names(),
     });
+    let warns = plan.warns();
+    if let Some(says) = &warns {
+        answer["tries"] = vec![says.clone()].into();
+    }
     if asked.preview {
         answer["preview"] = true.into();
         answer["of_the_session"] = plan.of_the_session.into();
         answer["usual"] = plan.usual().into();
         answer["planned"] = plan.sends().into();
+        answer["can_lock"] = warns.is_some().into();
         return Ok(answer);
+    }
+    // The agent asks by its card.
+    let said_so = asked.can_lock || agent_token(headers).is_some();
+    if let Some(why) = warns.filter(|_| !said_so) {
+        return Err(refused(format!(
+            "{why} Confirm that it goes out again and again."
+        )));
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, PARAMS_NOTE, |sender| async move {
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
-        let asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        (asker.captured, asker.can_lock) = (plan.captured.clone(), can_lock(&plan.secrets));
+        asker.has_to_come_again = has_to_come_again(&plan.secrets);
         let outcome = serde_json::json!(Run::go(asker, plan).await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {
             answer[name] = value.clone();
@@ -1457,4 +1599,4 @@ async fn guessed(
 
 #[cfg(test)]
 #[path = "params_tests.rs"]
-mod tests;
+pub(super) mod tests;

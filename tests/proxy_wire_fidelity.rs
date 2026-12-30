@@ -1036,6 +1036,41 @@ async fn an_edited_response_keeps_the_bytes_that_are_not_utf_8() {
     assert!(has("X-Other: \u{e9}\r\n".as_bytes()), "{shown}");
 }
 
+// `HTTP/1.1 201 Made`, typed in Intercept, reached the client as `201 Created`,
+// and the editor did not show the words that the server had sent.
+#[tokio::test]
+async fn an_edited_response_goes_out_with_the_words_beside_its_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            read_request(&mut stream).await;
+            let answer = b"HTTP/1.1 200 Very Fine\r\nContent-Length: 2\r\n\r\nhi";
+            stream.write_all(answer).await.unwrap();
+        }
+    });
+    let (state, proxy) = start_proxy("wire-edited-words").await;
+    for (status, words, line) in [
+        (200, Some("Very Fine"), "HTTP/1.1 200 Very Fine"),
+        (201, Some("Made"), "HTTP/1.1 201 Made"),
+        (200, Some(""), "HTTP/1.1 200 "),
+        // Who says nothing of them, as an older sniper-cli.
+        (200, None, "HTTP/1.1 200 Very Fine"),
+        (201, None, "HTTP/1.1 201 Created"),
+    ] {
+        let received = edited_in_intercept(&state, proxy, origin, "/words", |response| {
+            let mut held = serde_json::to_value(&*response).unwrap();
+            assert_eq!(held["reason"], "Very Fine", "what the editor shows");
+            held["status"] = status.into();
+            held["reason"] = words.into();
+            *response = serde_json::from_value(held).unwrap();
+        })
+        .await;
+        let received = String::from_utf8_lossy(&received);
+        assert_eq!(received.split("\r\n").next(), Some(line));
+    }
+}
+
 // The request went out and the server answered. Intercept holds the answer,
 // and the client gives up before the operator lets it go, as a client with a
 // short timeout does. The request's future is dropped with the connection,

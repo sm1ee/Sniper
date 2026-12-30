@@ -121,20 +121,22 @@ test("a session's menu offers what its feed allows, and nothing the server would
     "rename=Rename session", "folder=Open session folder", "pin=Pin", "-", "new-group=New group…"]);
 });
 
-test("Capture's title says that a session that records receives nothing", () => {
-  const pill = element(), word = element();
-  const run = (shown, runtime) => {
+test("Capture is not there for a session that receives nothing", () => {
+  const pill = element(), word = element(), control = element();
+  pill.parentElement = control;
+  const run = (shown, runtime, extra = {}) => {
     const f = fixture(["syncHttpCapturePill"], { shown, extra: { document: { getElementById: (id) => id === "httpCaptureState" ? word : pill } } });
-    f.state.runtime = runtime;
+    Object.assign(f.state, { runtime }, extra);
     f.context.syncHttpCapturePill();
-    return `${pill.getAttribute("aria-checked")} ${word.textContent}`;
+    return control.classList.contains("hidden") ? `none ${word.textContent}` : `${pill.getAttribute("aria-checked")} ${word.textContent}`;
   };
   assert.equal(run("main", { http_capture_enabled: true }), "true ");
-  assert.equal(run("agent", { http_capture_enabled: true }), "true ");
-  assert.equal(run("idle", { http_capture_enabled: true }), "true ");
-  assert.match(pill.title, /no traffic reaches this session/i);
-  // Paused is still what the session is set to.
-  assert.equal(run("idle", { http_capture_enabled: false }), "false Paused");
+  assert.equal(run("agent", { http_capture_enabled: false }), "false Paused");
+  // It was on beside "Not receiving".
+  assert.equal(run("idle", { http_capture_enabled: true }), "none ");
+  assert.equal(run("idle", { http_capture_enabled: false }), "none ");
+  // One whose last change got no answer is there to try it again.
+  assert.equal(run("idle", { http_capture_enabled: true }, { httpCaptureUnconfirmedSessions: new Set(["idle"]) }), "true Capture unconfirmed");
 });
 
 test("an empty history says where the proxy records and where to point a client", () => {

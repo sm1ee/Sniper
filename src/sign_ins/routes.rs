@@ -182,6 +182,8 @@ struct Session {
 #[derive(Serialize)]
 struct Carried {
     name: Option<String>,
+    /// Whose it is by what the row knows, also with values that came since.
+    owner: Option<String>,
     host: Option<String>,
     signs_in: bool,
     signed_out: bool,
@@ -203,8 +205,10 @@ async fn of_record(
     };
     let (host, headers) = (place_of(&record).ok(), &record.request.headers);
     let carried = |place: &String| state.sign_ins.had(headers, place);
+    let owner = |place: &String| state.sign_ins.owner(headers, place);
     Json(Carried {
         name: host.as_ref().and_then(carried),
+        owner: host.as_ref().and_then(owner),
         host,
         signs_in: !of(headers).is_empty(),
         signed_out: looks_signed_out(&record),

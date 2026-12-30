@@ -470,6 +470,25 @@ async fn a_certificate_that_is_refused_is_said_to_be_with_why() {
     }
 }
 
+// The platform's words for it are "record overflow" on macOS.
+#[tokio::test]
+async fn a_server_that_speaks_plain_http_is_said_to() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0; 4096]).await;
+            let answer = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            let _ = socket.write_all(answer).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let proxy = Proxy::start("plain-http").await;
+    let row = proxy.replay("https", site).await;
+    let says = "The server did not answer in TLS. It may speak plain HTTP.";
+    assert!(row.notes.concat().contains(says), "{:?}", row.notes);
+}
+
 /// An address that nothing listens on.
 async fn closed() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -942,14 +961,16 @@ async fn an_upload_over_the_limit_goes_to_the_site_as_it_comes() {
 }
 
 /// Answers each request at once and reads on to its end.
-async fn answers_early(answer: &'static str) -> SocketAddr {
+async fn answers_early(answer: impl Into<Vec<u8>>) -> SocketAddr {
+    let answer = answer.into();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            let answer = answer.clone();
             tokio::spawn(async move {
                 read_head(&mut socket).await;
-                let _ = socket.write_all(answer.as_bytes()).await;
+                let _ = socket.write_all(&answer).await;
                 let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
             });
         }
@@ -1112,4 +1133,173 @@ async fn an_http_1_0_client_sees_that_an_answer_was_cut_off() {
         let length = header(&answer, "content-length");
         assert_eq!(length, Some("1000"), "{answer}");
     }
+}
+
+// The row had the compressed bytes, and nothing said what was wrong with them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compressed_answer_without_a_good_end_is_shown_up_to_there() {
+    let proxy = Proxy::start("bad-gzip").await;
+    let text: String = (0..60).map(|line| format!("line {line}\n")).collect();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    std::io::Write::write_all(&mut gzip, text.as_bytes()).unwrap();
+    let whole = gzip.finish().unwrap();
+    let cut = whole[..whole.len() - 30].to_vec();
+    let more = [&whole[..], b"no gzip"].concat();
+    let early = "The response is compressed and ends early or is damaged: this is what came of it.";
+    let after = "7 bytes come after the end of the compressed response.";
+    for (body, note, all) in [(cut, early, false), (more, after, true)] {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let site = answers_early([head.as_bytes(), &body].concat()).await;
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}/{all} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        read_head(&mut client).await;
+        let mut passed = vec![0; body.len()];
+        client.read_exact(&mut passed).await.unwrap();
+        assert_eq!(passed, body, "the client gets what the server sent");
+
+        let relayed = (proxy.row(&format!("/{all}"), |row| row.response.is_some())).await;
+        for row in [relayed, proxy.replay("http", site).await] {
+            let response = row.response.unwrap();
+            let shown = &response.body_preview;
+            assert!(shown.starts_with("line 0\nline 1\n"), "{shown:.40}");
+            assert!(text.starts_with(shown.as_str()) && (*shown == text) == all);
+            assert!(response.preview_truncated, "a part is no whole body");
+            assert_eq!(response.body_size, body.len());
+            assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+        }
+    }
+}
+
+// The row had the 502 alone, and nobody saw what the server had sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_with_a_refused_transfer_encoding_is_in_the_row() {
+    let proxy = Proxy::start("refused-coding").await;
+    let long = "z".repeat(40_000);
+    for (at, (framing, body, shown_of_it, whole)) in [
+        (
+            "Transfer-Encoding: identity\r\nContent-Length: 5",
+            "hello and more",
+            "hello",
+            true,
+        ),
+        (
+            "Transfer-Encoding: gzip, chunked",
+            "5\r\nhello\r\n0\r\n\r\n",
+            "hello",
+            true,
+        ),
+        // One that goes on, and one that is long.
+        (
+            "Transfer-Encoding: gzip, chunked",
+            "5\r\nhello\r\n",
+            "hello",
+            false,
+        ),
+        (
+            "Transfer-Encoding: identity\r\nContent-Length: 40000",
+            &long,
+            &long[..16 * 1024],
+            false,
+        ),
+        // Line feeds alone end a head too.
+        (
+            "Transfer-Encoding: identity\nContent-Length: 14",
+            "hello\r\n\r\nmore!",
+            "hello\r\n\r\nmore!",
+            true,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut head = format!("HTTP/1.1 203 Fine\r\nX-Site: one\r\n{framing}\r\n\r\n");
+        if !framing.contains('\r') && framing.contains('\n') {
+            head = head.replace('\r', "");
+        }
+        let (body, shown_of_it) = (body.to_string(), shown_of_it.to_string());
+        let sent = head.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (head, body) = (head.clone(), body.clone());
+                tokio::spawn(async move {
+                    read_head(&mut socket).await;
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    // With line feeds alone its body comes along with the head.
+                    if head.contains('\r') {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}/{at} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let answer = read_head(&mut client).await;
+        assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+        let mut told = vec![0; header(&answer, "content-length").unwrap().parse().unwrap()];
+        client.read_exact(&mut told).await.unwrap();
+        assert!(!String::from_utf8_lossy(&told).contains("X-Site"));
+
+        let path = format!("/{at}");
+        let relayed = proxy.row(&path, |row| row.status.is_some()).await;
+        for row in [relayed, proxy.replay("http", site).await] {
+            assert_eq!(row.status, Some(502));
+            let response = row.response.unwrap();
+            assert_eq!(response.preview_truncated, !whole, "{framing}");
+            let shown = response.body_preview;
+            let (own, came) = shown
+                .split_once("\n\nThe server sent:\n\n")
+                .unwrap_or((&shown, ""));
+            assert!(own.contains("unsupported Transfer-Encoding"), "{own}");
+            assert_eq!(came, format!("{sent}{shown_of_it}"));
+        }
+    }
+}
+
+// Nothing said that it had come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_1xx_that_goes_no_further_is_in_a_note() {
+    let proxy = Proxy::start("early-hints").await;
+    let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\nX-Other: 1\r\nlink: </b.js>; rel=preload\r\n\r\n";
+    let going = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 102 Processing\r\n\r\n";
+    let last = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    let answer = [hints, going, last].concat();
+    let early = "103 Early Hints came before the answer, and Sniper did not pass it on. Link: </a.css>; rel=preload, </b.js>; rel=preload";
+    let on = "100 Continue came before the answer, and Sniper did not pass it on.";
+    let busy = "102 Processing came before the answer, and Sniper did not pass it on.";
+    // Who asks to go on with an upload expects a 100.
+    for (path, extra, notes) in [
+        ("/plain", "", vec![early, on, busy]),
+        ("/expects", "Expect: 100-continue\r\n", vec![early, busy]),
+    ] {
+        // It answers once on a connection.
+        let site = answers_early(answer.clone()).await;
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}{path} HTTP/1.1\r\nHost: {site}\r\n{extra}\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        assert!(read_head(&mut client).await.starts_with("HTTP/1.1 200"));
+        let row = proxy.row(path, |row| row.response.is_some()).await;
+        assert_eq!(row.response.unwrap().body_preview, "ok");
+        assert_eq!(row.notes, notes);
+    }
+    let row = proxy
+        .replay("http", answers_early(answer.clone()).await)
+        .await;
+    assert!([early, on, busy]
+        .iter()
+        .all(|note| row.notes.iter().any(|it| it == note)));
+
+    // With line feeds alone, the links of the answer were in the note as well.
+    let answer = answer.replace("OK\r\n", "OK\r\nLink: </real>\r\n");
+    let site = answers_early(answer.replace('\r', "")).await;
+    let row = proxy.replay("http", site).await;
+    assert!(row.notes.iter().any(|it| it == early), "{:?}", row.notes);
 }

@@ -17,9 +17,12 @@ use super::Outgoing;
 use crate::{
     access::{
         around::TryAround,
-        change::{CheckChange, NO_LOOK},
+        change::{at_once::LookAtOnce, CheckChange, NO_LOOK},
+        has_random_name,
         inputs::CheckInputs,
+        other_site::TryOtherSite,
         params::{GuessParameters, Part},
+        token::CheckToken,
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
@@ -1062,10 +1065,15 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
     let says_whom = control.is_some_and(|control| whom(control) != whom(&plan.attack));
     let attack = (&plan.attack, plan.times, "");
     let control = control.map(|it| (it, 1, ", the control"));
-    let both = || std::iter::once(attack).chain(control);
-    let bodies = bodies(state, session, both().map(|(it, ..)| &it.request)).await;
+    let signed = plan.signed.as_ref();
+    let signed = signed.map(|it| match plan.is_other_site() {
+        true => (it, 2, ", as it is"),
+        false => (it, 1, ", with the signed token if that is refused"),
+    });
+    let all = || std::iter::once(attack).chain(control).chain(signed);
+    let bodies = bodies(state, session, all().map(|(it, ..)| &it.request)).await;
     let (mut detail, mut sends) = (String::new(), Vec::new());
-    for ((going, times, what), body) in both().zip(&bodies) {
+    for ((going, times, what), body) in all().zip(&bodies) {
         let request = &going.request;
         let line = cut(&line(request, None), LINE);
         let whom = says_whom.then(|| whom(going)).unwrap_or_default();
@@ -1075,7 +1083,8 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
         }
         sends.extend(Destination::all(request, None));
     }
-    let (title, count) = (short(&plan.finding.title, 80), plan.times + 1);
+    let title = short(&plan.finding.title, 80);
+    let count: usize = all().map(|(_, times, _)| times).sum();
     let mut act = Act::asks(
         format!("Send {count} requests to check “{title}”?"),
         "Send",
@@ -1216,6 +1225,40 @@ fn at_once(asked: &AtOncePayload, texts: &[String]) -> Result<Act, String> {
     .sending(sends.collect()))
 }
 
+async fn send_at_once(
+    state: &AppState,
+    session: &SessionContext,
+    asked: &AtOncePayload,
+) -> Result<Act, String> {
+    for AtOnceRequest {
+        request, target, ..
+    } in &asked.requests
+    {
+        let checked = check_agent_ask(state, session, request, target.as_ref(), false);
+        checked.await.map_err(|why| why.to_string())?;
+    }
+    let texts = at_once_texts(&asked.requests);
+    at_once(asked, &without_values(state, session, texts).await)
+}
+
+/// The same card, for requests that go between looks at one page.
+async fn look_at_once(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: LookAtOnce = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let mut act = send_at_once(state, session, &asked.sends).await?;
+    let looks = plan.look.line(&plan.place, |it| cut(it, VALUE));
+    act.detail += &format!("\n\n{looks}, twice before and once after");
+    act.sends.push(Destination::url(&plan.place)?);
+    Ok(act.reading(plan.reads()))
+}
+
 /// One card for all that a check of access sends.
 async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
     let check: StartCheck = read(body)?;
@@ -1276,12 +1319,22 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     if asked.preview {
         return Ok(Act::free(""));
     }
-    let plan = asked.plan(session, state).await?;
+    let mut plan = asked.plan(session, state, true).await?;
+    // The other site has another name each time, and the card has to say the same
+    // after the yes, or nothing goes out.
+    let headers = plan.write.request.headers.iter_mut();
+    for origin in headers.filter(|it| it.name.eq_ignore_ascii_case("origin")) {
+        let mut names = origin.value.split(|it: char| !it.is_ascii_alphanumeric());
+        if let Some(name) = names.find(|it| has_random_name(it)) {
+            origin.value = origin.value.replace(name, "k…");
+        }
+    }
     let look = plan.looks.first().ok_or(NO_LOOK)?;
     let to = origin(&asked.request, asked.target.as_ref());
     let whom = match (&asked.account, asked.signed_out) {
         (Some(name), _) => format!(" as {name}"),
         (None, true) => " signed out".to_string(),
+        (None, false) if asked.another_site => " as a page of another site".to_string(),
         (None, false) => String::new(),
     };
     // The write as it goes out, so that the card names who it signs in.
@@ -1292,13 +1345,18 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     if !body.is_empty() {
         detail += &format!("{body}\n\n");
     }
-    let owner = look.owner.iter().map(|name| format!(" as {name}"));
-    detail += &format!(
-        "Looks at GET {}{}{}, twice before and at most twice after",
-        plan.place,
-        cut(&look.path, VALUE),
-        owner.collect::<String>(),
-    );
+    // The end of a long body is not on the card, and they are there.
+    if !asked.also.is_empty() {
+        let fields = Value::from(asked.also.clone()).to_string();
+        let shown = without_values(state, session, vec![(fields, 0)]).await;
+        detail += &format!("Also sends {}\n\n", cut(&shown[0], VALUE));
+    }
+    if let Some(goes) = plan.goes() {
+        let shown = without_values(state, session, vec![(goes.to_string(), 0)]).await;
+        detail += &format!("{}\n\n", cut(&shown[0], LINE));
+    }
+    detail += &look.line(&plan.place, |it| cut(it, VALUE));
+    detail += ", twice before and at most twice after";
     let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());
     sends.push(Destination::url(&plan.place)?);
     let mut act = Act::asks(
@@ -1345,6 +1403,66 @@ async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Res
     Ok(act)
 }
 
+/// One card for all that goes out as the page of another site.
+async fn other_site(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: TryOtherSite = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Try a request at {} as another site?", plan.place),
+        "Send",
+        format!("Tried {} as another site", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\nAt most {}, one after the other",
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
+/// One card for all that goes out with a token that nobody signed.
+async fn check_token(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: CheckToken = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Check the token of a request at {}?", plan.place),
+        "Send",
+        format!("Checked the token of {}", short(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\nAt most {}, one after the other",
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .reading(plan.reads())
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
+    Ok(act)
+}
+
 /// One card for all that a check of the values of a request sends.
 async fn check_inputs(
     state: &AppState,
@@ -1356,19 +1474,20 @@ async fn check_inputs(
         return Ok(Act::free(""));
     }
     let plan = asked.plan(session, state).await?;
-    if let Some(why) = plan.refuses(true, asked.can_change) {
+    if let Some(why) = plan.refuses(true, &asked) {
         return Err(why);
     }
     let request = line(&plan.request.request, None);
+    let more = plan.tries().into_iter().chain(plan.addresses());
+    let more: String = more.map(|it| it + "\n").collect();
     let mut act = Act::asks(
         format!("Check inputs at {}?", plan.place),
         "Send",
         format!("Checked the inputs of {}", short(&request, 200)),
     )
     .detail(format!(
-        "{request}\n{}\n{}At most {}, one after the other",
+        "{request}\n{}\n{more}At most {}, one after the other",
         plan.names().join(", "),
-        plan.addresses().map_or(String::new(), |it| it + "\n"),
         count_of(plan.sends(), "request")
     ))
     .on("history")
@@ -1392,13 +1511,14 @@ async fn guess_parameters(
     }
     let plan = asked.plan(session, state).await?;
     let request = line(&plan.request.request, None);
+    let more: String = plan.warns().map(|it| it + "\n").unwrap_or_default();
     let mut act = Act::asks(
         format!("Guess parameters at {}?", plan.place),
         "Send",
         format!("Guessed the parameters of {}", short(&request, 200)),
     )
     .detail(format!(
-        "{request}\n{} in {}\nAt most {}, one after the other",
+        "{request}\n{} in {}\n{more}At most {}, one after the other",
         count_of(plan.names(), "name"),
         match plan.part {
             Part::Query => "the query",
@@ -1973,7 +2093,10 @@ async fn of_a_held(
                 let next: EditableResponse = read(&body["response"])?;
                 let now = session.response_intercepts.get(held_id(id)?).await;
                 let now = now.map_or(Vec::new(), |held| held.response.headers);
-                let line = format!("{what}\n{}", next.status);
+                let mut line = format!("{what}\n{}", next.status);
+                if let Some(words) = &next.reason {
+                    line += &format!(" {words}");
+                }
                 let body = body_text(&next.body, &next.body_encoding);
                 let detail = as_changed(state, session, line, &now, &next.headers, body).await;
                 return Ok(act.detail(detail).on("intercept"));
@@ -2565,19 +2688,14 @@ pub async fn read_act(
         }
         ("POST", ["replay", "at-once"]) => {
             let asked: AtOncePayload = read(body)?;
-            for AtOnceRequest {
-                request, target, ..
-            } in &asked.requests
-            {
-                let checked = check_agent_ask(state, session, request, target.as_ref(), false);
-                checked.await.map_err(|why| why.to_string())?;
-            }
-            let texts = at_once_texts(&asked.requests);
-            at_once(&asked, &without_values(state, session, texts).await)?
+            send_at_once(state, session, &asked).await?
         }
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "change"]) => change(state, session, body).await?,
+        ("POST", ["access", "at-once"]) => look_at_once(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
+        ("POST", ["access", "other-site"]) => other_site(state, session, body).await?,
+        ("POST", ["access", "token"]) => check_token(state, session, body).await?,
         ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
         ("POST", ["access", "params"]) => guess_parameters(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {

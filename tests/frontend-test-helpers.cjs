@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, agentController: null, _historySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  const context = vm.createContext({ console, agentController: null, _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
@@ -42,6 +42,24 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
     context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
+  // Replay's response has the same list.
+  if (names.some(name => ["renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "renderReplayResponseView", "renderReplayViewTabs", "syncReplayResponsePreview", "replayChangesHost"].includes(name))) {
+    names = [...new Set([...names, ...["shownReplayResponseView", "shownResponseView", "responseRenders", "replaySources", "shownStart"].filter(name => !(name in globals))])];
+    context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
+  }
+  if (names.includes("shownReplayResponseView") || names.includes("historyHasSources")) names = [...new Set([...names, "responseHasSources"])];
+  if (names.includes("replaySources") || names.includes("historySources")) names = [...new Set([...names, "createResponseSources"])];
+  // An answer that is still open is read again while its row is on screen.
+  if (names.some(name => ["renderDetail", "canReuseSelectedHistoryRecord", "flushTransactionDeltas"].includes(name))) {
+    names = [...new Set([...names, ...["answerIsOpen", "followOpenAnswer"].filter(name => !(name in globals))])];
+    context._openAnswerTimer ??= 0;
+  }
+  // The frames of a connection can be searched. A fixture without a field for it has no search.
+  if (names.some(name => ["renderWebsocketFrameTable", "moveFrameSelection"].includes(name))) {
+    names = [...new Set([...names, ...["shownWebsocketFrames"].filter(name => !(name in globals))])];
+    context.foundWebsocketFrames ??= {};
+    if (globals.els) globals.els.websocketFrameMeta ??= {};
+  }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {
     names = [...new Set([...names, ...["clamp", "sanitizeReplayRequestPercent", "applyReplayArrangement", "centreWithin"].filter(name => !(name in globals))])];
@@ -50,12 +68,29 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "findingsArrowNav"].includes(name))) {
     names = [...new Set([...names, ...["openFindingDetailPane", "keepFindingInView"].filter(name => !(name in globals))])];
   }
+  // More than one finding can be chosen, and whatever draws the list says which.
+  if (names.some(name => ["renderFindingsVirtual", "updateFindingsSelection", "findingsArrowNav", "clearFindingDetail"].includes(name))) {
+    names = [...new Set([...names, ...["chosenFindings", "markChosenFindings", "chooseFinding"].filter(name => !(name in globals))])];
+    // A fixture's table that finds one row by its id has no others to unmark.
+    const body = globals.els?.findingsBody;
+    if (body?.querySelector) body.querySelectorAll ??= () => [];
+  }
   // A session left keeps what is unsaved in Scope, Replace and Settings. A
   // fixture that says nothing of it has none.
   if (names.includes("reloadSessionWorkspace") && !names.includes("keepUnsavedEdits")) {
     context.keepUnsavedEdits ??= () => {};
+    context.showSearches ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
+  // A button that is still there after its work has the focus again. What the
+  // focus goes to otherwise is in goes-on-focus.test.cjs.
+  if (!names.includes("goOnHere")) {
+    context.goOnHere ??= (from) => { if (context.document?.activeElement === context.document?.body) from?.focus?.({ preventScroll: true }); };
+  }
+  if (!names.includes("goOnWhereLed")) context.goOnWhereLed ??= () => {};
+  if (!names.includes("leaveCaret")) context.leaveCaret ??= () => {};
+  if (!names.includes("letGoOfKeys")) context.letGoOfKeys ??= () => {};
+  if (!names.includes("letGoOfReplayKeys")) context.letGoOfReplayKeys ??= () => {};
   // A quit and an update ask about the same edits.
   if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
     context.askAboutUnsavedEdits ??= () => false;
@@ -65,6 +100,8 @@ function loadFunctions(names, globals = {}) {
     context.sessionsWithUnsavedEdits ??= () => [];
   }
   if (names.includes("askAboutUnsavedEdits")) names = [...new Set([...names, "sessionsWithUnsavedEdits"])];
+  // What Pretty laid out is kept for the editor's history. A fixture without an editor has none.
+  if (names.includes("replayRequestEditorText")) context.laidOutDraft ??= {};
   // A tool without a result says why.
   if (names.includes("markEmptyDecoderOutputs")) names = [...new Set([...names, "decoderOutputsNote"])];
   // An empty response pane of Replay says whether the request changed since.
@@ -141,6 +178,13 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
+  // A run says how far it is, by the line of the checks, and Stop is its button.
+  if (names.includes("runCurrentSequence")) {
+    names = [...new Set([...names, "stopSequenceRun", "syncSequenceRunButton", "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
+    context.SniperAtOnce ??= require("../web/at-once.js");
+    context.replayDialogHost ??= () => ({ newId: () => "run-1", request: (path, options) => context.fetch(path, options) });
+    if (context.document) context.document.createElement ??= () => ({ textContent: "", classList: { toggle() {} }, setAttribute() {} });
+  }
   // The same for a Sequence draft.
   if (names.some(name => ["selectSequence", "createNewSequence", "openFirstSequence", "refreshSequences", "runCurrentSequence"].includes(name))) {
     names = [...new Set([...names, ...["openSequenceDraft", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
@@ -178,7 +222,7 @@ function loadFunctions(names, globals = {}) {
   }
   // What takes a captured request keeps the place it went to.
   if (names.some(name => ["openFuzzerFromRecord", "openFuzzerFromPacket", "sendRecordToSequence"].includes(name))) {
-    names = [...new Set([...names, "draftOfCapturedRequest"])];
+    names = [...new Set([...names, "draftOfCapturedRequest", ...(names.includes("sendRecordToSequence") ? ["openFirstSequence", "openSequenceDraft"] : [])])];
   }
   if (names.includes("draftOfCapturedRequest")) {
     context.URL ??= URL;
@@ -196,7 +240,7 @@ function loadFunctions(names, globals = {}) {
   }
   // The preview goes where the engine does with a Host that names no server.
   if (names.includes("fuzzerSetupPreflight") && !names.includes("namesARequestHost")) names = [...names, "namesARequestHost"];
-  if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
+  if (names.includes("init")) for (const name of ["takeOverAutoContentLength", "keepUnsavedEdits", "currentSessionId", "showSearches"]) context[name] ??= () => {};
   // What reads HTTP history reads the hosts that were not read too.
   for (const name of ["loadUnreadHosts", "scheduleUnreadHosts", "renderUnreadHosts", "renderHistoryFirst"]) context[name] ??= () => {};
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
@@ -404,7 +448,16 @@ function loadFunctions(names, globals = {}) {
     "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
   ];
   if (names.some(name => interceptQueueCallers.includes(name))) {
-    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "heldMessageAfter", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
+  }
+  // A search finds a request by its URL and by its first line too.
+  if (names.includes("summaryMatchesActiveHistoryFilters") && !names.includes("summaryQuickSearchHaystack") && !("summaryQuickSearchHaystack" in globals)) {
+    context.summaryQuickSearchFinds ??= () => false;
+  } else if (names.some(name => ["websocketSummaryMatchesCurrentQuery", "getFilteredFindings"].includes(name))) {
+    names = [...new Set([...names, "websocketSummarySearchHaystack", "findsAddress", "displayHost", "defaultSummaryPortForScheme", "extractHostPort"].filter(name => !(name in globals)))];
+  } else if (names.some(name => ["summaryMatchesActiveHistoryFilters", "summaryQuickSearchHaystack", "summaryQuickSearchFinds"].includes(name))) {
+    names = [...new Set([...names, "summaryQuickSearchFinds", "findsAddress", "summaryQuickSearchHaystack", "displayHost",
+      "defaultSummaryPortForScheme", "extractHostPort", "inferMimeType", "formatSize"].filter(name => !(name in globals)))];
   }
   // The list asks what a search of the bodies found.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
@@ -423,7 +476,7 @@ function loadFunctions(names, globals = {}) {
     if (!names.includes("loadIntercepts")) context.forwardInterceptEdits ??= async () => {};
     else names = [...new Set([...names, "forwardInterceptEdits"])];
   }
-  const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "selectInterceptQueueItem",
+  const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "loadInterceptForMenu", "selectInterceptQueueItem",
     "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];
   if (names.some(name => interceptDraftCallers.includes(name))) {
     names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",

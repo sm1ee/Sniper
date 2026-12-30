@@ -41,7 +41,7 @@ const SESSION_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_SWITCH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a task that stores or scans an exchange may take before a forced
 /// switch cuts it. Its client has the answer, and the row is in no session then.
-const SESSION_SWITCH_CAPTURE_LIMIT: Duration = Duration::from_secs(6);
+pub(crate) const SESSION_SWITCH_CAPTURE_LIMIT: Duration = Duration::from_secs(6);
 /// When a forced switch gives up on work that it cannot cut.
 const SESSION_SWITCH_FORCE_LIMIT: Duration = Duration::from_secs(9);
 /// How long a switch keeps new requests waiting at a time. Work in the session
@@ -8161,6 +8161,7 @@ mod tests {
                                 status: 200,
                                 response: crate::model::EditableResponse {
                                     status: 200,
+                                    reason: None,
                                     headers: vec![],
                                     body: String::new(),
                                     body_encoding: crate::model::BodyEncoding::Utf8,

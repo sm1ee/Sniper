@@ -30,6 +30,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -39,6 +40,7 @@ sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
+sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
@@ -187,41 +189,66 @@ la respuesta está en `error.details.record` (`error.details.attack` con
 
 ## Hallazgos y registro de eventos
 
-Los comandos `findings` y `event-log`, salvo `findings retest`, `check-inputs`,
-`guess-parameters`, `hide` y `unhide`, solo leen y no necesitan `--yes`. Leen la
-sesión activa, u otra con `--session-id <uuid>` sin cambiar a ella; `call`
-devuelve el ID usado en `meta.session_id`. Las listas devuelven las 100 entradas
-más recientes por defecto, `--limit` debe ser positivo y no hay paginación.
-`findings get` devuelve la evidencia tal como se capturó, sin ocultar nada, así
-que revísala antes de pasarla a un agente o guardarla.
+Los comandos `findings` y `event-log`, salvo `findings add`, `retest`,
+`check-inputs`, `guess-parameters`, `hide` y `unhide`, solo leen y no necesitan
+`--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
+ella; `call` devuelve el ID usado en `meta.session_id`. Las listas devuelven las
+100 entradas más recientes por defecto, `--limit` debe ser positivo y no hay
+paginación. `findings get` devuelve la evidencia tal como se capturó, sin
+ocultar nada, así que revísala antes de pasarla a un agente o guardarla.
 
 `findings report` imprime hallazgos en Markdown, igual que los copia **Copy
-report** en [Findings](http-debugging.md#findings-in-the-history). Las
-credenciales de inicio de sesión se sustituyen por `[hidden]`, y también los
-secretos encontrados.
+report** en [Findings](http-debugging.md#findings-in-the-history). Los valores
+cuyo nombre dice que inician sesión se sustituyen por `[hidden]`, y se omite el
+cuerpo de un archivo, un secreto o un error.
+
+`findings add` anota un hallazgo tuyo para una petición capturada, igual que
+**Add finding…** en el menú de una petición. `--control` nombra una petición
+capturada en la que el fallo no debe aparecer, y cada `--shows`, una parte de la
+respuesta que distingue las dos:
+
+```bash
+sniper-cli findings add --record 14 --title 'Any order can be read' --severity high \
+  --detail 'Another account gets the order.' --control 12 \
+  --shows '{"status":200}' --shows '{"text":"\"owner\":\"bob\""}' --yes
+```
+
+`text` es un texto del cuerpo, y `{"header":{"name":"Location","value":"…"}}`,
+uno de una cabecera. No envía nada. Findings lo lista bajo **You**, o bajo
+**Agent** si un agente controla `sniper-cli`.
 
 `findings retest` envía de nuevo las peticiones de un hallazgo e imprime el
 resultado: `result` es `still_there`, `not_reproduced`, `gone`, `control_same` o
-`signed_out`, y `says` lo expresa con palabras. Funciona con un hallazgo que el
-agente escribió con un
+`signed_out`, y `says` lo expresa con palabras. `sent` cuenta todas las
+peticiones que salieron, y `--dry-run` indica cuántas pueden salir. Funciona con
+un hallazgo que tiene un
 [control](../../integrations/agent-panel.md#checking-a-finding) (en inglés). Si
 su petición puede cambiar algo, como un POST, necesita `--once` y se envía una
 sola vez.
 
-`findings check-inputs --request <id or number>` es **Check inputs…** en el
-[menú de una petición](http-debugging.md#checking-the-values-of-a-request).
-`says` es el resultado, y cada elemento de `values` tiene `came`: `reacts`, con
-el `finding` que escribió, `nothing` o `unclear`. Una petición que puede cambiar
-datos, como un POST, necesita `--can-change`. Con OAST activado, un valor que
-puede ser una dirección sale también con una del servidor OAST. `addresses`
-nombra esos valores y el servidor, también con `--dry-run`, o indica por qué no
-salió ninguno.
+Las comprobaciones del menú de una petición también tienen comandos. Los enlaces
+explican qué envía cada una y qué significan sus resultados. Si una respuesta
+tiene `says`, ese es el resultado en palabras, y `finding`, un hallazgo que
+escribió la comprobación:
 
-`findings guess-parameters --request <id or number>` es **Guess parameters…** en
-el [mismo menú](http-debugging.md#guessing-parameters), para un GET o HEAD.
-`--in headers` prueba cabeceras. `values` contiene los nombres que hicieron
-algo, y `came` es `changes`, `comes_back` o `unclear`. `finding` es el hallazgo
-que los lista.
+- [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)
+  necesita `--can-change` para una petición que puede cambiar datos, como un
+  POST. Cada elemento de `values` tiene `came`: `reacts`, `nothing` o `unclear`.
+  `tries` y `addresses` indican qué más sale, qué riesgo tiene una contraseña
+  que lleve la petición y qué no se prueba.
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`
+  contiene los nombres que hicieron algo, y `came` es `changes`, `comes_back` o
+  `unclear`.
+- [`access check`](http-debugging.md#checking-who-else-gets-the-same) y
+  [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run`
+  cuenta lo que envían.
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) y
+  [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` es
+  `found`, `not_found` o `unclear`, y `shown_by`, la petición que lo demuestra.
+- [`access change --as-another-site`](http-debugging.md#as-another-site) no
+  tiene `says` y no escribe ningún hallazgo. `goes`, con `--dry-run`, indica
+  cómo sale la escritura y qué no se envía, y `went`, cómo salió. `verdict` es
+  `sent`, y `why` y `changes` indican qué ocurrió.
 
 `findings hide` saca un hallazgo de la lista y del recuento, y ningún nuevo
 análisis lo recupera. `findings list --hidden` lista los ocultos, y

@@ -1168,7 +1168,7 @@ fn path_of(target: &str) -> &str {
 
 /// Whether a path is of a page to sign in on. Whole apps live below `/auth` or
 /// `/sso`, so such a word counts at the end alone.
-fn signs_in_on(path: &str) -> bool {
+pub(crate) fn signs_in_on(path: &str) -> bool {
     let end = path.split('/').rfind(|word| !word.is_empty());
     !is_way_back(path) && (path.split('/').any(says_login) || end.is_some_and(is_login_word))
 }
@@ -1369,6 +1369,12 @@ fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
     these.map(|(pair, _)| pair).collect()
 }
 
+/// Whether two requests are of one account, by what they carry alone.
+pub(crate) fn is_same_account(one: &[HeaderRecord], other: &[HeaderRecord]) -> bool {
+    let (one, other) = (identity(one), identity(other));
+    one == other || names_the_account(&one, &other)
+}
+
 /// Whether a request is of a saved account though it lacks a value of it: a page
 /// has no `Authorization`, and one from before a refresh has the token before.
 /// Each token of it has to name that account, and the rest has to be the same.
@@ -1424,6 +1430,11 @@ fn account(pair: &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
 /// Whom a JSON Web Token names.
 fn subject(pair: &Pair) -> Option<serde_json::Value> {
     claims(pair)?.remove("sub")
+}
+
+/// Whom the tokens of a request name.
+pub(crate) fn subjects_of(headers: &[HeaderRecord]) -> BTreeSet<String> {
+    subjects(&identity(headers))
 }
 
 fn subjects(pairs: &BTreeSet<Pair>) -> BTreeSet<String> {

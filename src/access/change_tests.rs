@@ -37,7 +37,45 @@ async fn shop(
     let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
     let done = || Json(json!({ "ok": true })).into_response();
     let queued = || (StatusCode::ACCEPTED, Json(json!({ "queued": true }))).into_response();
+    if path == "/graphql" && !body.contains("mutation") {
+        let role = match shop.changed.get(&path) {
+            _ if cookie != Some(ADA) => return refused(StatusCode::UNAUTHORIZED),
+            Some(1..) => "ADMIN",
+            _ => "MEMBER",
+        };
+        let member = json!({ "id": 7, "role": role, "views": at });
+        return Json(json!({ "data": { "member": member } })).into_response();
+    }
+    // The write makes a new key, and no name of a field tells what it is.
+    if method == Method::GET && path == "/orders/keys" {
+        let is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+        let (status, key) = match is_changed {
+            true => ("cancelled", "Wq8nB4yU6hJc1Mf5"),
+            false => ("open", "Zk3vQ9xT7bLm2Np8"),
+        };
+        let page = format!(
+            "<h1>{status}</h1>\n<tr><td>API key</td><td><code>{key}</code></td></tr>\n\
+            <label>Token</label><input name=\"api_token\" value=\"{}\">\n\
+            <p>Its number is {}</p>",
+            key.to_lowercase(),
+            if is_changed { "no2024abc77" } else { "none" },
+        );
+        return ([("content-type", "text/html")], page).into_response();
+    }
+    if method == Method::GET && path == "/orders/feed" {
+        let is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+        let key = if is_changed {
+            "Wq8nB4yU6hJc1Mf5"
+        } else {
+            "Zk3vQ9xT7bLm2Np8"
+        };
+        let feed = format!("https://example.com/feed?key={key}");
+        let status = if is_changed { "cancelled" } else { "open" };
+        let order = json!({ "id": 7, "status": status, "feed": feed });
+        return Json(order).into_response();
+    }
     if method != Method::GET {
+        let is_admin = body.contains("ADMIN");
         shop.writes.push((path.clone(), body));
         shop.is_seen = false;
         let of = path.trim_end_matches("/cancel").to_string();
@@ -45,6 +83,8 @@ async fn shop(
         let (does, answer) = match &*of {
             "/orders/asks" => (false, refused(StatusCode::FORBIDDEN)),
             "/orders/says" => (false, done()),
+            "/orders/cached-too" => (false, refused(StatusCode::FORBIDDEN)),
+            "/graphql" => (is_admin, done()),
             "/orders/queue" => (true, queued()),
             "/orders/never" => (false, queued()),
             "/orders/lies" => (true, refused(StatusCode::NOT_FOUND)),
@@ -57,13 +97,22 @@ async fn shop(
         return answer;
     }
     let mut is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
-    if is_changed && matches!(&*path, "/orders/later" | "/orders/queue") {
+    if is_changed
+        && matches!(
+            &*path,
+            "/orders/later" | "/orders/queue" | "/orders/expires"
+        )
+    {
         is_changed = std::mem::replace(&mut shop.is_seen, true);
     }
     let order = |status: &str| {
         let now = Utc::now().to_rfc3339();
         Json(json!({ "id": 7, "owner": "ada", "status": status, "views": at, "now": now }))
             .into_response()
+    };
+    let old = |name: &'static str, value: &'static str| {
+        let old = json!({ "id": 7, "status": "open" });
+        ([(name, value)], Json(old)).into_response()
     };
     match &*path {
         _ if cookie != Some(ADA) => refused(StatusCode::UNAUTHORIZED),
@@ -75,6 +124,15 @@ async fn shop(
             let login = json!({ "access_token": "7d1f0a9c3b5e2864" });
             Json(json!({ "id": 7, "status": "cancelled", "by": BOB, "login": login }))
                 .into_response()
+        }
+        // What stands in front of the app has kept the page, and says so or not.
+        "/orders/cached" | "/orders/cached-too" => old("x-cache", "Hit from cache"),
+        "/orders/kept" => old("cache-control", "public, max-age=60"),
+        // The next look finds it gone from there.
+        "/orders/expires" if !is_changed => old("age", "1"),
+        "/orders/expires" => {
+            let new = json!({ "id": 7, "status": "cancelled" });
+            ([("x-cache", "MISS")], Json(new)).into_response()
         }
         _ if is_changed => order("cancelled"),
         _ => order("open"),
@@ -194,6 +252,39 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             Some(accepted),
             json!([]),
         ),
+        // An old page shows no change whatever the write did.
+        (
+            "PUT",
+            "cached",
+            "cancelled",
+            "unclear",
+            Some("The look came from a cache"),
+            json!([]),
+        ),
+        (
+            "PUT",
+            "cached-too",
+            "cancelled",
+            "unclear",
+            Some("The look came from a cache"),
+            json!([]),
+        ),
+        (
+            "PUT",
+            "kept",
+            "cancelled",
+            "unclear",
+            Some("The look can come from a cache"),
+            json!([]),
+        ),
+        (
+            "PUT",
+            "expires",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
         ("PUT", "says", "open", "unclear", Some(stood), json!([])),
         ("PATCH", "asks", "open", "unclear", Some(stood), json!([])),
         (
@@ -230,7 +321,8 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
         let rows = app.sent().await;
         let all = match (verdict, name) {
             ("not_sent", _) => 1,
-            ("unchanged", _) | (_, "later" | "queue" | "never") => 5,
+            ("unchanged", _) | (_, "later" | "queue" | "never" | "expires") => 5,
+            (_, "cached" | "cached-too" | "kept") => 5,
             _ => 4,
         };
         assert_eq!(rows.len() - sent, all, "{path}: {answer}");
@@ -374,6 +466,21 @@ async fn a_value_that_signs_in_is_in_no_answer() {
     };
     assert_eq!(new("status"), "\"cancelled\"");
     assert_eq!((new("by"), new("login")), (json!(HIDDEN), json!(HIDDEN)));
+
+    // What the person typed is no secret, whatever it looks like.
+    for (path, typed) in [("/orders/keys", "no2024abc77"), ("/orders/feed", "")] {
+        app.walk(path, &[("cookie", ADA)]).await;
+        let sent = json!({ "status": "cancelled", "note": typed });
+        let mut asked = asks(&app, "PATCH", path, sent);
+        asked["as"] = "bob".into();
+        let answer = run(&app, asked).await.unwrap();
+        assert_eq!(answer["verdict"], "changed", "{answer}");
+        let all = answer.to_string();
+        assert!(all.contains("cancelled") && all.contains(typed), "{all}");
+        let is_key = |key: &&str| all.to_lowercase().contains(key);
+        let keys = ["zk3vq9xt7blm2np8", "wq8nb4yu6hjc1mf5"];
+        assert_eq!(keys.iter().find(|it| is_key(it)), None, "{all}");
+    }
 }
 
 #[tokio::test]
@@ -396,6 +503,70 @@ async fn a_token_of_the_owner_leaves_a_refusal_unclear() {
         .await;
     let answer = run(&app, asked).await.unwrap();
     assert_eq!(answer["verdict"], "changed", "{answer}");
+}
+
+/// All of GraphQL is a POST to one path, so that no GET shows what a mutation does.
+#[tokio::test]
+async fn a_query_of_graphql_shows_what_a_mutation_does() {
+    let (app, _) = app().await;
+    let ada = [("cookie", ADA)];
+    let member = |id: usize| {
+        json!({
+            "query": "query Member($id: ID!) { member(id: $id) { id role } }",
+            "variables": { "id": id },
+        })
+    };
+    let orders = json!({ "query": "query Orders { orders { id } }" });
+    app.ask_graphql(member(8), &ada).await;
+    let orders = app.ask_graphql(orders, &ada).await;
+    // The page asks for one thing again and again, and for another one of its kind.
+    app.ask_graphql(member(7), &ada).await;
+    let eight = app.ask_graphql(member(8), &ada).await;
+    let seven = app.ask_graphql(member(7), &ada).await;
+    let set = |role: &str| {
+        json!({
+            "query": "mutation Set($id: ID!, $role: Role!) { setRole(id: $id, role: $role) }",
+            "variables": { "id": 7, "role": role },
+        })
+    };
+    app.ask_graphql(set("MEMBER"), &ada).await;
+    app.ask_graphql(member(7), &[]).await;
+
+    let mut asked = asks(&app, "POST", "/graphql", set("MEMBER"));
+    (asked["as"], asked["preview"]) = ("bob".into(), true.into());
+    let answer = run(&app, asked.clone()).await.unwrap();
+    let looks = answer["looks"].as_array().unwrap().iter();
+    let looks: Vec<_> = looks
+        .map(|it| (it["request"].clone(), it["operation"].clone()))
+        .collect();
+    let looks_at = |id: Uuid, name: &str| (json!(id), json!(name));
+    // Then the GETs of the path above.
+    assert_eq!(
+        looks[..3],
+        [
+            looks_at(seven, "query Member"),
+            looks_at(eight, "query Member"),
+            looks_at(orders, "query Orders")
+        ]
+    );
+    // It is none for a path below that of GraphQL.
+    asked["request"]["path"] = "/graphql/7".into();
+    let below = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(below["looks"], json!([]));
+
+    // The text of the mutation stands in no answer, but its values do.
+    let stood = "Every value sent stood there before. Type another value.";
+    let role = json!([{ "at": "data.member.role", "old": "\"MEMBER\"", "new": "\"ADMIN\"" }]);
+    for (sent, verdict, why, changes) in [
+        ("MEMBER", "unclear", json!(stood), json!([])),
+        ("ADMIN", "changed", Value::Null, role),
+    ] {
+        let mut asked = asks(&app, "POST", "/graphql", set(sent));
+        asked["as"] = "bob".into();
+        let answer = run(&app, asked).await.unwrap();
+        let is = (&answer["verdict"], &answer["why"], &answer["changes"]);
+        assert_eq!(is, (&json!(verdict), &why, &changes), "{sent}");
+    }
 }
 
 #[tokio::test]
@@ -436,7 +607,7 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     let mut own = asked.clone();
     own["request"]["path"] = "/carts/7".into();
     own["as"] = "ada".into();
-    let alone = "HTTP has only ada's own GETs of this. Send it as another account.";
+    let alone = "HTTP has only ada's own requests that read this. Send it as another account.";
     let answer = run(&app, own.clone()).await.unwrap();
     assert_eq!(
         (looks(&answer), &answer["no_look"]),
@@ -455,6 +626,17 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     asked["preview"] = false.into();
     asked["request"]["path"] = "/nowhere/1".into();
     assert_eq!(run(&app, asked.clone()).await.unwrap_err(), NO_LOOK);
+    // Its address says nothing of what shows it, which the person knows.
+    app.walk("/app.css", &[("cookie", ADA)]).await;
+    asked["preview"] = true.into();
+    let answer = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(answer["looks"], json!([]));
+    assert_eq!(answer["no_look"], json!(NO_LOOK));
+    let others = answer["others"].as_array().unwrap().iter();
+    let others: Vec<_> = others.map(|it| it["path"].clone()).collect();
+    let paths = "/carts/7 /orders/other /orders /orders/any?full=1 /orders/any /";
+    assert_eq!(others, paths.split(' ').collect::<Vec<_>>());
+    asked["preview"] = false.into();
     for (field, value, why) in [
         ("look", json!("9999"), "History does not have request 9999."),
         (
@@ -476,7 +658,7 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
 
 // ── What it says of three looks ──
 
-fn answered(status: u16, kind: &str, body: &str) -> TransactionRecord {
+pub(super) fn answered(status: u16, kind: &str, body: &str) -> TransactionRecord {
     let mut headers = HeaderMap::new();
     headers.insert("content-type", kind.parse().unwrap());
     let none = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
@@ -579,6 +761,34 @@ fn a_change_is_told_from_what_changes_by_itself() {
             Changed,
             None,
             vec!["line 2"],
+        ),
+        // The write, or what else goes out, is counted too.
+        (
+            [r#"{"v":1}"#, r#"{"v":2}"#, r#"{"v":5}"#],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
+        // That is more than it changes by itself.
+        (
+            [r#"{"left":498}"#, r#"{"left":497}"#, r#"{"left":96}"#],
+            &nothing,
+            Unclear,
+            Some("The owner's own answers differ"),
+            vec!["left"],
+        ),
+        // No amount.
+        (
+            [
+                r#"{"id":7,"trace_id":5}"#,
+                r#"{"id":7,"trace_id":9}"#,
+                r#"{"id":7,"trace_id":310}"#,
+            ],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
         ),
         // A time alone, as a text and as a number.
         (
@@ -756,11 +966,31 @@ fn a_time_that_is_sent_is_not_how_long_the_answer_took() {
 }
 
 #[test]
+fn a_number_is_the_same_however_it_is_written() {
+    for (one, other, same) in [
+        ("1000", "1000.0", true),
+        ("1000", "\"1000.00\"", true),
+        ("-0.50", "-0.5", true),
+        ("0", "0.00", true),
+        ("100", "1", false),
+        ("1.5", "1.05", false),
+        // A script reads both as one number, and they are two accounts.
+        ("9007199254740993", "9007199254740992.0", false),
+        ("\"v1.0\"", "\"v1\"", false),
+        ("\"1.0.0\"", "\"1.0\"", false),
+        ("true", "1", false),
+    ] {
+        assert_eq!(is_same(one, other), same, "{one} {other}");
+        assert_eq!(is_same(other, one), same, "{other} {one}");
+    }
+}
+
+#[test]
 fn a_value_that_stood_there_shows_no_write() {
     let look = answered(
         200,
         "application/json",
-        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"]}"#,
+        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"],"price":"10.00"}"#,
     );
     let mut form = sends(&Value::Null);
     form.headers.push(crate::model::HeaderRecord {
@@ -773,6 +1003,7 @@ fn a_value_that_stood_there_shows_no_write() {
         (json!({ "status": "open" }), true),
         (json!({ "order": { "status": "open", "id": 7 } }), true),
         (json!({ "status": "open", "tags": ["old"] }), false),
+        (json!({ "price": 10 }), true),
         // By another name.
         (json!({ "state": "open" }), true),
         (json!({ "is_admin": true }), false),
@@ -787,4 +1018,27 @@ fn a_value_that_stood_there_shows_no_write() {
             "{sent}"
         );
     }
+}
+
+/// The name of the operation, which some apps send beside the variables, is on no page.
+#[test]
+fn only_the_variables_of_a_mutation_can_stand_in_a_look() {
+    let page = r#"{"email":"eve@example.com"}"#;
+    let sent = json!({ "query": "mutation Set($email: String) { set(email: $email) }", "id": "Set", "variables": { "email": "eve@example.com" } });
+    let (verdict, why, _) = judged([page; 3], &sent);
+    assert_eq!((verdict, why.as_deref()), (Outcome::Unclear, Some(STOOD)));
+}
+
+/// Each value that was sent was held to each one of the page, and both names were
+/// written anew each time: 600 KB took a minute.
+#[test]
+fn a_large_document_is_compared_at_once() {
+    let row = |at: usize| json!({ "r": at, "c": at % 26, "t": format!("cell {at} of a sheet") });
+    let sent = json!({ "rows": (0..15_000).map(row).collect::<Vec<_>>() });
+    let page = sent.to_string();
+    assert!(page.len() > 600_000);
+    let began = std::time::Instant::now();
+    let (verdict, why, _) = judged([&page; 3], &sent);
+    assert_eq!((verdict, why.as_deref()), (Outcome::Unclear, Some(STOOD)));
+    assert!(began.elapsed() < Duration::from_secs(30));
 }

@@ -66,3 +66,12 @@ test("a tab without a send has no response yet", () => {
   assert.equal(f.shown(), "No response yet");
   assert.equal(f.els.replayShowResponseButton.hidden(), true);
 });
+
+// The two words broke in a pane 396px wide, and the response moved down.
+test("Show response stays on one line in a narrow pane", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
+  const rule = (selector) => css.match(new RegExp(`^${selector} \\{[^}]*\\}`, "m"))?.[0] || "";
+  assert.match(rule("\\.replay-panel-toolbar \\.accent-action"), /white-space: nowrap;/);
+  assert.match(rule("\\.replay-response-copy"), /text-overflow: ellipsis;\n  white-space: nowrap;/, "nor does what stands there once it is shown");
+  assert.match(rule("\\.replay-response-copy:empty"), /display: none;/, "nothing is told, which takes no gap");
+});

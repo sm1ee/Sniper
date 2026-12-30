@@ -84,7 +84,7 @@ function fixture(surface) {
   ], {
     state, els, document, HTMLElement, browserMenu: null, activeConfirmDialog: null,
     moveHistorySelection: select("http-history"), moveWebsocketSelection: select("ws-sessions"),
-    moveFrameSelection: select("ws-frames"), findingsArrowNav: select("findings"),
+    moveFrameSelection: select("ws-frames"), findingsArrowNav: (direction, more) => select(more ? "findings, one more" : "findings")(direction),
     moveSessionSelection: forbidden("Dashboard selection"),
     getWsReplayFrames: tab => tab ? frames : [],
     wsReplayRenderedFrameWindow: inputFrames => ({ frames: inputFrames }),
@@ -177,11 +177,17 @@ for (const surface of surfaces) {
 
 for (const key of ["ArrowUp", "ArrowDown"]) {
   test(`Findings: modified ${key} leaves selection alone`, () => {
-    for (const modifier of ["metaKey", "ctrlKey", "altKey", "shiftKey"]) {
+    for (const modifier of ["metaKey", "ctrlKey", "altKey"]) {
       const f = fixture("findings");
       assert.equal(f.key(key, f.node(), { [modifier]: true }).defaultPrevented, false);
       assertUnchanged(f);
     }
+  });
+
+  test(`Findings: Shift+${key} selects one more`, () => {
+    const f = fixture("findings");
+    assert.equal(f.key(key, f.node(), { shiftKey: true }).defaultPrevented, true);
+    assert.deepEqual(f.selected, [["findings, one more", key === "ArrowUp" ? -1 : 1]]);
   });
 
   test(`Findings: ${key} leaves native controls and contenteditable text alone`, () => {

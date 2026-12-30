@@ -35,6 +35,7 @@ function fixture() {
     HTTP_METHOD_TOKEN_RE: /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/,
     showToast: (...args) => toasts.push(args), createReplayTab: () => ({ id: `synthetic-${nextId++}` }),
     setActiveTool: tool => { state.activeTool = tool; },
+    getCMView: () => ({ view: { focus() { document.activeElement = renders.at(-1); } } }),
     renderToolPanels: () => renders.push(JSON.parse(JSON.stringify(state.replayTabs.at(-1)))),
     scheduleWorkspaceStateSave() {}, // Explicitly inert: this fixture never saves a workspace.
     isModalVisible: node => !node.classList.contains('hidden'),
@@ -61,6 +62,14 @@ function parsed(c, text) {
 function headers(result, name) {
   return Array.from(result.headers).filter(h => h.name.toLowerCase() === name).map(h => h.value);
 }
+
+// The button of an empty Replay is gone by then, and takes the focus with it.
+test('an import ends in the imported request', () => {
+  const f = fixture();
+  f.importText('curl https://example.com/synthetic');
+  assert.equal(f.renders.length, 1);
+  assert.equal(f.c.document.activeElement, f.renders[0]);
+});
 
 for (const option of ['-X MiXeD', '-XMiXeD', '--request MiXeD', '--request=MiXeD']) {
   test(`explicit method preserves the supplied token (${option})`, () => {

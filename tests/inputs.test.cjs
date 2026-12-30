@@ -117,6 +117,12 @@ test("it says where an address goes, or that none does, also beside the result",
   assert.deepEqual(it.lines(), ["GET /search: q, sort, page", addresses, "Nothing reacted."]);
 });
 
+test("it says what else is tried in which values, a line for each", async () => {
+  const tries = ["file: also as a path, up to /etc/passwd or win.ini"], addresses = "url: also with an address";
+  const it = await dialog(() => ({ ...plan, tries, says: "Nothing reacted.", values: [] }), () => ({ ...plan, tries, addresses }));
+  assert.deepEqual(it.lines().slice(1, 3), [...tries, addresses]);
+});
+
 test("what is unclear for one reason is said once", async () => {
   const why = "the page changes by itself";
   const values = plan.values.map((name) => ({ name, came: "unclear", says: why }));
@@ -143,6 +149,19 @@ test("a request that can change data says so, and no key sends it at once", asyn
   assert.deepEqual(it.buttons(), ["Check again", "Close"]);
 });
 
+test("a request with a password says how often it goes out, and no key sends it at once", async () => {
+  const says = "This request has a password (pin).", tries = [says, "Not tried: pin."];
+  for (const show of [open, guess]) {
+    Node.focused = null;
+    const it = await dialog(() => ({ ...plan, says: "Nothing reacted.", values: [] }), (asked) => ({ ...plan, in: asked.in, names: 9, tries, can_lock: true }), show);
+    const warnings = it.page.all("p").filter((line) => line.className === "recon-warning");
+    assert.deepEqual([it.lines()[1], ...warnings.map((line) => line.textContent)], [says, says]);
+    assert.equal(Node.focused, it.button("Cancel"));
+    await it.submit();
+    assert.equal(it.asked[1][1].can_lock, true);
+  }
+});
+
 test("closing the window ends it, and an error is said", async () => {
   const refused = await dialog(() => result, () => ({ ok: false, text: async () => "shop.example.com is outside Scope." }));
   assert.deepEqual(refused.lines(), ["shop.example.com is outside Scope."]);
@@ -166,6 +185,7 @@ test("Stop asks for what was found by then, and the window shows it", async () =
   const says = "Stopped after 43 requests. 1 value unclear: the check ended before it was sure.";
   it.stopped = () => found({ ...result, says });
   await it.submit();
+  assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
   it.button("Stop").listeners.click();
   assert.equal(it.lines()[1], "Stopping…");
   await settle();

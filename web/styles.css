@@ -467,7 +467,7 @@ body[data-theme="paper"] {
   --code-gutter-text: rgba(88, 74, 58, 0.5);
   --token-method-color: #8f6a45;
   --token-target-color: #6f7386;
-  --token-url-color: #6f7386;
+  --token-url-color: #5a6374;
   --token-query-value-color: #5c5145;
   --token-info-color: #687588;
   --token-plain-color: #5c5145;
@@ -3278,6 +3278,11 @@ a.secondary-action {
   display: none;
 }
 
+/* The tab of Settings has the same word: its bar with Save is not on the other tabs. */
+.proxy-shell:not(:has(#proxySettingsSaveBar:not(.hidden), #historyRetentionSave:enabled, #upstreamPeerSave:enabled)) .sub-tab .match-replace-unsaved {
+  display: none;
+}
+
 /* Logger has no view strip either: it is one list to the edges. */
 .logger-shell {
   grid-template-rows: minmax(0, 1fr);
@@ -3839,15 +3844,16 @@ a.secondary-action {
 }
 
 /* The search of HTTP comes first and takes what is free. What is told beside it
-   has one width, whatever it says, so no count that grows moves the bar. */
+   has one width, whatever it says, so no count that grows moves the bar. All of
+   it is one line in a window 1000 wide with the session list. */
 #filterBar > .search-box {
-  flex: 1 1 200px;
+  flex: 1 1 180px;
   max-width: none;
 }
 
 .filter-facts {
   display: flex;
-  flex: 0 1 clamp(200px, 26cqi, 360px);
+  flex: 0 1 clamp(170px, 24cqi, 360px);
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -4076,8 +4082,8 @@ input.switch-input:focus-visible {
 }
 
 .history-table .col-index {
-  /* Room for five digits at any text size, and for the dot of a color tag. */
-  width: max(var(--history-col-index, 48px), calc(5ch + 28px));
+  /* Room for six digits at any text size, and for the dot of a color tag. */
+  width: max(var(--history-col-index, 48px), calc(6ch + 28px));
 }
 
 .history-table .col-host {
@@ -4248,6 +4254,17 @@ input.switch-input:focus-visible {
 .frame-table tr.frame-selected > td {
   background: var(--point-soft);
 }
+
+/* The quiet and the toned text of a row fell to 4.3:1 on that fill, and to 3:1
+   where the wash of a finding or a colour is in it. */
+.history-row.selected {
+  --text-dim: color-mix(in srgb, var(--text-soft) 60%, var(--text));
+}
+
+.history-row.selected .status-pill-row.ok { color: color-mix(in srgb, var(--success) 40%, var(--text)); }
+.history-row.selected .status-pill-row.info { color: color-mix(in srgb, var(--info) 40%, var(--text)); }
+.history-row.selected .status-pill-row.warn { color: color-mix(in srgb, var(--warning) 40%, var(--text)); }
+.history-row.selected .status-pill-row.error { color: color-mix(in srgb, var(--danger) 40%, var(--text)); }
 
 .cell-host,
 .cell-narrow {
@@ -4526,7 +4543,7 @@ input.switch-input:focus-visible {
 }
 
 .is-empty :is(.editor-shell, .editor-panel, .render-view, .view-tabs, .mr-toggle, .ws-handshake-tabs, .pane-footer, .inspector-content, #interceptDetailActions),
-#websocketWorkbench.is-empty .websocket-frames-column .history-table-shell {
+#websocketWorkbench.is-empty .websocket-frames-column :is(.history-table-shell, .search-box, #websocketFrameMeta) {
   visibility: hidden;
 }
 
@@ -5250,6 +5267,8 @@ body.pane-resizing-y {
   flex-direction: column;
 }
 
+.sequence-steps-container > .empty-copy { padding: 12px 14px; }
+
 .sequence-step-card {
   border-bottom: 1px solid var(--line);
   padding: 12px 14px;
@@ -5517,6 +5536,12 @@ body.pane-resizing-y {
   text-align: left;
   cursor: pointer;
   overflow-wrap: anywhere;
+}
+/* A name can be a whole path. The editor has all of it. */
+.sequence-list-card .seq-select {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .sequence-shell .seq-select:focus-visible {
   outline: 2px solid var(--point);
@@ -6297,6 +6322,24 @@ button.target-path-item:focus-visible {
   flex-direction: column;
 }
 
+/* As high as the head of the handshake beside it. */
+.websocket-frames-column > .panel-toolbar {
+  padding-block: 4px 2px;
+}
+
+.websocket-frames-column .search-box {
+  flex: 0 1 240px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+#websocketFrameMeta {
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .websocket-frames-column .history-table-shell {
   flex: 1 1 0;
   min-height: 80px;
@@ -6541,6 +6584,8 @@ button.target-path-item:focus-visible {
 .frame-table td:nth-child(3) { width: calc(5ch + 8px); }
 .frame-table th:nth-child(4),
 .frame-table td:nth-child(4) { width: calc(6ch + 8px); }
+/* Where a connection of a WebSocket tab opened, between its frames. */
+.frame-table .frame-connection td { width: auto; color: var(--text-dim); }
 
 .panel-toolbar,
 .replay-header {
@@ -8477,9 +8522,11 @@ button.utility-button.replay-tab-add {
   margin-right: auto;
 }
 
-/* Up to three pixels taller than the tabs, which would move the response under it. */
+/* Up to three pixels taller than the tabs, which would move the response under
+   it, as a second line of its words would. */
 .replay-panel-toolbar .accent-action {
   margin-block: -2px;
+  white-space: nowrap;
 }
 
 .replay-workbench > .panel-card {
@@ -8510,7 +8557,14 @@ button.utility-button.replay-tab-add {
 .replay-response-copy {
   margin: 0;
   max-width: min(320px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   text-align: right;
+}
+
+.replay-response-copy:empty {
+  display: none;
 }
 
 .replay-workbench > .panel-card:has(> .replay-sign-in-line:not(.hidden)) {
@@ -8535,12 +8589,6 @@ button.utility-button.replay-tab-add {
 
 .replay-sign-in-line > button {
   flex: none;
-}
-
-/* Many names scroll here, and the menu stays in the window. */
-.replay-sign-in-menu {
-  max-height: 200px;
-  overflow-y: auto;
 }
 
 .settings-form {
@@ -8823,8 +8871,10 @@ button.utility-button.replay-tab-add {
   width: min(1080px, 100%);
 }
 
-/* Near the top, so the field stays where it is while the list gets shorter. */
-.go-to-backdrop {
+/* Near the top, so the field stays where it is while the list gets shorter, and
+   the title of a check when its result comes. */
+.go-to-backdrop,
+.modal-backdrop:has(> .access-form) {
   place-items: start center;
   padding-top: 12svh;
 }
@@ -9161,9 +9211,18 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
   /* Keep identity columns readable in both queues; narrower panes scroll
      inside their existing table shell instead of crushing every column. The
-     queue's box is 395px between the session list and the agent in a window
-     1440 wide, so that window shows every column with no scroll. */
-  min-width: 394px;
+     queue's box is 364px beside the session list in a window 1000 wide, so
+     that window shows every column with no scroll. */
+  min-width: 360px;
+}
+
+.mini-table.intercept-queue-table :is(th, td) {
+  padding-inline: 8px;
+}
+
+/* In line with the titles above it. */
+.mini-table.intercept-queue-table :is(th, td):first-child {
+  padding-left: 14px;
 }
 
 .intercept-queue-table td,
@@ -9173,8 +9232,8 @@ button.utility-button.replay-tab-add {
   text-overflow: ellipsis;
 }
 
-.iq-col-method { width: 72px; }
-.iq-col-status { width: 70px; }
+.iq-col-method { width: 70px; }
+.iq-col-status { width: 68px; }
 /* Six table cells across the replace rules and both intercept queues carry
    .text-truncate, and it was never defined — so a long value in a
    table-layout:fixed cell did not shrink the column, it overflowed and printed
@@ -9193,7 +9252,7 @@ button.utility-button.replay-tab-add {
    old, and the width a date took is Host's and Path's. */
 .iq-col-host { width: auto; max-width: 0; }
 .iq-col-path { width: auto; max-width: 0; }
-.iq-col-time { width: 76px; }
+.iq-col-time { width: 68px; }
 
 .intercept-rules-header {
   border-top: 1px solid var(--line);
@@ -9370,7 +9429,7 @@ button.utility-button.replay-tab-add {
   align-items: center;
   justify-content: flex-end;
   padding: 14px 18px 18px;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid var(--line);
 }
 
 @media (max-width: 1480px) {
@@ -9734,7 +9793,8 @@ button.utility-button.replay-tab-add {
 }
 
 /* The files of a source map, beside the one that the editor has. */
-.editor-shell.has-source-files {
+:is(.editor-shell, .editor-panel).has-source-files {
+  display: grid;
   grid-template: minmax(0, 1fr) / minmax(150px, 32%) minmax(0, 1fr);
 }
 
@@ -9812,15 +9872,23 @@ button.utility-button.replay-tab-add {
   background: var(--point-soft);
 }
 
-.source-file > span {
+.source-file span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.source-file > :first-child {
+/* What does not fit goes out of the middle, and an end that is too long for a
+   narrow list by itself loses its first signs. */
+.source-name {
+  display: flex;
   flex-shrink: 0;
+  justify-content: flex-end;
   max-width: 75%;
+}
+
+.source-name > :last-child {
+  flex-shrink: 0;
 }
 
 .source-folder,
@@ -10011,6 +10079,11 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-2xs, 10px);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.context-menu-item[data-menu-group]::after {
+  content: "›";
+  color: var(--text-dim);
 }
 
 .context-menu-item:disabled {
@@ -10206,6 +10279,14 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
 }
 
+/* As close to Connect as the one of an HTTP tab is to Send. */
+.ws-action-bar .replay-history-button {
+  min-height: var(--control-h);
+  margin-left: -6px;
+  border-radius: 6px;
+  font-size: var(--font-xs);
+}
+
 .ws-status-bar {
   display: flex;
   align-items: center;
@@ -10241,48 +10322,26 @@ button.utility-button.replay-tab-add {
   color: var(--text-dim);
 }
 
-.ws-message-highlight-shell {
-  position: relative;
+.cm-container.ws-message-editor {
+  display: flex;
+  height: auto;
   min-height: 144px;
   max-height: 500px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--panel-code);
-  overflow: hidden;
-}
-.ws-message-highlight-shell:focus-within {
-  border-color: var(--point-border);
-}
-.ws-message-editor-hidden {
-  display: none !important;
-}
-.ws-message-highlight {
-  min-height: 144px;
-  max-height: 500px;
-  overflow: auto;
-  margin: 0;
-  padding: 8px;
-  font-family: var(--mono);
-  font-size: var(--font-sm);
-  color: var(--text);
-  background: transparent;
-  white-space: pre-wrap;
-  word-break: break-word;
-  outline: none;
-  cursor: text;
   resize: vertical;
 }
-.ws-message-highlight:empty::before {
-  content: attr(data-placeholder);
-  color: var(--text-dim);
-  pointer-events: none;
+.ws-message-editor:focus-within {
+  border-color: var(--point-border);
 }
-.ws-message-highlight .json-key { color: var(--token-info-color); }
-.ws-message-highlight .json-string { color: var(--token-string-color); }
-.ws-message-highlight .json-number { color: var(--info); }
-.ws-message-highlight .json-bool { color: var(--warning); }
-.ws-message-highlight .json-null { color: var(--warning); }
-.ws-message-highlight .json-punct { color: var(--text-dim); }
+.ws-message-editor .cm-editor {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  /* Leaves the corner to the grip of the box around it. */
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 15px), calc(100% - 15px) calc(100% - 15px), calc(100% - 15px) 100%, 0 100%);
+}
 
 .ws-editor-actions {
   display: flex;
@@ -11450,13 +11509,14 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 /* The selected card's gold arrows flow from source to target: each dash pattern
    moves one period per cycle, all at 20px/s. A redirect is solid, so it takes
    long dashes only while selected; undirected peer lines stay still, and reduced
-   motion keeps every line as drawn. */
+   motion keeps every line as drawn. Behind another window they stop. */
 @media (prefers-reduced-motion: no-preference) {
   .service-map-edge.selected:not(.peer-observation) { animation: service-map-flow-18 0.9s linear infinite; }
   .service-map-edge.selected[data-relationship="redirect_instruction"] { stroke-dasharray: 14 4; }
   .service-map-edge.selected.header-declaration { animation: service-map-flow-11 0.55s linear infinite; }
   .service-map-edge.selected.body-reference { animation: service-map-flow-7 0.35s linear infinite; }
   .service-map-edge.selected.preconnect-hint { animation: service-map-flow-6 0.3s linear infinite; }
+  .service-map-canvas.is-behind .service-map-edge.selected { animation-play-state: paused; }
 }
 @keyframes service-map-flow-6 { to { stroke-dashoffset: -6; } }
 @keyframes service-map-flow-7 { to { stroke-dashoffset: -7; } }
@@ -11510,6 +11570,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .recon-limits summary { cursor: pointer; color: var(--text-soft); }
 .recon-limit-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
 .recon-notice { margin: 0; padding: 10px; color: var(--info); overflow-wrap: anywhere; }
+.recon-form .recon-notice { padding: 0; }
 .recon-notice.recon-error, .recon-warning { color: var(--warning); }
 .recon-jobs { overflow: auto; }
 .recon-job { padding: 10px 14px; border-top: 1px solid var(--line); }
@@ -11636,7 +11697,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .access-choices { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .access-choices > span { color: var(--text-soft); font-size: var(--font-xs); }
 .access-choices:empty { display: none; }
-.access-form { width: min(460px, 100%); }
+.access-form { width: min(460px, 100%); max-height: calc(88svh - 20px); }
 .access-form .modal-body { display: grid; gap: 14px; }
 .access-form .recon-help { font-variant-numeric: tabular-nums; }
 /* Away from Stop: a press that comes as the run ends must not start another. */
@@ -11644,13 +11705,18 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .at-once-what { overflow-wrap: anywhere; }
 .at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
 .at-once-answers[role="radiogroup"] { gap: 8px 20px; }
-/* Room for a line and a row of answers from the start: the dialog is centred, so
-   its Send would go down under the hand that presses it again. */
+/* Room for a line and a row of answers from the start, or its Send would go down
+   under the hand that presses it again. */
 .access-form .at-once-says { min-height: 1.45em; }
 .at-once-says + .at-once-answers { min-height: var(--control-h); }
 .at-once-answers .secondary-action { min-height: var(--control-h); padding: 0 12px; font-size: var(--font-xs); }
 .around-ways { flex-direction: column; align-items: flex-start; }
 .around-ways .secondary-action { max-width: 100%; height: auto; padding-block: 5px; font-family: var(--mono); text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.access-form details { display: block; }
+.access-form summary { color: var(--text-soft); font-size: var(--font-xs); overflow-wrap: anywhere; cursor: pointer; }
+.check-change-also { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 8px 14px; align-items: center; max-height: 176px; margin: 5px -3px -3px; padding: 3px; overflow-y: auto; }
+.check-change-also > input { min-width: 0; }
+.check-change-also .recon-check { overflow-wrap: anywhere; }
 .check-change-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font: var(--font-xs) / 1.5 var(--mono); overflow-wrap: anywhere; }
 :is(.at-once-answers, .check-change-list, .access-form .settings-field)[hidden], .access-form .recon-help:empty:not(.at-once-says) { display: none; }
 @container workspace (max-width: 700px) {
@@ -11754,6 +11820,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .templates-results-table .templates-match-mark { color: var(--point-text, var(--point)); text-align: center; }
 /* A scan's card is the way to its results. */
 .templates-job { cursor: pointer; }
+button.recon-job-target { padding: 2px 0; border: 0; border-radius: 3px; background: none; color: inherit; text-align: left; cursor: pointer; }
 .templates-job:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .templates-job.recon-selected { background: var(--point-soft); }
 /* The two parts of an exchange, edge to edge; the pane scrolls as one. */
@@ -12132,7 +12199,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .tcp-history .filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .tcp-history .filter-actions { flex: 1 1 480px; flex-wrap: wrap; min-width: 0; }
 #tcpHistoryStatus { white-space: normal; overflow-wrap: anywhere; cursor: default; }
-.tcp-history .history-table-shell:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.history-table-shell:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 .tcp-table { table-layout: fixed; min-width: 856px; }
 .tcp-table th { position: relative; white-space: nowrap; cursor: pointer; }
 .tcp-table .tcp-col-index { width: 52px; }

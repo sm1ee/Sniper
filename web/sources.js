@@ -1,13 +1,18 @@
 // The original source in a captured source map: Sources, beside Pretty and Raw
-// in HTTP. The server reads the map (src/source_maps.rs). Here is the list of its
-// files; the one that is chosen stands in the pane's own editor, so that search
-// and copy work on it as they do on a response.
+// in HTTP and in Replay. The server reads the map (src/source_maps.rs). Here is
+// the list of its files; the one that is chosen stands in the pane's own editor,
+// so that search and copy work on it as they do on a response.
 (function (root) {
   "use strict";
   // A few files are found without looking for them.
   const FILTERED_FROM = 12;
+  // `-10.stories.tsx`, or the hash of a chunk: all the extensions of a name, and
+  // some signs before them.
+  const END = /[^.]{0,6}(?:\.[^.]*)*$/;
+  const LONGEST_END = 16;
 
   const known = new WeakMap();
+  let lists = 0;
 
   function hasTexts(text) {
     // The JSON of a map, which can have `)]}'` before it.
@@ -44,8 +49,9 @@
   }
 
   // `load(id, name)` asks the server for the files, or for one with its text.
-  // `changed()` draws the pane again.
-  function createController({ shell, load, changed }) {
+  // `changed()` draws the pane again. `inTab(id)` says whether a tab still has a
+  // response, which then opens at the file that was chosen last.
+  function createController({ shell, load, changed, inTab = () => false }) {
     const make = (tag, className, attributes = {}) => {
       const element = Object.assign(document.createElement(tag), { className });
       for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
@@ -67,18 +73,32 @@
     head.append(filterBox, librariesBox);
     panel.append(head, partial, list);
 
-    let id = "", files = [], found = [], chosen = null, reading = false;
+    const part = `sourceFile${lists += 1}-`;
+    let id = "", tab, files = [], found = [], chosen = null, reading = false;
+    // The name of the file that was chosen last, by response.
+    const last = new Map();
     // What the editor has: the text of a file, or why there is none.
     let shown = { text: "", name: "" };
     let rowHeight = 24;
 
+    // The end of a name tells files apart too, so what does not fit goes out of
+    // the middle: the start gives way (styles.css), and the end stays.
+    function fileName(text) {
+      const name = make("span", "source-name");
+      // Half a sign stays with its other half.
+      const end = END.exec(text)[0].slice(-LONGEST_END).replace(/^[\uDC00-\uDFFF]/, "");
+      const parts = [text.slice(0, text.length - end.length), end].filter(Boolean);
+      // A space at the cut would not be drawn.
+      name.append(...parts.map((part) => Object.assign(make("span", ""), { textContent: part.replace(/\s/g, "\u00a0") })));
+      return name;
+    }
+
     function row(file, at) {
       const slash = file.name.lastIndexOf("/");
       const element = make("div", "source-file", {
-        role: "option", id: `sourceFile${at}`, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, title: file.source,
+        role: "option", id: part + at, "aria-selected": String(file === chosen), "aria-setsize": found.length, "aria-posinset": at + 1, "aria-label": file.name, title: file.source,
       });
-      const name = make("span", ""), folder = make("span", "source-folder");
-      name.textContent = file.name.slice(slash + 1);
+      const name = fileName(file.name.slice(slash + 1)), folder = make("span", "source-folder");
       folder.textContent = file.name.slice(0, Math.max(0, slash));
       element.append(name, folder);
       element.dataset.at = at;
@@ -99,7 +119,7 @@
       }
       const at = found.indexOf(chosen);
       if (at < first || at >= last) list.removeAttribute("aria-activedescendant");
-      else list.setAttribute("aria-activedescendant", `sourceFile${at}`);
+      else list.setAttribute("aria-activedescendant", part + at);
       const real = found.length ? rows.firstElementChild?.offsetHeight : 0;
       if (real && real !== rowHeight) { rowHeight = real; draw(); }
     }
@@ -124,10 +144,14 @@
       // One that could not be read is asked for again.
       if (!file || file === chosen && (reading || shown.name)) return;
       chosen = file;
+      last.set(id, file.name);
       reveal();
       draw();
       if (!reading) read();
     }
+
+    // The pane has another view while the list is out of sight.
+    const redraw = () => { if (panel.parentElement === shell) changed(); };
 
     // One at a time: a key that is held down goes past files that nobody reads.
     async function read() {
@@ -139,7 +163,7 @@
       const late = setTimeout(() => {
         if (!chosen) return;
         shown = { text: "Loading the file…", name: "" };
-        changed();
+        redraw();
       }, 400);
       try {
         now = { text: (await load(id, file.name)).files[0].text, name: file.name };
@@ -153,10 +177,11 @@
         return;
       }
       shown = now;
-      changed();
+      redraw();
     }
 
     async function open(of) {
+      for (const it of last.keys()) if (!inTab(it)) last.delete(it);
       id = of;
       files = [];
       chosen = null;
@@ -176,9 +201,9 @@
       find();
       list.scrollTop = 0;
       draw();
-      if (files.length) return choose(found[0]);
+      if (files.length) return choose(found.find((file) => file.name === last.get(of)) ?? found[0]);
       shown = { text: map.says || "The source map has no source in it.", name: "" };
-      changed();
+      redraw();
     }
 
     filter.addEventListener("input", () => { find(); list.scrollTop = 0; draw(); });
@@ -200,9 +225,13 @@
     if (root.ResizeObserver) new root.ResizeObserver(() => { if (list.clientHeight) draw(); }).observe(list);
 
     return {
-      // What the editor shows for this record; the list comes beside it.
-      show(record) {
-        if (record.id !== id) open(record.id);
+      // What the editor shows for this record; the list comes beside it. Another
+      // tab can have the same one, and what was typed in the filter is not of it.
+      show(record, of) {
+        if (record.id !== id || of !== tab) {
+          tab = of;
+          open(record.id);
+        }
         if (panel.parentElement !== shell) {
           shell.classList.add("has-source-files");
           shell.prepend(panel);

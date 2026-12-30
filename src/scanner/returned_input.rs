@@ -118,8 +118,10 @@ pub(crate) async fn permit() -> Option<SemaphorePermit<'static>> {
 enum Place {
     /// Text, or a tag outside of quotes.
     Open,
-    /// An attribute, or a string of a script, that this quote ends.
+    /// An attribute that this quote ends.
     Quoted(char),
+    /// A string of a script, that this quote ends, or the script itself.
+    InScript(char),
     /// What only this text ends.
     Until(&'static str),
 }
@@ -174,7 +176,7 @@ fn place_at(page: &str, at: usize) -> Place {
                 let ends = find(end, from);
                 if ends.is_none_or(|ends| ends >= at) {
                     let string = (name == "script").then(|| string_at(&page[from + 1..at]));
-                    return string.flatten().map_or(Place::Until(end), Place::Quoted);
+                    return string.flatten().map_or(Place::Until(end), Place::InScript);
                 }
                 from = ends.unwrap_or(from);
             }
@@ -210,20 +212,31 @@ fn string_at(script: &str) -> Option<char> {
 
 /// Where the page has this value in a place that one of its signs changes.
 fn unescaped(page: &str, value: &str) -> Option<(usize, char)> {
+    let has = |end: &str| value.to_ascii_lowercase().contains(end).then_some('<');
     // A page with a hundred of them says no more with the last.
     page.match_indices(value).take(20).find_map(|(at, _)| {
+        // `lamp"` stands in any `alt="Desk lamp"`. What was sent has the quote of the page
+        // behind its own.
+        let ends = |quote: char| {
+            let is_last = value.find(quote)? + 1 == value.len();
+            let is_sent = !is_last || page[at + value.len()..].starts_with(quote);
+            is_sent.then_some(quote)
+        };
         let sign = match place_at(page, at) {
             Place::Open => MARKUP.is_match(value).then_some('<'),
-            Place::Quoted(quote) => value.contains(quote).then_some(quote),
-            Place::Until(end) => value.to_ascii_lowercase().contains(end).then_some('<'),
+            Place::Quoted(quote) => ends(quote),
+            Place::InScript(quote) => ends(quote).or_else(|| has("</script")),
+            Place::Until(end) => has(end),
         };
-        // A string of a script ends with the script too.
-        let sign = sign.or_else(|| {
-            (value.to_ascii_lowercase().contains("</script")
-                && matches!(place_at(page, at), Place::Quoted(_)))
-            .then_some('<')
-        });
         sign.map(|sign| (at, sign))
+    })
+}
+
+/// Whether the page of this record has the text in a string of a script.
+pub(crate) fn is_in_a_script(record: &TransactionRecord, text: &str) -> bool {
+    page(record).is_some_and(|page| {
+        let mut all = page.match_indices(text).take(20);
+        all.any(|(at, _)| matches!(place_at(&page, at), Place::InScript(_)))
     })
 }
 
@@ -270,7 +283,7 @@ pub(crate) fn findings(
 /// had sent it. With no page to compare, one tag alone counts as the page's, and
 /// so do signs alone: `"` ends each attribute.
 fn stood_there(store: &TransactionStore, record: &TransactionRecord, value: &str) -> bool {
-    let earlier = store.earlier_pages(record, EARLIER_PAGES);
+    let earlier = store.earlier_pages(record, EARLIER_PAGES, |_| true);
     let mut unsent = (earlier.iter())
         .filter(|it| !sent(it).iter().any(|(_, sent)| sent.contains(value)))
         .filter_map(page)
@@ -338,6 +351,8 @@ mod tests {
         // `x"<b>` in a query, and `x'` in the same way.
         const BOTH: &str = "/s?q=x%22%3Cb%3E";
         const APOSTROPHE: &str = "/s?q=x%27y";
+        // `lamp"`, which ends an attribute of the page's own too.
+        const LAST: &str = "/s?q=lamp%22";
         for (why, path, body, comes_back) in [
             ("in the text", BOTH, r#"<p>x"<b></p>"#, true),
             ("escaped", BOTH, "<p>x&quot;&lt;b&gt;</p>", false),
@@ -396,6 +411,43 @@ mod tests {
                 "a script that ends",
                 "/s?q=%3C/script%3E%3Cb%3E",
                 r#"<script>a="</script><b>"</script>"#,
+                true,
+            ),
+            // It ends no attribute, and a browser reads no tag in one.
+            (
+                "a script that ends in an attribute",
+                "/s?q=%3C/script%3E%3Cb%3E",
+                r#"<input value="</script><b>">"#,
+                false,
+            ),
+            (
+                "the quote of the page",
+                LAST,
+                r#"<img alt="Desk lamp"><a href="/lamp">"#,
+                false,
+            ),
+            (
+                "and one before it",
+                LAST,
+                r#"<img alt="Desk lamp"><input value="lamp"">"#,
+                true,
+            ),
+            (
+                "the quote of a script",
+                LAST,
+                r#"<script>a="Desk lamp"</script>"#,
+                false,
+            ),
+            (
+                "and one before that",
+                LAST,
+                r#"<script>a="lamp""</script>"#,
+                true,
+            ),
+            (
+                "a quote with more behind it",
+                "/s?q=lamp%22x",
+                r#"<img title="lamp"x in shop">"#,
                 true,
             ),
             ("no sign", "/s?q=shoes", "<p>shoes</p>", false),

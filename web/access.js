@@ -304,7 +304,7 @@
           line.children[1].prepend(element("span", "access-host", rows[index].host.replace(/^https?:\/\//, "")));
         });
       }
-      els.Empty.textContent = !checks ? "" : !open ? "No checks yet. In HTTP, right-click a request and choose Check access…"
+      els.Empty.textContent = !checks ? "" : !open ? "No checks yet. In HTTP, right-click a request and choose Check ▸ Check access…"
         : rows.length ? "" : nothingLine(open);
       els.Empty.hidden = !els.Empty.textContent;
     }

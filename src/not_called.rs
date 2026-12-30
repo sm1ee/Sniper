@@ -11,7 +11,10 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Bound::{Included, Unbounded},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Mutex,
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +32,7 @@ use crate::{
     service_map_openapi::static_path,
     session::SessionContext,
     source_maps::{self, is_map_path},
+    store::ReadBodies,
 };
 
 pub use requests::Described;
@@ -381,6 +385,15 @@ pub(crate) fn distinct(named: Vec<Named>) -> Vec<Named> {
     left.map(|(it, ())| it).collect()
 }
 
+/// What the paths of one API begin with: `/v1` is another version of `/v2`.
+fn beginning(part: &str) -> String {
+    let version = part.strip_prefix('v').filter(|it| !it.is_empty());
+    match version.is_some_and(|it| it.bytes().all(|byte| byte.is_ascii_digit())) {
+        true => "v{number}".to_string(),
+        false => part.to_string(),
+    }
+}
+
 /// The paths that requests went to, with their origin and methods.
 type Called = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
 
@@ -728,6 +741,18 @@ impl TextsRead {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// What was read of a text before, if it says the same today.
+    fn kept(
+        &self,
+        id: &Uuid,
+        bodies: Uuid,
+        page: &Url,
+        graphql: &Option<Url>,
+    ) -> Option<Arc<TextRead>> {
+        let kept = self.all().get(id).cloned();
+        kept.filter(|it| it.bodies == Some(bodies) && (&it.page, &it.graphql) == (page, graphql))
+    }
+
     /// Drops those that the list reads no more, and says how much room is left.
     fn room(&self, is_read: impl Fn(&Uuid) -> bool) -> usize {
         let mut texts = self.all();
@@ -951,45 +976,60 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     }
     let hosts: HashSet<String> = known.iter().map(|it| host_of(it).to_string()).collect();
     let (wanted, unwanted) = (include.clone(), exclude.clone());
-    let known = move |origin: &str| {
+    let known = Arc::new(move |origin: &str| {
         let host = host_of(origin);
         known.contains(origin)
             || !wanted.is_empty()
                 && !hosts.contains(host)
                 && is_host_in_scope(host, &wanted, &unwanted)
-    };
+    });
+    let has_scope = !include.is_empty();
     let missing = scripts::Missing::new(loaded, maps, include, exclude);
     let written = (Vec::new(), graphql::MOST_READ);
     let texts = session.texts_read.clone();
     let room = texts.room(|id| from.contains_key(id));
     let read = (Vec::new(), written, missing, 0, room);
+    let pages = Arc::new(pages);
+    // A full list takes nothing more, so nothing more is read for it.
+    let full = Arc::new(AtomicBool::new(false));
+    let ahead = {
+        let (texts, pages, known) = (texts.clone(), pages.clone(), known.clone());
+        let full = full.clone();
+        move |id, bodies, read: ReadBodies| {
+            let (page, _, graphql) = &pages[&id];
+            if full.load(Relaxed) || texts.kept(&id, bodies, page, graphql).is_some() {
+                return None;
+            }
+            let text = TextRead::of(&read()?, bodies, &pages[&id], &*known, graphql::MOST_READ);
+            Some(text.map(Arc::new))
+        }
+    };
     let named = session
         .store
-        .visit_with_bodies(ids, read, move |list, id, bodies, read| {
+        .visit_with_bodies(ids, read, ahead, move |list, id, bodies, ahead, read| {
             let (named, (written, left), missing, size, room) = list;
             if *size > MAX_NAMED {
+                full.store(true, Relaxed);
                 return;
             }
-            let kept = texts.all().get(&id).cloned();
-            let kept = kept.filter(|text| {
-                let (page, _, graphql) = &pages[&id];
-                text.bodies == Some(bodies)
-                    && (&text.page, &text.graphql) == (page, graphql)
-                    && text.spent < *left
-            });
-            let text = kept.or_else(|| {
-                let text = TextRead::of(&read()?, bodies, &pages[&id], &known, *left)?;
-                let text = Arc::new(text);
-                if let Some(rest) = room
-                    .checked_sub(text.size())
-                    .filter(|_| text.bodies.is_some())
-                {
+            let (page, _, graphql) = &pages[&id];
+            let kept = texts.kept(&id, bodies, page, graphql);
+            let is_new = kept.is_none();
+            // What was read with more left than there is now has more in it.
+            let text = match kept.map_or(ahead, |it| Some(Some(it))) {
+                Some(None) => None,
+                Some(Some(text)) if text.spent < *left => Some(text),
+                _ => read()
+                    .and_then(|row| TextRead::of(&row, bodies, &pages[&id], &*known, *left))
+                    .map(Arc::new),
+            };
+            let Some(text) = text else { return };
+            if is_new && text.bodies.is_some() {
+                if let Some(rest) = room.checked_sub(text.size()) {
                     *room = rest;
                     texts.all().insert(id, text.clone());
                 }
-                Some(text)
-            });
-            let Some(text) = text else { return };
+            }
             for it in text.named.iter().filter(|it| known(&it.origin)) {
                 *size += it.size();
                 named.push((it.clone(), By::Request(id)));
@@ -1032,6 +1072,32 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         endpoints: it.endpoints.len(),
     });
     let listed: Vec<_> = listed.collect();
+    // The script puts the address of its API in front of such a path, somewhere
+    // else. Where all paths that begin so went, this one goes too.
+    let mut begun: HashMap<_, BTreeSet<&String>> = HashMap::new();
+    for (origin, path) in called.keys() {
+        let origins = begun
+            .entry(path.first().map(|it| beginning(it)))
+            .or_default();
+        origins.insert(origin);
+    }
+    let named = named.into_iter().map(|(mut it, by): (Named, By)| {
+        let By::Request(id) = &by else {
+            return (it, by);
+        };
+        let page = from[id].2.origin().ascii_serialization();
+        let origins = begun.get(&it.parts().first().map(|it| beginning(it)));
+        let origin = origins
+            .filter(|all| all.len() == 1)
+            .and_then(|all| all.first());
+        if let Some(origin) = origin.filter(|_| !it.whole && it.origin == page) {
+            let (scheme, host) = origin.split_once("://").unwrap_or_default();
+            if has_scope || origin_is_same_site(&page, scheme, host) {
+                it.origin = origin.to_string();
+            }
+        }
+        (it, by)
+    });
     // What the person brought in stands before what a script says of the same.
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
@@ -1511,6 +1577,46 @@ mod tests {
         assert_eq!(list().await, [(debug, None)]);
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // The script puts the address of its API in front, which stands elsewhere in
+    // it. At the page's own origin the app answers `/v1/bills/7` with its start page.
+    #[tokio::test]
+    async fn a_path_of_a_script_is_where_the_paths_beside_it_went() {
+        let script = "get(`/v2/orders/${id}`);get(`/v1/bills/${id}`);get('/v2/admin/users');\
+            get('/settings/team');get('/api/export')";
+        // Of these requests, `false` is one to the page's own origin.
+        for (sent, expected) in [
+            (
+                &[(true, "/v2/orders/7")][..],
+                &["api /v1/bills/{id}", "api /v2/admin/users"][..],
+            ),
+            // The page's own origin has such paths too, or another one has.
+            (&[(true, "/v2/orders/7"), (false, "/v2/me")], &[]),
+            (&[(false, "/v2/orders/7")], &[]),
+            (&[(true, "/orders/7")], &[]),
+        ] {
+            let config = config();
+            let state = crate::state::AppState::new(config.clone()).unwrap();
+            let session = state.session().await;
+            let js = answered("/app.js".into(), "text/javascript", script);
+            session.store.insert(js).await;
+            for (is_api, path) in sent {
+                let mut row = answered(path.to_string(), "application/json", "{}");
+                if *is_api {
+                    row.host = "api.example.com".into();
+                }
+                session.store.insert(row).await;
+            }
+            let list = read(&session).await.endpoints.into_iter();
+            let list: Vec<_> = list
+                .filter(|it| it.origin == "https://api.example.com")
+                .map(|it| format!("api {}", it.path))
+                .collect();
+            assert_eq!(list, expected, "{sent:?}");
+            drop((session, state));
+            let _ = std::fs::remove_dir_all(config.data_dir);
+        }
     }
 
     // Its script has the same, and a tenth of its size.

@@ -36,8 +36,11 @@ use crate::{
     at_once::AtOnceRequest,
     event_log::{count_of, requests_sent, EventLevel},
     fuzzer::FuzzerDelay,
-    model::{EditableRequest, HeaderRecord, TransactionRecord},
-    proxy::{try_send_replay_request_for_session, SentFrom},
+    model::{EditableRequest, HeaderRecord, TransactionRecord, OTHER_SITE_NOTE},
+    proxy::{
+        is_websocket_upgrade_editable, send_handshake, try_send_replay_request_for_session,
+        SentFrom,
+    },
     scanner::percent_decode,
     session::SessionContext,
     sign_ins::{looks_signed_out, of, put_as, renewed},
@@ -45,11 +48,13 @@ use crate::{
 };
 
 pub(crate) mod around;
-mod cache;
+pub(crate) mod cache;
 pub(crate) mod change;
 pub(crate) mod inputs;
+pub(crate) mod other_site;
 pub(crate) mod params;
 pub(crate) mod plan;
+pub(crate) mod token;
 pub mod verdict;
 
 use cache::{Caches, Learned};
@@ -974,6 +979,11 @@ impl Going {
     pub(crate) fn is_stopped(&self) -> bool {
         self.progress.stopped.load(Ordering::Relaxed)
     }
+
+    /// One more request went out, and is over.
+    pub(crate) fn has_sent_one(&self) {
+        self.progress.sent.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Going {
@@ -1035,21 +1045,29 @@ impl Sender {
         if let Some(why) = self.is_over() {
             return Sent::nothing(why);
         }
-        let by_agent = self.agent.is_some();
-        let sent = try_send_replay_request_for_session(
-            Arc::clone(&self.state),
-            Arc::clone(&self.session),
-            sent.request.clone(),
-            sent.target.clone(),
-            sent.source_transaction_id,
-            sent.http_version.clone(),
-            SentFrom::Access {
-                by_agent,
-                note: self.note,
-            },
-            &[],
-        );
-        let (record, why) = match sent.await {
+        let from = SentFrom::Access {
+            by_agent: self.agent.is_some(),
+            note: self.note,
+        };
+        let (state, session) = (&self.state, &self.session);
+        // The other checks read an answer, and a WebSocket has none.
+        let is_other_site = self.note == OTHER_SITE_NOTE;
+        let sent = if is_other_site && is_websocket_upgrade_editable(&sent.request) {
+            send_handshake(state, session, sent.request.clone(), from, self.note).await
+        } else {
+            let sent = try_send_replay_request_for_session(
+                Arc::clone(state),
+                Arc::clone(session),
+                sent.request.clone(),
+                sent.target.clone(),
+                sent.source_transaction_id,
+                sent.http_version.clone(),
+                from,
+                &[],
+            );
+            sent.await
+        };
+        let (record, why) = match sent {
             Ok(record) => (Some(record), None),
             Err(error) => (error.record().cloned(), Some(error.to_string())),
         };

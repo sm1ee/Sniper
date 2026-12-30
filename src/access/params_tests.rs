@@ -146,7 +146,7 @@ fn the_names_that_are_listed() {
     }
     let query = listed_names(Part::Query);
     assert_eq!(query.iter().collect::<HashSet<_>>().len(), query.len());
-    for name in query {
+    for name in query.into_iter().chain(FLAGS) {
         assert!(is_a_name(name), "{name}");
     }
 
@@ -283,25 +283,25 @@ fn a_body_is_cut_where_its_parts_end() {
     for (body, expected) in [
         (
             "<li id=\"n12\">Red shoe</li>\r\n<li id=\"n7\">",
-            &["/li", "Red shoe", "li id=\"n0\""][..],
+            &["/li", "Red shoe", "li id=\"n#\""][..],
         ),
         (
             r#"{"at":"10:02:07.5","items":[{"name":"Old boot","price":4.50}]}"#,
             &[
-                "\"at\":\"0\"",
+                "\"at\":\"#\"",
                 "\"items\":",
                 "\"name\":\"Old boot\"",
-                "\"price\":0",
+                "\"price\":#",
             ],
         ),
         // A random word is no name of a class.
         (
             "<i class=navigation-container id=3f9ac07be21d4456>",
-            &["i class=navigation-container id=0"],
+            &["i class=navigation-container id=#"],
         ),
         (
             &format!("<a href=\"/s?q=1&debug={sent}\">"),
-            &["a href=\"/s?q=0\""],
+            &["a href=\"/s?q=#\""],
         ),
         ("", &[]),
     ] {
@@ -314,7 +314,35 @@ fn a_body_is_cut_where_its_parts_end() {
 #[tokio::test]
 async fn a_name_that_does_something_is_told_with_what_it_does() {
     let changes = "include_deleted changes the answer";
-    let cases: [(&str, &str, Page, &[&str]); 10] = [
+    let cases: [(&str, &str, Page, &[&str]); 12] = [
+        (
+            "a flag that is on by 1 alone",
+            "/me",
+            |it| {
+                let is_on = it.has("debug").as_deref() == Some("1");
+                page(if is_on {
+                    "<pre>DB_HOST=db.example.com</pre>"
+                } else {
+                    SHOES
+                })
+            },
+            &["debug=1 changes the answer"],
+        ),
+        (
+            "a flag that is on by true, in a page that repeats its address",
+            "/search?q=shoe",
+            |it| {
+                let is_on = it.has("is_admin").as_deref() == Some("true");
+                let more = if is_on {
+                    "<a href=/admin>Admin</a>"
+                } else {
+                    ""
+                };
+                let own = it.uri.to_string().replace('&', "&amp;");
+                page(&format!("{SHOES}{more}<link rel=canonical href=\"{own}\">"))
+            },
+            &["is_admin=true changes the answer"],
+        ),
         (
             "a hidden name",
             "/search?q=shoe",
@@ -690,7 +718,8 @@ async fn nothing_is_written_in_doubt() {
                 0..=6 => page(SHOES),
                 _ => status(403, "Blocked"),
             },
-            "the request as it is answers 403 now.",
+            "the request as it is answers 403 now: the app can have kept a name in your session, \
+             so sign in again.",
         ),
         (
             "a 500 now and then",
@@ -718,10 +747,47 @@ async fn nothing_is_written_in_doubt() {
     }
 }
 
-/// What of a page changes by itself, by chance and by which request in a row it is.
-type Moving = fn(&mut StdRng, usize) -> String;
+// "The request as it is answers 500" was all that the person heard of a session that the
+// run had left broken, in their browser too.
+#[tokio::test]
+async fn a_name_that_the_app_keeps_in_the_session_is_told() {
+    let kept = "Stopped: the request as it is answers 500 now: the app can have kept a name in \
+                your session, so sign in again.";
+    // Without a session there is nothing to keep it in.
+    for (cookie, expected) in [
+        (Some(("cookie", ADA)), kept),
+        (None, "Stopped: the request as it is answers 500."),
+    ] {
+        let lang = Arc::new(std::sync::Mutex::new("en".to_string()));
+        let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let (uri, headers) = (&uri, &headers);
+            let mut lang = lang.lock().unwrap();
+            if let Some(name) = (Asked {
+                uri,
+                headers,
+                at: 0,
+            })
+            .has("lang")
+            {
+                *lang = name;
+            }
+            let answer = match &**lang {
+                "en" => page(SHOES),
+                _ => status(500, "Failed to open lang/"),
+            };
+            async move { answer }
+        });
+        let app = App::with(router).await;
+        let id = app.walk("/shoes?q=red", &Vec::from_iter(cookie)).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        assert_eq!(answer["says"], expected, "{answer}");
+    }
+}
 
-const MOVING: [(&str, Moving); 16] = [
+/// What of a page changes by itself, by chance and by which request in a row it is.
+pub(in crate::access) type Moving = fn(&mut StdRng, usize) -> String;
+
+pub(in crate::access) const MOVING: [(&str, Moving); 16] = [
     ("an ad out of five in turn", |_, at| {
         let ads = ["Boots", "Laces", "Socks", "Polish", "Belts"];
         format!("<aside><b>{}</b> for less</aside>", ads[at % 5])
@@ -802,7 +868,7 @@ const MOVING: [(&str, Moving); 16] = [
 ];
 
 /// A word for each number, without a digit in it.
-fn letters(number: usize) -> String {
+pub(in crate::access) fn letters(number: usize) -> String {
     let letter = |it: usize| char::from(b'a' + (it % 26) as u8);
     format!("{}{}shoe", letter(number), letter(number / 26))
 }
@@ -882,6 +948,7 @@ async fn run_until<R: Into<Reply>>(
         session_id: app.session.id(),
         request: captured.to_string(),
         part,
+        can_lock: false,
         preview: false,
     };
     let plan = asked.plan(&app.session, &app.state).await.unwrap();
@@ -1254,4 +1321,82 @@ async fn only_a_get_or_head_in_scope_goes_out() {
     let why = run(&app, id, json!({})).await.unwrap_err();
     assert_eq!(why, format!("400 {} is outside Scope.", app.shop));
     assert!(sent(&app).await.is_empty());
+}
+
+// Who is refused before a name is read learns nothing of it.
+#[tokio::test]
+async fn a_server_that_refuses_each_request_says_nothing_of_a_name() {
+    let cases: [(Page, u16); 2] = [
+        (|_| status(401, "Who is it?"), 401),
+        (|_| status(404, "Not here"), 404),
+    ];
+    for (page, refused) in cases {
+        let app = serve(page).await;
+        let id = app.walk("/search?q=shoe", &[]).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.status) = (Uuid::new_v4(), Some(refused));
+        let id = record.id;
+        app.session.store.insert(record).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        let says = format!("Each request got {refused}, so nothing can be said.");
+        assert_eq!(answer["says"], says);
+    }
+}
+
+// Hundreds of requests with a wrong one lock an account.
+#[tokio::test]
+async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
+    let app = serve(|_| status(401, "Who is it?")).await;
+    for (name, value) in [("authorization", "Basic Ym9iOndyb25n"), ("x-pin", "4711")] {
+        let id = app.walk("/search?q=shoe", &[(name, value)]).await;
+        let mut record = app.session.store.get(id).await.unwrap();
+        (record.id, record.status) = (Uuid::new_v4(), Some(401));
+        let refused = record.id;
+        app.session.store.insert(record.clone()).await;
+        let shoes = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"Shoes", 5);
+        (record.id, record.status, record.response) = (Uuid::new_v4(), Some(200), Some(shoes));
+        let id = record.id;
+        app.session.store.insert(record).await;
+        for more in [
+            json!({ "preview": true }),
+            json!({ "can_lock": true }),
+            json!({ "can_lock": true, "in": "headers" }),
+        ] {
+            let why = run(&app, refused, more).await.unwrap_err();
+            assert!(why.contains("can lock an account"), "{why}");
+        }
+        let before = sent(&app).await.len();
+        // It was right when it was captured, and the person says whether it goes out.
+        let plan = run(&app, id, json!({ "preview": true })).await.unwrap();
+        let says = format!(
+            "This request has a password ({name}). It goes out up to {} times: if the password \
+             is wrong by now, the account can lock.",
+            plan["planned"]
+        );
+        assert_eq!(
+            (&plan["tries"][0], &plan["can_lock"]),
+            (&json!(says), &json!(true))
+        );
+        let why = run(&app, id, json!({})).await.unwrap_err();
+        assert_eq!(
+            why,
+            format!("400 {says} Confirm that it goes out again and again.")
+        );
+        assert_eq!(sent(&app).await.len(), before);
+        let answer = run(&app, id, json!({ "can_lock": true })).await.unwrap();
+        assert_eq!(sent(&app).await.len(), before + 1, "{answer}");
+        let says = answer["says"].as_str().unwrap();
+        assert!(says.starts_with("Stopped"), "{answer}");
+    }
+    // A count in the same status ends it too.
+    let app = serve(|_| status(200, "Wrong PIN, 2 left")).await;
+    let id = app.walk("/search?q=shoe", &[("x-pin", "4711")]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    let wrong = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"Wrong PIN, 3 left", 17);
+    (record.id, record.response) = (Uuid::new_v4(), Some(wrong));
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let says = run(&app, id, json!({ "can_lock": true })).await.unwrap()["says"].clone();
+    let why = "Stopped: the request as it is gets another answer now.";
+    assert_eq!((says, sent(&app).await.len()), (json!(why), 1));
 }

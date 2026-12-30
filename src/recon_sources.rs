@@ -1082,7 +1082,7 @@ pub(crate) fn entity_decode(value: &str) -> String {
     static ENTITIES: OnceLock<Regex> = OnceLock::new();
     ENTITIES
         .get_or_init(|| {
-            Regex::new(r"&(#x[0-9a-fA-F]+|#X[0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt);")
+            Regex::new(r"&(#x[0-9a-fA-F]+|#X[0-9a-fA-F]+|#[0-9]+|amp|quot|apos|lt|gt|bull|bullet|middot|ast);")
                 .expect("entity pattern")
         })
         .replace_all(value, |captures: &regex::Captures<'_>| {
@@ -1093,6 +1093,9 @@ pub(crate) fn entity_decode(value: &str) -> String {
                 "apos" => Some('\''),
                 "lt" => Some('<'),
                 "gt" => Some('>'),
+                "bull" | "bullet" => Some('•'),
+                "middot" => Some('·'),
+                "ast" => Some('*'),
                 _ => entity
                     .strip_prefix("#x")
                     .or_else(|| entity.strip_prefix("#X"))

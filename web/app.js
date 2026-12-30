@@ -119,7 +119,7 @@ const HISTORY_COLUMNS_THAT_GO = ["tls", "edited", "mime", "notes", "started_at",
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
   ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"], ["Sent by Guess parameters.", "Guess parameters"],
-  ["Sent by Try ways around.", "Ways around"], ["Sent by Check change.", "Check change"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Get scripts for a source map.", "Source map"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent by Try ways around.", "Ways around"], ["Sent by Try as another site.", "Another site"], ["Sent by Check token.", "Check token"], ["Sent by Check change.", "Check change"], ["Sent by Send at once, to look.", "Send at once"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Get scripts for a source map.", "Source map"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -308,7 +308,7 @@ async function withButtonProgress(button, work) {
       button.disabled = false;
       button.classList.remove("is-working", "is-working-shown");
       // WebKit took it when the button went off. One that was clicked has none.
-      if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
+      if (hadFocus) goOnHere(button);
     },
   };
   button._buttonProgress = progress;
@@ -324,6 +324,123 @@ async function withButtonProgress(button, work) {
     // current owner may restore the button or remove the progress bar.
     progress.finish();
   }
+}
+
+// Where somebody goes on after something led here, or after the button `from` took
+// itself away: `from` if it is there, else what the nearest part of the page is
+// for (`data-goes-on`), else the first control in view. A focus that is still on
+// something stays there.
+function goOnHere(from) {
+  const shown = (item) => !item.disabled && getComputedStyle(item).visibility !== "hidden" && item.getClientRects()[0];
+  const now = document.activeElement;
+  if (now && now !== document.body && shown(now)) return;
+  const main = document.querySelector("main.workspace"), area = main.getBoundingClientRect();
+  const inView = (item) => shown(item)?.bottom > area.top && shown(item).top < area.bottom;
+  let next = from?.isConnected && shown(from) ? from : null;
+  for (let place = from?.isConnected ? from : main; !next && place; place = place.parentElement) {
+    next = [...place.querySelectorAll("[data-goes-on]")].find(inView);
+  }
+  next = next?.querySelector(".cm-content") || next;
+  next ||= [...main.querySelectorAll("button, input, select, textarea")].find((item) => {
+    const box = !item.closest("nav") && shown(item);
+    return box && item.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  });
+  next?.focus({ preventScroll: true });
+}
+
+// The editor that has the caret, which is also one that a click on a button took the
+// focus from.
+function caretEditor() {
+  const { anchorNode: at } = window.getSelection();
+  return (at?.closest ? at : at?.parentElement)?.closest('[contenteditable]:not([contenteditable="false"])') || null;
+}
+
+// The editors that `leaveCaret` took it from, each with its text and its place then,
+// and the fields, which keep their place.
+const caretsLeft = new Map();
+
+// WebKit takes the focus from a field where a button is pressed, before its click.
+document.addEventListener("focusout", ({ target }) => { state.fieldLeft = target; });
+
+// The field of the tool on screen that somebody types in. The others stay in view.
+function caretField() {
+  const now = document.activeElement, field = now && now !== document.body ? now : state.fieldLeft;
+  const types = field && "value" in field && isSelectableTextTarget(field);
+  return types && field.closest("main") && field.getClientRects().length ? field : null;
+}
+
+// WebKit types on where the caret of an editor is, backwards, also with that editor
+// out of view and the focus gone from it.
+function leaveCaret() {
+  const field = caretField(), editor = caretEditor();
+  if (field) {
+    caretsLeft.delete(field);
+    caretsLeft.set(field, { text: field.value });
+  }
+  if (!editor) return;
+  caretsLeft.delete(editor);
+  if (!editor.matches("[aria-readonly], [data-readonly-editable]")) {
+    const text = window.CM?.EditorView.findFromDOM(editor)?.state.doc ?? editor.textContent;
+    caretsLeft.set(editor, { text, place: saveContentEditableCaret(editor) });
+  }
+  window.getSelection().removeAllRanges();
+}
+
+// The person is back at a screen, and what they type goes on where it was. Not in a
+// text that is another one by now: that of another session, or of another tab.
+function takeCaretBack() {
+  const now = document.activeElement;
+  if (now && now !== document.body && now.getClientRects().length) return;
+  const here = [...caretsLeft].filter(([editor]) => editor.getClientRects().length);
+  here.forEach(([editor]) => caretsLeft.delete(editor));
+  if (!here.length) return;
+  const [editor, { text, place }] = here.pop(), view = window.CM?.EditorView.findFromDOM(editor);
+  if (view ? !view.state.doc.eq(text) : (editor.value ?? editor.textContent) !== text) return;
+  editor.focus({ preventScroll: true });
+  if (!view) restoreContentEditableCaret(editor, place);
+}
+
+// What is on screen changes, and not by an act of the person: what they go on
+// typing goes into no other field, and their Enter or Delete does nothing to what
+// came, until they go on somewhere. A focus outside `places` that is still in view
+// stays: one in a field with all its keys, a button's with its own Enter.
+function letGoOfKeys(...places) {
+  state.ledToScreen = null;
+  const inView = (item) => item?.getClientRects().length, isHere = !places.length || places.some(inView);
+  const focused = document.activeElement, now = focused && focused !== document.body ? focused : caretEditor();
+  const types = isSelectableTextTarget(now), stays = now && inView(now) && !places.some((place) => place?.contains(now));
+  if (stays ? types || !isHere : !now && !isHere) return;
+  if (!stays) {
+    now?.blur();
+    leaveCaret();
+  }
+  const over = new AbortController(), until = { capture: true, signal: over.signal };
+  const press = (event) => {
+    if (!["Enter", "Backspace", "Delete"].includes(event.key)) return;
+    if (stays && event.key === "Enter" && !event.metaKey && !event.ctrlKey) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  document.addEventListener("keydown", press, until);
+  for (const type of ["focusin", "pointerdown"]) document.addEventListener(type, () => over.abort(), until);
+  // An arrow that moves in what came goes on there as well, but not that of who
+  // typed: they look at it no more than at the letters.
+  if (!types) window.addEventListener("keydown", (event) => { if (event.defaultPrevented) over.abort(); }, { signal: over.signal });
+}
+
+function letGoOfReplayKeys() {
+  letGoOfKeys(els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel);
+}
+
+// Once the screen is drawn that an act led to, or a press of its tab: `letGoOfKeys`
+// says before then that it came by itself.
+function goOnWhereLed() {
+  Promise.resolve().then(() => {
+    const by = state.ledToScreen;
+    state.ledToScreen = null;
+    if (by === "act") goOnHere();
+    else if (by === "tab") takeCaretBack();
+  });
 }
 
 // An error says why, which takes longer to read than "Saved".
@@ -843,6 +960,9 @@ const state = {
   selectedWebsocketDetailError: "",
   selectedFrameIdx: null,
   wsKeyboardFocus: "sessions",
+  websocketFrameQuery: "",
+  // The session whose searches the fields hold.
+  searchSessionId: "",
   replayTabs: [],
   workspaceRevision: 0,
   activeReplayTabId: null,
@@ -873,6 +993,9 @@ const state = {
   sequenceSelectionGeneration: 0,
   sequenceRunGeneration: 0,
   sequenceRunning: false,
+  // The run while `sequenceRunning`: whose it is, its Stop, and the line that
+  // says how far it is.
+  sequenceRun: null,
   sequenceDirty: false,
   sequenceDraftVersion: 0,
   sequenceRunResult: null,
@@ -990,7 +1113,7 @@ for (const id of `
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
-  findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
+  findingsDetailDesc findingsDetailJump findingsDetailOtherSite findingsDetailRetest findingsDetailCheck
   findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
@@ -1031,7 +1154,7 @@ for (const id of `
   interceptRequestEditorPanel interceptResponseEditorPanel interceptResponseHighlight
   interceptResponseEditor interceptRequestActions responseInterceptActions
   forwardResponseInterceptButton dropResponseInterceptButton interceptQueueTabRequest
-  interceptQueueTabResponse websocketMeta wsHideClosed websocketSearchInput websocketTableBody
+  interceptQueueTabResponse websocketMeta wsHideClosed websocketSearchInput websocketTableBody websocketFrameSearch websocketFrameMeta
   websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
   frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
@@ -1063,12 +1186,12 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton guessParametersButton askSchemaButton wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
-  wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
+  wsPathInput wsConnectButton wsConnectMenuButton wsStatusBar wsStatusIndicator wsStatusText wsMessageCM
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
   wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
-  wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
+  wsHandshakeSearchInput wsHandshakeSearchMeta findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
 `.trim().split(/\s+/)) {
   els[id] = document.getElementById(id);
@@ -1201,7 +1324,6 @@ const LAYOUT_TEXTAREA_IDS = [
   "proxyChainBypassHosts",
   "fuzzerPayloadsEditor",
   "targetScopeEditor",
-  "wsMessageEditor",
   "wsHandshakeHeaders",
 ];
 
@@ -1225,6 +1347,10 @@ async function init() {
     hydrateDisplaySettingsForm();
   }
   await loadSessions();
+  // The saved searches are of the session that was on screen. This one can be
+  // another: it is the one the proxy records into.
+  keepUnsavedEdits();
+  if (currentSessionId() !== state.searchSessionId) showSearches(currentSessionId());
   await loadSettings();
   // Traffic goes into another session than the one that was left active.
   if (state.settings?.start_refusal) showToast(state.settings.start_refusal, "error", 12000);
@@ -1341,6 +1467,8 @@ function setActiveTool(tool, options = {}) {
   state._fuzzerNavigationGeneration = (state._fuzzerNavigationGeneration || 0) + 1;
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeTool = next;
+  leaveCaret();
+  state.ledToScreen = options.byTab ? "tab" : "act";
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_tool = next;
@@ -1358,6 +1486,8 @@ function setActiveProxyTab(tab, options = {}) {
   invalidateFindingNavigation();
   state._fuzzerImportGeneration = (state._fuzzerImportGeneration || 0) + 1;
   state.activeProxyTab = next;
+  leaveCaret();
+  state.ledToScreen = options.byTab ? "tab" : "act";
   if (options.persist === false) return next;
   if (state.pendingView) {
     state.pendingView.active_proxy_tab = next;
@@ -1384,6 +1514,7 @@ function bindEvents() {
     writePath: sessionWritePath,
     request: fetch,
     openSettings: () => openCaptureSettings("tcpSettingsSection"),
+    goOnHere,
     confirm: showConfirmDialog,
     copy: text => copyTextToClipboard(text),
     arrowStep: tableArrowStep,
@@ -1440,13 +1571,13 @@ function bindEvents() {
   // Scan opens whichever of its tabs was open last.
   (els.scanTabs || []).forEach((tab) => {
     tab.addEventListener("click", () => {
-      setActiveTool(tab.dataset.scanTool);
+      setActiveTool(tab.dataset.scanTool, { byTab: true });
       renderToolPanels();
     });
   });
   mainTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
-      setActiveTool(tab.dataset.tool === "templates" ? state.scanTool || "templates" : tab.dataset.tool);
+      setActiveTool(tab.dataset.tool === "templates" ? state.scanTool || "templates" : tab.dataset.tool, { byTab: true });
       renderToolPanels();
       if (state.activeTool === "map") targetServiceMapController?.refresh({ force: true });
       if (state.activeTool === "target") loadTargetSiteMap(true).catch((error) => console.error(error));
@@ -1464,7 +1595,7 @@ function bindEvents() {
 
   proxyTabs.forEach((tab) => {
     tab.addEventListener("click", () => {
-      setActiveProxyTab(tab.dataset.proxyTab);
+      setActiveProxyTab(tab.dataset.proxyTab, { byTab: true });
       renderProxyPanels();
       if (state.activeProxyTab === "intercept") {
         loadIntercepts(true).catch((error) => console.error(error));
@@ -1582,6 +1713,14 @@ function bindEvents() {
   els.searchInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       clearTimeout(_searchDebounce);
+      // Nothing was found for this text: the bodies are what is left to search.
+      const bodies = els.historyTableBody.querySelector("[data-search-bodies]");
+      if (bodies && els.searchInput.value.trim() === state.query && !event.isComposing && event.keyCode !== 229
+        && !state.historyPaging.loading && isCurrentHistoryQuerySignature(state.historyPaging.querySignature)) {
+        event.preventDefault();
+        withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
+        return;
+      }
       state.query = els.searchInput.value.trim();
       scheduleUiSettingsSave();
       clearHttpHistorySelectionPreview();
@@ -1696,6 +1835,10 @@ function bindEvents() {
     });
     loadWebsocketDetail(row.dataset.id).catch((error) => console.error(error));
   });
+  els.websocketTableBody?.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".history-row");
+    if (row) showWebsocketConnectionMenu(event, row.dataset.id);
+  });
   els.websocketFramesBody?.addEventListener("click", (event) => {
     const loadOlderButton = event.target.closest("[data-ws-load-older-frames]");
     if (loadOlderButton && els.websocketFramesBody.contains(loadOlderButton)) {
@@ -1718,6 +1861,9 @@ function bindEvents() {
       openWsFrameContextMenu(event.clientX, event.clientY);
     }
   });
+  // "search" is the button in the field that empties it.
+  for (const kind of ["input", "search"]) els.websocketFrameSearch.addEventListener(kind, searchWebsocketFrames);
+  els.websocketFrameSearch.addEventListener("keydown", onWebsocketFrameSearchKeydown);
   let websocketFrameScrollRaf = 0;
   els.websocketFramesBody?.closest(".history-table-shell")?.addEventListener("scroll", () => {
     if (state.activeProxyTab !== "websockets-history" || !state.selectedWebsocketRecord) {
@@ -1942,6 +2088,9 @@ function bindEvents() {
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
   const importInput = document.getElementById("importFile");
   document.getElementById("importButton")?.addEventListener("click", () => importInput.click());
+  document.getElementById("saveHistoryButton")?.addEventListener("click", () => {
+    withButtonProgress(document.getElementById("historyMoreButton"), () => saveHistoryAsHar().catch(showSaveError));
+  });
   importInput?.addEventListener("change", () => {
     const [file] = importInput.files;
     // The same file again is a change too.
@@ -2045,23 +2194,8 @@ function bindEvents() {
     event.stopPropagation();
     showSessionViewMenu(els.sessionSortButton);
   });
-  els.sessionSidebarCreateName.addEventListener("keydown", (event) => {
-    // Enter during IME composition picks a candidate; it does not create.
-    if (event.isComposing) return;
-    if (event.key === "Enter") createSidebarSession().catch(handleWorkspaceActionError);
-    else if (event.key === "Escape") closeSidebarSessionCreate();
-  });
-  els.sessionSidebarCreateName.addEventListener("blur", () => {
-    if (!sidebarSessionCreating && !els.sessionSidebarCreateName.value.trim()) closeSidebarSessionCreate();
-  });
-  els.sessionSidebarGroupName.addEventListener("keydown", (event) => {
-    if (event.isComposing) return;
-    if (event.key === "Enter") submitSidebarGroupName().catch(handleWorkspaceActionError);
-    else if (event.key === "Escape") closeSidebarGroupName();
-  });
-  els.sessionSidebarGroupName.addEventListener("blur", () => {
-    if (!els.sessionSidebarGroupName.value.trim()) closeSidebarGroupName();
-  });
+  bindSidebarNameField(els.sessionSidebarCreate, createSidebarSession, closeSidebarSessionCreate);
+  bindSidebarNameField(els.sessionSidebarGroup, submitSidebarGroupName, closeSidebarGroupName);
   els.sessionSidebarSearch.addEventListener("input", () => {
     renderSessionSidebar();
     if (els.sessionSidebarSearch.value.trim()) els.sessionSidebarList.scrollTop = 0;
@@ -2091,7 +2225,8 @@ function bindEvents() {
     const row = event.target.closest?.(".session-sidebar-row");
     const id = row?.dataset.id;
     if (!id || id === currentSessionId()) return;
-    withButtonProgress(row, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+    openSessionOfList(row, id, () => Array.from(els.sessionSidebarList.querySelectorAll(".session-sidebar-row"))
+      .find((item) => item.dataset.id === id));
   });
   // "Not receiving" opens the two actions that change it.
   els.proxyStatusIndicator?.addEventListener("click", (event) => {
@@ -2324,6 +2459,7 @@ function bindEvents() {
   els.saveProxySettingsButton.addEventListener("click", () => {
     if (proxySettingsSaveInFlight) return;
     proxySettingsSaveInFlight = true;
+    const hadFocus = document.activeElement === els.saveProxySettingsButton;
     els.saveProxySettingsButton.disabled = true;
     proxySettingsSavePromise = saveProxySettings();
     proxySettingsSavePromise
@@ -2345,6 +2481,7 @@ function bindEvents() {
         proxySettingsSavePromise = null;
         els.saveProxySettingsButton.disabled = false;
         syncCaptureSettingsForm();
+        if (hadFocus) goOnHere(els.saveProxySettingsButton);
       });
   });
   onClickWithProgress(els.reloadProxySettingsButton, () => {
@@ -2393,8 +2530,8 @@ function bindEvents() {
       paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
       target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
       // The text in the pane is a file of a source map, and not the response.
-      const file = _historySources?.file();
-      target.file = file && els.responseViewCM.contains(event.target) ? file : null;
+      const fileIn = (pane, file) => (file && pane.contains(event.target) ? file : null);
+      target.file = fileIn(els.responseViewCM, _historySources?.file()) || fileIn(els.replayResponseCM, _replaySources?.file());
       if (target.file) target.place = null;
       paneCtx.querySelector?.("#paneCopyFile")?.classList.toggle("hidden", !target.file);
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
@@ -2424,6 +2561,9 @@ function bindEvents() {
         button.disabled = !!reason;
         button.title = reason;
       }
+      // What keeps one format from being copied keeps them all.
+      const copyAs = paneCtx.querySelector?.("[data-menu-group]"), format = copyAs?.nextElementSibling.firstElementChild;
+      if (format) Object.assign(copyAs, { disabled: format.disabled, title: format.title });
       paneCtx.classList.remove("hidden");
       paneCtx.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - paneCtx.offsetWidth - 8))}px`;
       paneCtx.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - paneCtx.offsetHeight - 8))}px`;
@@ -2478,6 +2618,13 @@ function bindEvents() {
         const recordId = row?.dataset.transactionId || row?.dataset.recordId;
         if (!recordId) return;
         e.preventDefault();
+        const chosen = rows === els.findingsBody ? chosenFindings() : [];
+        if (chosen.length > 1 && chosen.includes(row.dataset.findingId)) {
+          e.stopPropagation();
+          paneCtx.classList.add("hidden");
+          showChosenFindingsMenu(e, chosen.flatMap(findingsOfRow));
+          return;
+        }
         if (rows !== sequenceSteps) row.click();
         paneMenuOpen(e, {
           ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody,
@@ -2595,7 +2742,7 @@ function bindEvents() {
   });
   onClickWithProgress(els.saveMatchReplaceRuleButton, () => {
     syncMatchReplaceEditor();
-    return saveMatchReplaceRules()
+    return saveMatchReplaceRules(rulesWithTheOneShown())
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
       .catch((error) => { console.error(error); showToast(error?.message || "Could not save the rule.", "error"); });
   }, updateMatchReplaceSaveState);
@@ -2606,13 +2753,12 @@ function bindEvents() {
     if (!untouchedNewMatchReplaceRule()) createNewMatchReplaceRule();
     els.matchReplaceSearch.focus();
   });
-  els.deleteMatchReplaceRuleButton.addEventListener("click", () => {
+  onClickWithProgress(els.deleteMatchReplaceRuleButton, () =>
     deleteSelectedMatchReplaceRule().catch((error) => {
       console.error(error);
       showToast(error?.message || "Could not delete the rule.", "error");
       loadMatchReplaceRules().catch(console.error);
-    });
-  });
+    }));
   [
     els.matchReplaceScope,
     els.matchReplaceTarget,
@@ -2756,8 +2902,10 @@ function bindEvents() {
   document.getElementById("addSequenceStepButton").addEventListener("click", addSequenceStep);
   onClickWithProgress(document.getElementById("saveSequenceButton"), () =>
     saveCurrentSequence().catch(handleSequenceActionError));
-  document.getElementById("runSequenceButton").addEventListener("click", () => {
-    runCurrentSequence().catch(handleSequenceActionError);
+  document.getElementById("runSequenceButton").addEventListener("click", (event) => {
+    if (!state.sequenceRunning) runCurrentSequence().catch(handleSequenceActionError);
+    // The second click of a double click on Run is no Stop.
+    else if (event.detail < 2) stopSequenceRun();
   });
   document.addEventListener("keydown", onSequenceListKeydown);
   document.getElementById("sequenceRunResultsBody").addEventListener("click", (event) => {
@@ -3196,6 +3344,7 @@ function bindEvents() {
     // One pressed in the Agent panel or in the session list is not for the tool.
     if (
       !event.defaultPrevented &&
+      !event.repeat &&
       (event.metaKey || event.ctrlKey) &&
       !event.altKey &&
       event.key === "Enter" &&
@@ -4490,9 +4639,7 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
   state.replayTabs = [...state.replayTabs.filter((tab) => !removed.has(tab.id)), ...added];
   if (removed.has(previousActiveId)) {
     // What is typed next must not reach the tab that takes its place.
-    const focused = document.activeElement;
-    const fields = [els.httpReplayToolbar, els.httpReplayWorkbench, els.wsReplayPanel];
-    if (fields.some((it) => it?.contains(focused))) focused.blur();
+    letGoOfReplayKeys();
     showToast(`"${replayTabStripLabel(local.get(previousActiveId))}" was closed elsewhere.`, "info", 6000);
     const index = visualIds.indexOf(previousActiveId);
     state.activeReplayTabId = visualIds.slice(0, index).reverse().find((id) => !removed.has(id))
@@ -5925,20 +6072,10 @@ function syncActiveWsReplayDraftFromDom() {
       changed = true;
     }
   }
+  // The editor hands over each edit of the message itself (`keepWsMessage`).
   const nextMessageType = normalizeWsMessageType(els.wsMessageType?.value || tab.wsMessageType);
-  const nextEditorText = els.wsMessageHighlight
-    ? wsMessageText()
-    : (els.wsMessageEditor?.value ?? null);
-  if (
-    tab.wsMessageType !== nextMessageType
-    || (typeof nextEditorText === "string" && tab.wsEditorText !== nextEditorText)
-  ) {
-    tab.wsMessageType = nextMessageType;
-    if (typeof nextEditorText === "string") {
-      tab.wsEditorText = nextEditorText;
-    }
-    tab.wsEditorBodyEncoded = false;
-    scheduleWorkspaceStateSave();
+  if (tab.wsMessageType !== nextMessageType) {
+    setWsMessageType(tab, nextMessageType);
     changed = true;
   }
   return changed;
@@ -6367,6 +6504,10 @@ async function cleanupWsReplayTabsBeforeStateReset(options = {}) {
 // when the session is back on screen.
 const unsavedEdits = new Map();
 
+// The search of HTTP and that of WebSocket, by session. With the text of the
+// session before it, one that is shown for the first time looked empty.
+const sessionSearches = new Map();
+
 // Those of the session on screen.
 function currentUnsavedEdits() {
   // A load that failed has not put the last ones back yet.
@@ -6388,6 +6529,26 @@ function keepUnsavedEdits() {
   const sessionId = currentSessionId();
   const kept = currentUnsavedEdits();
   if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+  // Settings of an older version do not say whose searches they are.
+  state.searchSessionId ||= sessionId;
+  // The last key of a search reaches the state a moment after it is typed.
+  if (state.searchSessionId) {
+    sessionSearches.set(state.searchSessionId, [els.searchInput.value, els.websocketSearchInput.value, state.websocketFrameQuery]);
+  }
+}
+
+function showSearches(sessionId) {
+  const of = (id) => sessionSearches.get(id) || ["", "", ""];
+  const left = of(state.searchSessionId), own = of(sessionId);
+  state.searchSessionId = sessionId;
+  [els.searchInput, els.websocketSearchInput, els.websocketFrameSearch].forEach((field, i) => {
+    // What was typed while the session loaded is newer.
+    if (field.value.trim() === left[i].trim()) field.value = own[i];
+  });
+  state.query = els.searchInput.value.trim();
+  state.websocketQuery = els.websocketSearchInput.value.trim();
+  state.websocketFrameQuery = els.websocketFrameSearch.value.trim();
+  scheduleUiSettingsSave();
 }
 
 // Those of each session that is there still, by its id.
@@ -6665,6 +6826,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       await loadSessions({ isCurrent });
       if (!isCurrent()) return false;
+      if (currentSessionId() !== state.searchSessionId) showSearches(currentSessionId());
       // The window names this session from here on, so what is typed to the agent
       // is for it.
       if (typeof agentController !== "undefined") agentController?.show(currentSessionId());
@@ -6972,8 +7134,11 @@ async function refreshSessionFeeds() {
 // Nothing of it is left to save into, so no draft is flushed, and the window
 // shows the session the proxy listener records into.
 async function showDefaultSessionAfterDelete(deletedId) {
-  if (deletedId !== currentSessionId()) return;
+  // The answer to the delete and the event of it both come here, and the second
+  // finds the window on its way.
+  if (deletedId !== currentSessionId() || !state.viewedSessionId) return;
   state.viewedSessionId = null;
+  letGoOfKeys(document.querySelector("main.workspace"), document.getElementById("agentPanel"));
   showToast("The session on screen was deleted. Showing the session the proxy records into.", "info", 6000);
   await reloadSessionWorkspace({ cleanupBeforeReset: false });
 }
@@ -7541,8 +7706,9 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
       }
       state.loadingDetailId = null;
       observeAnnotationRevision(record);
+      const again = state.selectedRecord?.id === id;
       state.selectedRecord = record;
-      renderDetail(state.selectedRecord);
+      renderDetail(state.selectedRecord, { again });
       return record;
     }
   } catch (_error) {
@@ -7553,6 +7719,26 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
     }
     return null;
   }
+}
+
+// STREAMING_NOTE of src/session.rs.
+function answerIsOpen(record) {
+  return Boolean(record?.notes?.includes("Streaming response capture is still in progress."));
+}
+
+// The server tells of an answer when it begins and when it ends. In between, the
+// one on screen is read again: a megabyte a second at most.
+let _openAnswerTimer = 0;
+function followOpenAnswer(record) {
+  if (_openAnswerTimer) window.clearTimeout(_openAnswerTimer);
+  _openAnswerTimer = 0;
+  if (!answerIsOpen(record)) return;
+  const wait = Math.max(1000, (record.response?.body_preview?.length || 0) / 1000);
+  _openAnswerTimer = window.setTimeout(() => {
+    if (state.selectedRecord?.id !== record.id) return;
+    if (document.hidden || !isHttpHistoryVisible()) followOpenAnswer(record);
+    else loadTransactionDetail(record.id);
+  }, wait);
 }
 
 function historyRecordSummarySignature(source) {
@@ -7587,10 +7773,12 @@ function historyRecordSummarySignature(source) {
 }
 
 function canReuseSelectedHistoryRecord(id) {
+  // An open answer has grown past its summary, and is read again by itself.
   return Boolean(
     id
     && state.selectedRecord?.id === id
-    && historyRecordSummarySignature(state.selectedRecord) === historyRecordSummarySignature(getHistoryItem(id))
+    && (answerIsOpen(state.selectedRecord)
+      || historyRecordSummarySignature(state.selectedRecord) === historyRecordSummarySignature(getHistoryItem(id)))
   );
 }
 
@@ -7719,6 +7907,11 @@ function createRecordClipboardOwner(sessionId = currentSessionId(), generation =
     && generation === (state._recordClipboardSessionGeneration || 0);
 }
 
+// As the menu writes it.
+function copiedAs(format) {
+  return `Copied as ${{ curl: "cURL", python: "Python", powershell: "PowerShell" }[format] || format}`;
+}
+
 async function copyMenuTargetRecord(target, action) {
   if (!target?.id) return;
   const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
@@ -7735,7 +7928,7 @@ async function copyMenuTargetRecord(target, action) {
     const text = recordToFormat(record, format);
     if (!text) return;
     await copyTextToClipboard(text, { isCurrent });
-    if (isCurrent()) showToast(`Copied as ${format}`);
+    if (isCurrent()) showToast(copiedAs(format));
   } catch (error) {
     if (isCurrent()) handleClipboardActionError(error);
   }
@@ -7841,13 +8034,19 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
   // A pending or failed newer poll need not block a usable snapshot, but an
   // older snapshot must never resurrect a queue after a newer one was accepted.
   state[q.acceptedGenKey] = generation;
+  const shown = q.visible();
   state[q.itemsKey] = items;
 
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
     keepInterceptDraft(q.kind);
+    // It was taken out elsewhere, or its client gave up. One with an edit is on
+    // screen until the server has said that it took it.
+    if (state[q.selectedIdKey] && state.interceptQueueTab === q.kind && !state.interceptEditSending.has(state[q.selectedIdKey])) {
+      letGoOfKeys(els.interceptDetailPanel);
+    }
     state[q.draftKey] = null;
-    state[q.selectedIdKey] = visible[0]?.id ?? null;
+    state[q.selectedIdKey] = heldMessageAfter(preserveSelection ? shown : [], state[q.selectedIdKey], visible);
     state[q.detailReadKey] = null;
     state[q.recordKey] = null;
     state[q.seedKey] = null;
@@ -7918,14 +8117,24 @@ async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
   }
 }
 
+// What is chosen once the message `id` has left `shown`: the next below it that
+// is still held, or the last. A person goes down the queue like this.
+function heldMessageAfter(shown, id, held) {
+  const at = shown.findIndex((item) => item.id === id);
+  if (at < 0) return held[0]?.id ?? null;
+  const ids = held.map((item) => item.id);
+  return shown.slice(at + 1).find((item) => ids.includes(item.id))?.id ?? ids.at(-1) ?? null;
+}
+
 function takeHeldMessageOffScreen(kind, id) {
   const q = interceptQueueSpec(kind);
+  const shown = q.visible();
   state.interceptDrafts.delete(`${kind} ${id}`);
   state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
   if (state[q.selectedIdKey] === id) {
     state[q.recordKey] = null;
     state[q.seedKey] = null;
-    state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+    state[q.selectedIdKey] = heldMessageAfter(shown, id, q.visible());
   }
   q.render();
   updateInterceptQueueBadges();
@@ -8009,7 +8218,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
     showToast(e?.message || errorMessage, "error");
-    await q.loadList(edited).catch(console.error);
+    await q.loadList(true).catch(console.error);
   }
   if (document.activeElement === document.body) from?.focus({ preventScroll: true });
 }
@@ -8519,8 +8728,9 @@ function websocketSummaryMatchesCurrentQuery(summary) {
   if (queryState.inScopeOnly && !isInScopeHost(summary.host)) return false;
   if (queryState.liveOnly && summary.closed_at != null) return false;
   if (queryState.q) {
-    const haystack = websocketSummarySearchHaystack(summary);
-    if (!haystack.includes(queryState.q.toLowerCase())) return false;
+    const query = queryState.q.toLowerCase();
+    const [host, path] = [displayHost(summary.host, summary.scheme), summary.path || ""].map((part) => part.toLowerCase());
+    if (!websocketSummarySearchHaystack(summary).includes(query) && !findsAddress(query, "get", host, path)) return false;
   }
   return true;
 }
@@ -9602,6 +9812,7 @@ async function loadMatchReplaceRules() {
   state.matchReplaceRules = rules;
   state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
   if (!state.matchReplaceRules.some((rule) => rule.id === state.selectedMatchReplaceRuleId)) {
+    letGoOfKeys(document.getElementById("matchReplaceEditorHeader").parentElement);
     state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   }
   state.matchReplaceDirty = false;
@@ -9672,7 +9883,6 @@ async function saveMatchReplaceRules(options = {}) {
   const draftVersion = state.matchReplaceDraftVersion || 0;
   const submittedRules = JSON.stringify(state.matchReplaceRules);
   const payload = matchReplaceRulesPayload(JSON.parse(options.rules ? JSON.stringify(options.rules) : submittedRules));
-  const before = state.matchReplaceSavedRules;
   const write = beginMatchReplaceWrite(payload);
   try {
     const response = await fetch(sessionWritePath("/api/match-replace", sessionId, options), {
@@ -9686,7 +9896,7 @@ async function saveMatchReplaceRules(options = {}) {
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
     if (options.rules) {
-      putRuleEditsOnTop(state.matchReplaceRules, before, rules);
+      putRuleEditsOnTop(state.matchReplaceRules, options.rules, rules);
       renderMatchReplaceRules();
       return true;
     }
@@ -10839,7 +11049,8 @@ function flushTransactionDeltas() {
     resortLoadedHistoryItemsForCurrentSort();
     // The inspector may be showing the record as it was when it was listed.
     const selectedId = state.selectedId;
-    if (selectedId && latest.has(selectedId) && !canReuseSelectedHistoryRecord(selectedId)) {
+    if (selectedId && latest.has(selectedId)
+      && (answerIsOpen(state.selectedRecord) || !canReuseSelectedHistoryRecord(selectedId))) {
       loadTransactionDetail(selectedId).catch((error) => console.error(error));
     }
   }
@@ -10866,7 +11077,7 @@ function applyLiveSummaryUpdate(item, summary) {
     header_search_text: headerSearchText,
     ...record
   } = summary;
-  Object.assign(item, record);
+  Object.assign(item, { answer_open: false }, record);
   if (annotationRevision > (item.annotation_revision || 0)
     && !state._pendingAnnotations?.has(item.id) && !state._annotationInFlight?.has(item.id)) {
     observeAnnotationRevision(summary);
@@ -10903,7 +11114,7 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   if (!summaryMatchesColorTags(item, filters)) return false;
   if (!summaryMatchesAdvancedSearch(item, filters)) return false;
   if (state.query
-    && !summaryQuickSearchHaystack(item).includes(state.query.toLowerCase())
+    && !summaryQuickSearchFinds(item, state.query.toLowerCase())
     && !foldHeaderSearchText(item.header_search_text).includes(foldHeaderSearchText(state.query))
     && !(state.historyBodySearch?.hits.has(item.sequence) && historyBodySearch())) return false;
   return true;
@@ -11025,9 +11236,31 @@ function summaryMatchesAdvancedSearch(item, filters) {
   return filters.negativeSearch ? !matched : matched;
 }
 
+// What the server's search finds (`quick_finds` in src/store.rs), or a request
+// that comes in stays out of the list until it is searched again.
+function summaryQuickSearchFinds(item, query) {
+  const text = summaryQuickSearchHaystack(item);
+  if (text.includes(query)) return true;
+  const [, , method, host, ...rest] = text.split(" ");
+  return findsAddress(query, method, host, rest.join(" "));
+}
+
+/** Whether what is searched is the URL or the first line of a request. All of it is in lowercase. */
+function findsAddress(query, itsMethod, itsHost, itsPath) {
+  // A first line that was copied ends with its version, which no row shows.
+  const [, method, scheme, authority, path] = /^(?:([^ ]*) )?(?:(https?|wss?):\/\/)?([^/]*)(.*)$/s.exec(query.replace(/ http\/[\d.]*$/, ""));
+  // The row leaves out the port that its scheme implies.
+  const host = displayHost(authority, scheme);
+  // Without a scheme it can be either of the two.
+  const bare = scheme ? host : host.replace(/:(?:443|80)$/, "");
+  return (!method || method === itsMethod)
+    && (path ? (itsHost.endsWith(host) || itsHost.endsWith(bare)) && itsPath.startsWith(path) : !!host && itsHost.includes(host));
+}
+
 function summaryQuickSearchHaystack(item) {
   const length = item.response_bytes ?? 0;
   const startedAt = item.started_at || "";
+  const host = displayHost(item.host, item.scheme);
   let formattedTime = "";
   try {
     formattedTime = startedAt ? formatTimestamp(startedAt) : "";
@@ -11038,7 +11271,7 @@ function summaryQuickSearchHaystack(item) {
     item.id || "",
     item.sequence ?? "",
     item.method || "",
-    item.host || "",
+    host,
     item.path || "",
     item.status ?? "",
     item.content_type || "",
@@ -11047,6 +11280,7 @@ function summaryQuickSearchHaystack(item) {
     formatSize(length),
     startedAt,
     formattedTime,
+    host === item.host ? "" : item.host || "",
     item.operation || "",
   ].join(" ").toLowerCase();
 }
@@ -11164,6 +11398,7 @@ function renderToolPanels() {
     targetServiceMapController?.setVisible(state.activeTool === "map", state.activeTargetView);
   }
   state.activeTool = sanitizeActiveTool(state.activeTool);
+  goOnWhereLed();
 
   // Recon, Active Scan and Access are the Scan tab's own tabs.
   const scanTool = ["recon", "templates", "access"].includes(state.activeTool) ? state.activeTool : null;
@@ -11740,7 +11975,8 @@ function renderDashboard({ selectedRow = null } = {}) {
       if (!row) return;
       const { id } = row.dataset;
       if (!id) return;
-      withButtonProgress(btn, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+      openSessionOfList(btn, id, () => Array.from(els.dashboardSessionsBody.querySelectorAll("tr[data-id]"))
+        .find((item) => item.dataset.id === id)?.querySelector(".session-select-button"));
     });
   });
 
@@ -11937,6 +12173,17 @@ function renderSessionSidebar(changedIds = null) {
   }
   // After the row: a rename just started takes the focus from it.
   if (editing) wireSessionRenameInput(selection, list);
+}
+
+let pressedSession = null;
+// The keys stay in the list, whatever the tool on screen shows of the session. The
+// list is drawn anew while it opens, so what `inList` finds is another element then.
+async function openSessionOfList(button, id, inList) {
+  pressedSession = button;
+  button.blur();
+  leaveCaret();
+  await withButtonProgress(button, () => viewSessionById(id)).catch(handleWorkspaceActionError);
+  if (pressedSession === button && document.activeElement === document.body) inList()?.focus({ preventScroll: true });
 }
 
 function sessionCapturePaused(sessionId) {
@@ -12415,7 +12662,7 @@ function openSidebarGroupName(edit) {
 }
 
 function closeSidebarGroupName() {
-  const focused = document.activeElement === els.sessionSidebarGroupName;
+  const focused = els.sessionSidebarGroup.contains(document.activeElement);
   sidebarGroupEdit = null;
   els.sessionSidebarGroupName.value = "";
   els.sessionSidebarGroup.classList.add("hidden");
@@ -12429,11 +12676,19 @@ async function submitSidebarGroupName() {
   // Default is the list's name for no group: a second one is not made.
   const name = typed.toLowerCase() === "default" ? null : typed;
   const edit = sidebarGroupEdit;
-  if (typed && edit?.session) {
-    await moveSessionToGroup(edit.session, name);
-    if (name) keepSessionGroup(name);
-  } else if (typed && edit?.group && name !== edit.group) await renameSessionGroup(edit.group, name);
-  else if (name && edit?.create) keepSessionGroup(name);
+  // Pressed twice: the name is on its way.
+  if (!edit) return;
+  sidebarGroupEdit = null;
+  try {
+    if (typed && edit.session) {
+      await moveSessionToGroup(edit.session, name);
+      if (name) keepSessionGroup(name);
+    } else if (typed && edit.group && name !== edit.group) await renameSessionGroup(edit.group, name);
+    else if (name && edit.create) keepSessionGroup(name);
+  } catch (error) {
+    sidebarGroupEdit = edit;
+    throw error;
+  }
   closeSidebarGroupName();
 }
 
@@ -12552,6 +12807,23 @@ function toggleSessionSidebar() {
   scheduleUiSettingsSave();
 }
 
+function bindSidebarNameField(box, submit, close) {
+  const input = box.querySelector("input"), button = box.querySelector("button");
+  const save = () => submit().catch(handleWorkspaceActionError);
+  // The focus stays in the field, which closes when it is left empty.
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", save);
+  box.addEventListener("keydown", (event) => {
+    // Enter during IME composition picks a candidate; it does not create.
+    if (event.isComposing) return;
+    if (event.key === "Enter" && event.target !== button) save();
+    else if (event.key === "Escape") close();
+  });
+  box.addEventListener("focusout", (event) => {
+    if (!box.contains(event.relatedTarget) && !sidebarSessionCreating && !input.value.trim()) close();
+  });
+}
+
 // The name field at the top, in the place of the New session row. A group's
 // + names the group the session is made in; the row is handed its click, and
 // Default's + null: both name none.
@@ -12565,7 +12837,7 @@ function openSidebarSessionCreate(group) {
 }
 
 function closeSidebarSessionCreate() {
-  const focused = document.activeElement === els.sessionSidebarCreateName;
+  const focused = els.sessionSidebarCreate.contains(document.activeElement);
   // A create already sent reads the name after the drafts it saves first.
   if (!sidebarSessionCreating) els.sessionSidebarCreateName.value = "";
   sidebarCreateGroup = null;
@@ -13070,18 +13342,23 @@ const AGENT_SCREENS = {
   access: ["templates", "access"],
 };
 
-function openAgentScreen(name, itemId) {
+// `byItself` in these: the agent shows it, and nobody pressed anything.
+function openAgentScreen(name, itemId, byItself = false) {
+  const shown = () => `${state.activeTool} ${state.activeProxyTab}`, before = shown();
   if (name === "sessions") {
     if (state.activeTool !== "dashboard") toggleSessionPage();
     setSessionPageView("all");
+    if (byItself) letGoOfKeys();
     return;
   }
   const [tool, inside] = AGENT_SCREENS[name] || [];
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
+  if (!byItself) goOnHere();
+  else if (shown() !== before) letGoOfKeys();
   if (itemId && name === "access") accessController?.openCheck(itemId);
-  else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
+  else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId, byItself).catch(handleSequenceActionError);
 }
 
 // Its results, beside the request the person has there.
@@ -13093,17 +13370,18 @@ async function openAgentAttack(id) {
   await readFuzzerSavedRun("view");
 }
 
-async function openAgentSequence(id) {
+async function openAgentSequence(id, byItself = false) {
   const isHere = () => state.sequenceDefinitions.some((sequence) => sequence.id === id);
   if (!isHere()) await refreshSequences();
+  if (byItself && id !== state.selectedSequenceId) letGoOfKeys(document.querySelector(".sequence-editor-card"));
   if (isHere()) await selectSequence(id);
   else showToast("This sequence is deleted.", "info");
 }
 
 // One it has just made may still be on its way to this window.
-async function openAgentTab(id) {
+async function openAgentTab(id, byItself = false) {
   if (!replayTabById(id)) await adoptExternalWorkspace().catch((error) => console.error(error));
-  openReplayTab(id);
+  openReplayTab(id, byItself);
 }
 
 // What the agent changed, where no event of its own says so. Edits under way
@@ -13121,20 +13399,23 @@ async function reloadForAgent(screen) {
   }
 }
 
-function openReplayTab(id) {
+function openReplayTab(id, byItself = false) {
   if (!replayTabById(id)) {
     showToast("This Replay tab is closed.", "info");
     return;
   }
   if (id !== state.activeReplayTabId) {
     if (!preserveActiveHttpReplayDraftBeforeNavigation(getActiveReplayTab(), "switching tabs")) return;
+    if (byItself) letGoOfReplayKeys();
     state.activeReplayTabId = id;
     state.replayRenamingTabId = null;
     scheduleWorkspaceStateSave();
   }
-  setActiveTool("replay");
+  const wasShown = state.activeTool === "replay";
+  setActiveTool("replay", { byTab: byItself });
   renderToolPanels();
   renderReplay({ forceToolbarSync: true });
+  if (byItself && !wasShown) letGoOfKeys();
 }
 
 function closeSessionContextMenu() {
@@ -13508,7 +13789,7 @@ const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
 // The word for a finding's category in the row, the detail and the filter. One
 // from a rule of the person is as it was written.
-const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", params: "Guessed parameters", nuclei: "Nuclei", you: "You" }));
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", params: "Guessed parameters", other_site: "Another site", token: "Checked token", nuclei: "Nuclei", you: "You" }));
 
 function findingCategoryName(category) {
   return FINDING_CATEGORY_NAMES.get(category) || category;
@@ -13997,7 +14278,11 @@ function getFilteredFindings(listed = findingsData) {
     if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
       const haystack = `${f.title} ${f.host} ${f.path} ${(f.also_at || []).join(" ")} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
-      if (!haystack.includes(searchTerm)) continue;
+      const isAt = (address) => {
+        const [, host, path] = /^([^/]*)(.*)$/s.exec(address.toLowerCase());
+        return findsAddress(searchTerm, "", host, path);
+      };
+      if (!haystack.includes(searchTerm) && ![displayHost(f.host, f.scheme) + (f.path || ""), ...(f.also_at || [])].some(isAt)) continue;
     }
     filtered.push(f);
   }
@@ -14066,9 +14351,12 @@ function groupFindings(findings) {
     const order = rank(finding) - rank(group.first) || Date.parse(group.first.found_at) - Date.parse(finding.found_at);
     if (order < 0) group.first = finding;
   }
-  // One that comes in must not take the finding that is read out of a closed row.
-  const read = byId.get(selectedFindingId);
-  if (read && !open.has(read.key)) read.first = read.findings.find((finding) => finding.id === selectedFindingId);
+  // One that comes in must not take the finding that is read, or one that is
+  // chosen with it, out of a closed row.
+  for (const id of [...(state._findingsChosen || []), selectedFindingId]) {
+    const group = byId.get(id);
+    if (group && !open.has(group.key)) group.first = group.findings.find((finding) => finding.id === id);
+  }
   return findings.flatMap((finding) => {
     const { key, first, findings: all } = byId.get(finding.id);
     if (first !== finding) return [];
@@ -14140,6 +14428,17 @@ async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) 
   }
 }
 
+// What else a menu of one offers is about its request.
+function showChosenFindingsMenu(event, findings) {
+  const hides = !state._hiddenFindings;
+  const target = { findings, sessionId: currentSessionId(), clipboardSessionGeneration: state._recordClipboardSessionGeneration };
+  const count = findings.length.toLocaleString();
+  openReplayStripMenu(event, [
+    [`Copy report of ${count} findings`, () => copyFindingsReport(target)],
+    [hides ? `Hide ${count} findings` : `Show ${count} findings again`, () => hideFindings(findings, hides, target.sessionId)],
+  ]);
+}
+
 // The server writes it, for the CLI and the agent too, and hides what signs in.
 async function copyFindingsReport({ findings, sessionId, clipboardSessionGeneration }) {
   const isCurrent = createRecordClipboardOwner(sessionId, clipboardSessionGeneration);
@@ -14170,6 +14469,7 @@ async function openFinding(id) {
     for (const filter of [els.findingsFilterSeverity, els.findingsFilterCategory, els.findingsFilterSearch]) if (filter) filter.value = "";
   }
   selectedFindingId = id;
+  state._findingsChosen = [];
   renderFindings();
   if (selectedFindingId !== id) return;
   updateFindingsSelection(id);
@@ -14195,6 +14495,7 @@ function askForFinding(recordId, filled = {}) {
     <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Add finding">
       <header class="modal-header"><h2>Add finding</h2></header>
       <div class="modal-body">
+        <p class="recon-help at-once-what"></p>
         <label class="settings-field"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
         <label class="settings-field"><span>Severity</span><select name="severity">
           ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
@@ -14208,13 +14509,17 @@ function askForFinding(recordId, filled = {}) {
     </form>
   `;
   const form = backdrop.querySelector("form");
-  const { title, severity, note } = form.elements;
+  const { title, severity, note } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
+  // A row that HTTP has not read has no name here.
+  backdrop.querySelector(".at-once-what").textContent = item ? `${item.method} ${item.path.split("?")[0]}` : "";
+  const ready = () => { add.disabled = !title.value.trim(); };
+  title.addEventListener("input", ready);
   if (filled.title) title.value = filled.title;
   if (filled.severity) severity.value = filled.severity;
   if (filled.note) note.value = filled.note;
   const save = async () => {
     if (!title.value.trim()) return title.focus();
-    return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
+    return withButtonProgress(add, async () => {
       try {
         const response = await fetch("/api/findings", {
           method: "POST",
@@ -14234,6 +14539,7 @@ function askForFinding(recordId, filled = {}) {
   const close = openOneUseDialog(backdrop, save);
   form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
   backdrop.querySelector("[data-close]").addEventListener("click", close);
+  ready();
   title.focus();
 }
 
@@ -14425,14 +14731,7 @@ function renderFindingsVirtual() {
       (topPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
       rows.join("") +
       (bottomPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : ""));
-    if (hasQuery) {
-      for (const row of els.findingsBody.querySelectorAll(".history-row.selected")) {
-        if (row.dataset.findingId !== selectedFindingId) row.classList.remove("selected");
-      }
-      if (selectedFindingId) {
-        els.findingsBody.querySelector(`tr[data-finding-id="${selectedFindingId}"]`)?.classList.add("selected");
-      }
-    }
+    if (hasQuery) markChosenFindings();
 
     if (attempt === 0 && getFindingsRowHeight() !== rowHeight) continue;
     if (shell.scrollTop !== scrollTop) shell.scrollTop = scrollTop;
@@ -14500,6 +14799,8 @@ function showFindingDetail(finding, record) {
   // Jump button — store record_id, which the keys and the panes' menu read too
   if (cleared) delete els.findingsDetailJump.dataset.recordId;
   else els.findingsDetailJump.dataset.recordId = finding.record_id;
+  // The passive scan saw one origin, and this tells about the others.
+  if (els.findingsDetailOtherSite) els.findingsDetailOtherSite.hidden = cleared || finding.category !== "cors" || !SniperOtherSite.fits(record);
 
   // Render request/response with highlight
   const evidence = finding.evidence || "";
@@ -14983,7 +15284,7 @@ function showNotCalledEndpoints() {
   targetServiceMapController?.showNotCalled();
 }
 
-function jumpToTransaction(recordId) {
+function jumpToTransaction(recordId, byItself = false) {
   state._historySelectionGeneration = (state._historySelectionGeneration || 0) + 1;
   const selectionGeneration = state._historySelectionGeneration;
   const sessionId = currentSessionId();
@@ -14991,14 +15292,15 @@ function jumpToTransaction(recordId) {
   const isCurrent = () => selectionGeneration === state._historySelectionGeneration
     && sessionId === currentSessionId() && workspaceGeneration === workspaceStateGeneration
     && state.selectedId === recordId;
-  setActiveTool("proxy");
-  setActiveProxyTab("http-history");
+  setActiveTool("proxy", { byTab: byItself });
+  setActiveProxyTab("http-history", { byTab: byItself });
   const hadRenderedDetail = Boolean(state.selectedRecord?.id);
   state.selectedId = recordId;
   state.selectedRecord = null;
   // Called from other tools too (Templates' scan results), so the main panel
   // switches as well, not only Capture's tabs.
   renderToolPanels();
+  if (byItself) letGoOfKeys();
   scheduleHistoryDetailLoading(recordId, "Loading the request…", {
     immediate: !hadRenderedDetail,
   });
@@ -15568,16 +15870,51 @@ function setToggleButton(button, on) {
 }
 
 function updateFindingsSelection(newId) {
-  const prev = els.findingsBody.querySelector(".history-row.selected");
-  if (prev) prev.classList.remove("selected");
-  if (newId) {
-    const next = els.findingsBody.querySelector(`tr[data-finding-id="${newId}"]`);
-    if (next) {
-      next.classList.add("selected");
-    } else {
-      scrollFindingsToId(newId);
-    }
+  markChosenFindings();
+  if (newId && !els.findingsBody.querySelector(`tr[data-finding-id="${newId}"]`)) scrollFindingsToId(newId);
+}
+
+function markChosenFindings() {
+  // It is over once another finding is read, and would come back with a row of it.
+  if (!state._findingsChosen?.includes(selectedFindingId)) state._findingsChosen = [];
+  const chosen = new Set(chosenFindings());
+  for (const row of els.findingsBody.querySelectorAll("tr[data-finding-id]")) {
+    row.classList.toggle("selected", chosen.has(row.dataset.findingId));
   }
+}
+
+// The rows that a menu or Delete takes: the one that is read, and those chosen
+// with it. They end as soon as another finding is read.
+function chosenFindings() {
+  if (!selectedFindingId) return [];
+  const chosen = new Set(state._findingsChosen);
+  const rows = chosen.has(selectedFindingId) ? state._findingsEntries.map(({ id }) => id).filter((id) => chosen.has(id)) : [];
+  return rows.length ? rows : [selectedFindingId];
+}
+
+// As on Replay's strip: Shift takes every row up to this one, Cmd or Ctrl adds
+// one or leaves it out, and anything else ends the selection.
+function chooseFinding(id, { shiftKey = false, metaKey = false, ctrlKey = false } = {}) {
+  const before = chosenFindings();
+  if (!before.includes(state._findingsChosenFrom)) state._findingsChosenFrom = selectedFindingId;
+  const rows = state._findingsEntries.map((finding) => finding.id);
+  const from = rows.indexOf(state._findingsChosenFrom), to = rows.indexOf(id);
+  let chosen = [];
+  if (shiftKey && from >= 0) {
+    chosen = rows.slice(Math.min(from, to), Math.max(from, to) + 1);
+  } else {
+    if (metaKey || ctrlKey) {
+      chosen = before.includes(id) ? before.filter((other) => other !== id) : [...before, id];
+      if (before.includes(id)) id = chosen.includes(selectedFindingId) ? selectedFindingId : chosen.at(-1) || id;
+    }
+    state._findingsChosenFrom = id;
+  }
+  state._findingsChosen = chosen;
+  const isRead = id === selectedFindingId;
+  selectedFindingId = id;
+  updateFindingsSelection(id);
+  // With one more row beside it, the finding that is read stays as it is.
+  if (!isRead || !chosen.length) loadFindingDetail(id);
 }
 
 function scrollFindingsToId(targetId) {
@@ -15596,7 +15933,7 @@ function scrollFindingsToId(targetId) {
     : centeredTop;
 }
 
-function findingsArrowNav(direction) {
+function findingsArrowNav(direction, shiftKey = false) {
   const entries = state._findingsEntries;
   if (!entries || !entries.length) return;
   const currentIdx = entries.findIndex((f) => f.id === selectedFindingId);
@@ -15608,11 +15945,8 @@ function findingsArrowNav(direction) {
     if (nextIdx < 0) nextIdx = 0;
     if (nextIdx >= entries.length) nextIdx = entries.length - 1;
   }
-  const f = entries[nextIdx];
-  selectedFindingId = f.id;
-  updateFindingsSelection(f.id);
+  chooseFinding(entries[nextIdx].id, { shiftKey });
   keepFindingInView(nextIdx);
-  loadFindingDetail(f.id);
 }
 
 function keepFindingInView(index) {
@@ -16012,9 +16346,7 @@ function bindFindingsEvents() {
         toggleFindingsGroup(id, !state._findingsOpenGroups.has(state._findingsGroups.get(id).key));
         return;
       }
-      selectedFindingId = id;
-      updateFindingsSelection(id);
-      loadFindingDetail(id);
+      chooseFinding(id, event);
     });
     els.findingsBody.addEventListener("dblclick", (event) => {
       const row = event.target.closest("tr[data-finding-id]");
@@ -16126,15 +16458,17 @@ function bindFindingsEvents() {
     if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
     if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Backspace"].includes(e.key)) return;
     if (e.defaultPrevented || getActiveModalAction()) return;
-    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    const upOrDown = { ArrowUp: -1, ArrowDown: 1 }[e.key];
+    if (e.metaKey || e.ctrlKey || e.altKey || (e.shiftKey && !upOrDown)) return;
     if (isEditableTarget(e.target)) return;
     if (e.key === "Delete" || e.key === "Backspace") {
       if (!selectedFindingId || state._hiddenFindings) return;
       e.preventDefault();
-      hideFindings(findingsOfRow(selectedFindingId));
+      // Held down it would go on to rows that nobody chose.
+      if (e.repeat) return;
+      hideFindings(chosenFindings().flatMap(findingsOfRow));
     }
-    if (e.key === "ArrowDown") { e.preventDefault(); findingsArrowNav(1); }
-    if (e.key === "ArrowUp") { e.preventDefault(); findingsArrowNav(-1); }
+    if (upOrDown) { e.preventDefault(); findingsArrowNav(upOrDown, e.shiftKey); }
     if (e.key === "ArrowRight" && toggleFindingsGroup(selectedFindingId, true)) e.preventDefault();
     if (e.key === "ArrowLeft" && toggleFindingsGroup(selectedFindingId, false)) e.preventDefault();
   });
@@ -16234,6 +16568,9 @@ function bindFindingsEvents() {
   applyFindingsColumnWidths();
   bindFindingsColumnResizers();
   onClickWithProgress(els.findingsDetailRetest, retestFinding);
+  els.findingsDetailOtherSite?.addEventListener("click", () => {
+    SniperOtherSite.open({ ...replayDialogHost(), openFinding }, els.findingsDetailJump.dataset.recordId);
+  });
   els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
   els.findingsHiddenButton?.addEventListener("click", () => showHiddenFindings(true));
   els.findingsHiddenPill?.addEventListener("click", () => showHiddenFindings(false));
@@ -16301,6 +16638,7 @@ function initFindingsResizer() {
 
 function renderProxyPanels() {
   state.activeProxyTab = sanitizeActiveProxyTab(state.activeProxyTab);
+  goOnWhereLed();
   proxyTabs.forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.proxyTab === state.activeProxyTab);
   });
@@ -17161,7 +17499,7 @@ function ensureWebsocketSessionInView(targetId, sortedEntries = getSortedWebsock
 
 function moveFrameSelection(offset) {
   const session = state.selectedWebsocketRecord;
-  const frames = getWebsocketFrames(session);
+  const frames = shownWebsocketFrames(session);
   if (!frames.length) return;
 
   const current = state.selectedFrameIdx;
@@ -17541,12 +17879,18 @@ function scheduleHistoryDetailLoading(id, message = "Loading the request…", op
   }, DETAIL_LOADING_DELAY_MS);
 }
 
-function renderDetail(record, options = {}) {
+// `again`: the record on screen changed. What stays the same is left alone, with
+// the selection in it, and nothing scrolls.
+function renderDetail(record, { again = false } = {}) {
   if (!els.summaryList) return;
+  const draw = (element, markup) => {
+    if (!again || element._markup !== markup) element.innerHTML = element._markup = markup;
+  };
+  followOpenAnswer(record);
   cancelHistoryDetailLoading();
   state.loadingDetailId = null;
   state.historyDetailError = "";
-  if (!options.preserveOriginalToggles) {
+  if (!again) {
     state.showOriginal.request = false;
     state.showOriginal.response = false;
   }
@@ -17568,21 +17912,21 @@ function renderDetail(record, options = {}) {
     ...(record.color_tag ? [["Color tag", record.color_tag]] : []),
   ];
 
-  els.summaryList.innerHTML = renderSummaryRows(attributes);
+  draw(els.summaryList, renderSummaryRows(attributes));
 
   els.requestHeaderCount.textContent = String(requestHeaders.length);
   els.responseHeaderCount.textContent = String(responseHeaders.length);
-  els.requestHeadersBody.innerHTML = renderHeaderList(requestHeaders);
-  els.responseHeadersBody.innerHTML = response
+  draw(els.requestHeadersBody, renderHeaderList(requestHeaders));
+  draw(els.responseHeadersBody, response
     ? renderHeaderList(responseHeaders)
-    : "<p class=\"empty-copy\">No response headers</p>";
+    : "<p class=\"empty-copy\">No response headers</p>");
 
   const shownNotes = [record.user_note, ...notes].filter(Boolean);
-  els.notesCard.innerHTML = shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join("");
+  draw(els.notesCard, shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join(""));
   els.notesPanel.classList.toggle("hidden", !shownNotes.length);
 
   renderViewTabs();
-  renderMessagePanes();
+  renderMessagePanes({ again });
 }
 
 function renderEmptyDetail(errorMessage = "") {
@@ -17642,12 +17986,12 @@ function createPacketViewerController({ panes, bindControls = true, onMode, onVa
     if (onMenu) listen(pane.column, "contextmenu", event => { if (!destroyed && isCurrent()) onMenu(event, side); });
   }
   return {
-    update(side, text, { mode = "raw", query = "", owner, changedRanges = [], evidenceRanges = [], source = null, renderSubject = null, notice = "" } = {}) {
+    update(side, text, { mode = "raw", query = "", owner, changedRanges = [], evidenceRanges = [], source = null, renderSubject = null, notice = "", again = false } = {}) {
       if (destroyed || !isCurrent()) return null;
       const pane = panes[side];
       const cmMode = source ? "source" : mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
       // Each file has an editor of its own, which begins at the first line.
-      const result = pane.cm ? updateCodePaneCM(pane.key, pane.cm, text, { mode: cmMode, search: query, owner: source?.name ?? owner, changedRanges, evidenceRanges })
+      const result = pane.cm ? updateCodePaneCM(pane.key, pane.cm, text, { mode: cmMode, search: query, owner: source?.name ?? owner, changedRanges, evidenceRanges, again })
         : pane.legacy && pane.lines ? updateCodePane(pane.legacy, pane.lines, text, mode, side) : null;
       if (pane.search && pane.search.value !== query) pane.search.value = query;
       if (pane.meta) pane.meta.innerHTML = buildSearchMeta(result?.lineCount || 0, result?.matchCount || 0);
@@ -17754,7 +18098,7 @@ function originalResponseRecord(record) {
   };
 }
 
-function renderMessagePanes() {
+function renderMessagePanes({ again = false } = {}) {
   const record = state.selectedRecord;
   const detailLoading = Boolean(state.selectedId && state.loadingDetailId === state.selectedId);
   // The request line comes off the record, so the original view has to swap the
@@ -17813,9 +18157,11 @@ function renderMessagePanes() {
 
   const viewer = getHistoryPacketViewer();
   viewer.update("request", requestText, { mode: reqMode, query: state.messageSearch.request, changedRanges: requestChanged,
-    evidenceRanges: requestEvidence });
+    evidenceRanges: requestEvidence, again });
+  // Render draws a page from its top, so the rest of an open one waits for its end.
+  if (again && resMode === "render" && answerIsOpen(record)) return;
   viewer.update("response", responseText, { mode: resMode, query: state.messageSearch.response, changedRanges: responseChanged,
-    evidenceRanges: responseEvidence, source,
+    evidenceRanges: responseEvidence, source, again,
     renderSubject: responseRecord ? { response: responseRecord.response || null,
       key: `${responseRecord.id}:${state.showOriginal.response}`, url: recordPageUrl(responseRecord) }
       : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "") } });
@@ -17944,16 +18290,29 @@ function shownHistoryResponseView(record) {
 
 function historyHasSources(record) {
   if (state.showOriginal?.response && record?.original_response) return false;
+  return responseHasSources(record);
+}
+
+function responseHasSources(record) {
   return Boolean(globalThis.SniperSources?.hasSources(record?.response, record?.path));
 }
 
-let _historySources = null;
+let _historySources = null, _replaySources = null;
 function historySources() {
+  return _historySources ??= createResponseSources(els.responseViewCM, renderMessagePanes);
+}
+
+function replaySources() {
+  return _replaySources ??= createResponseSources(els.replayResponseCM, () => renderReplayViewContent("response"),
+    (id) => state.replayTabs.some((tab) => [tab, ...(tab.historyEntries || [])].some((it) => it.responseRecord?.id === id)));
+}
+
+function createResponseSources(editor, changed, inTab) {
   // Of the row whose files are listed: a file of it can be asked for later, when
   // the window shows another session.
   let session;
-  return _historySources ??= SniperSources.createController({
-    shell: els.responseViewCM.closest(".editor-shell"),
+  return SniperSources.createController({
+    shell: editor.closest(".editor-shell, .editor-panel"),
     async load(id, file) {
       if (!file) session = currentSessionId();
       const query = new URLSearchParams({ session_id: session, ...(file && { file }) });
@@ -17961,8 +18320,15 @@ function historySources() {
       await requireOkResponse(answer, "Could not read the source map.");
       return answer.json();
     },
-    changed: renderMessagePanes,
+    changed,
+    inTab,
   });
+}
+
+function shownReplayResponseView(record) {
+  const mode = state.replayMessageViews.response;
+  if (mode !== "sources") return shownResponseView(mode, record?.response);
+  return responseHasSources(record) ? mode : "pretty";
 }
 
 function shownResponseView(mode, response) {
@@ -18039,9 +18405,17 @@ let pendingDesktopDownload = null;
 async function downloadResponseBody(response, url) {
   // Let the button's ring start before a large body is decoded.
   await new Promise((resolve) => setTimeout(resolve, 0));
+  const href = URL.createObjectURL(new Blob([messageBodyBytes(response)], { type: "application/octet-stream" }));
+  const saved = saveFile(href, downloadFileName(response, url));
+  setTimeout(() => URL.revokeObjectURL(href), 60_000);
+  await saved;
+}
+
+// Without a name it has the one that the server gives it.
+async function saveFile(href, name = "") {
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([messageBodyBytes(response)], { type: "application/octet-stream" }));
-  link.download = downloadFileName(response, url);
+  link.href = href;
+  link.download = name;
   const saved = typeof window.ipc?.postMessage === "function"
     ? new Promise((resolve) => {
       // ponytail: a save panel left open two minutes stops the ring early.
@@ -18057,8 +18431,30 @@ async function downloadResponseBody(response, url) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   await saved;
+}
+
+// Requests of HTTP as a HAR file. It goes to the disk as it comes: a session can
+// have more bodies than there is memory.
+async function saveAsHar(params) {
+  const url = `/api/transactions-har?${params}`;
+  // Else what says why there is no file would be the file.
+  const asked = await fetch(url, { method: "HEAD" });
+  if (!asked.ok) await requireOkResponse(await fetch(url), "Could not save the requests.");
+  await saveFile(url);
+}
+
+// The rows that the list of HTTP shows, with those that are not loaded yet.
+function saveHistoryAsHar() {
+  const params = new URLSearchParams(buildTransactionsPageUrl().split("?")[1]);
+  params.delete("limit");
+  params.delete("offset");
+  return saveAsHar(params);
+}
+
+function showSaveError(error) {
+  console.error(error);
+  showToast(error?.message || "Could not save the requests.", "error");
 }
 
 // Captured HTML must never run with Sniper's privileges or reach the network.
@@ -18951,14 +19347,57 @@ function renderWebsocketSessions(options = {}) {
   renderWebsocketFrameTable();
 }
 
+// The loaded frames that have the text of the search. They are kept for the next
+// call, since a scroll draws the list again and a frame can have 64 KB of text.
+let foundWebsocketFrames = {};
+function shownWebsocketFrames(session) {
+  const frames = getWebsocketFrames(session);
+  const typed = state.websocketFrameQuery;
+  if (!typed) return frames;
+  if (foundWebsocketFrames.of !== session?.frames || foundWebsocketFrames.typed !== typed) {
+    const query = typed.toLowerCase();
+    foundWebsocketFrames = { of: session?.frames, typed, frames: frames.filter((frame) => {
+      const bytes = frame.body_encoding === "base64" ? base64ToBytes(frame.body_preview) : null;
+      const text = bytes ? new TextDecoder().decode(bytes) : frame.body_preview;
+      // The row of a binary frame shows Base64, which has upper and lower case.
+      return text.toLowerCase().includes(query) || renderFramePreview(frame).includes(typed);
+    }) };
+  }
+  return foundWebsocketFrames.frames;
+}
+
+function searchWebsocketFrames() {
+  const typed = els.websocketFrameSearch.value.trim();
+  if (typed === state.websocketFrameQuery) return;
+  state.websocketFrameQuery = typed;
+  resetWebsocketFrameScroll();
+  renderWebsocketFrameTable();
+  // A frame that was found stays in sight among all the others.
+  ensureWebsocketFramePositionInView(
+    shownWebsocketFrames(state.selectedWebsocketRecord).findIndex((frame) => frame.index === state.selectedFrameIdx), { center: true });
+}
+
+function onWebsocketFrameSearchKeydown(event) {
+  if (!["Enter", "ArrowDown"].includes(event.key) || event.isComposing || event.keyCode === 229
+    || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  event.preventDefault();
+  if (!shownWebsocketFrames(state.selectedWebsocketRecord).length) return;
+  if (state.selectedFrameIdx == null) moveFrameSelection(1);
+  state.wsKeyboardFocus = "frames";
+  els.websocketFramesColumn.focus({ preventScroll: true });
+}
+
 function renderWebsocketFrameTable(options = {}) {
   const session = state.selectedWebsocketRecord;
   if (!session) return;
 
   const frames = getWebsocketFrames(session);
+  const shownFrames = shownWebsocketFrames(session);
+  els.websocketFrameMeta.textContent = state.websocketFrameQuery
+    ? `${shownFrames.length.toLocaleString()} of ${frames.length.toLocaleString()}` : "";
   if (
     state.selectedFrameIdx != null
-    && !frames.some((frame) => frame.index === state.selectedFrameIdx)
+    && !shownFrames.some((frame) => frame.index === state.selectedFrameIdx)
   ) {
     state.selectedFrameIdx = null;
     hideFrameDetail();
@@ -18994,7 +19433,7 @@ function renderWebsocketFrameTable(options = {}) {
       ? existingNoticeHeight
       : (measuredWebsocketFrameRowHeight || WEBSOCKET_FRAME_ROW_HEIGHT))
     : 0;
-  const frameWindow = websocketRenderedFrameWindow(frames, {
+  const frameWindow = websocketRenderedFrameWindow(shownFrames, {
     leadingHeight,
     scrollTop: intendedScrollTop,
   });
@@ -19010,7 +19449,7 @@ function renderWebsocketFrameTable(options = {}) {
     ? `
           <tr class="ws-frame-window-row">
             <td colspan="5">
-              Showing ${frames.length} loaded frame${frames.length === 1 ? "" : "s"} (${olderFrameNotice}).
+              ${state.websocketFrameQuery ? "Searching" : "Showing"} ${frames.length} loaded frame${frames.length === 1 ? "" : "s"} (${olderFrameNotice}).
               ${canLoadOlderFrames
                 ? `<button type="button" class="link-button${olderFramesLoading ? " disabled" : ""}" data-ws-load-older-frames ${olderFramesLoading ? "disabled" : ""}>${olderFramesLoading ? "Loading…" : "Load older frames"}</button>`
                 : ""}
@@ -19023,7 +19462,7 @@ function renderWebsocketFrameTable(options = {}) {
   const frameBottomSpacer = frameWindow.bottomPadding > 0
     ? `<tr class="virtual-spacer"><td colspan="5" style="height:${frameWindow.bottomPadding}px;padding:0;border:none"></td></tr>`
     : "";
-  els.websocketFramesBody.innerHTML = frames.length
+  els.websocketFramesBody.innerHTML = shownFrames.length
     ? frameWindowNotice + frameTopSpacer + renderedFrames
         .map((frame) => {
           const dir = frame.direction === "client_to_server" ? "\u2192" : "\u2190";
@@ -19038,9 +19477,9 @@ function renderWebsocketFrameTable(options = {}) {
           </tr>`;
         })
         .join("") + frameBottomSpacer
-    : `
+    : `${frameWindowNotice}
         <tr class="empty-row">
-          <td colspan="5">No frames recorded yet</td>
+          <td colspan="5">${frames.length ? "No loaded frame has this text" : "No frames recorded yet"}</td>
         </tr>
       `;
 
@@ -19200,6 +19639,8 @@ function websocketRenderedFrameWindow(frames, options = {}) {
   if (!shell || frames.length <= WEBSOCKET_MAX_RENDERED_FRAME_ROWS) {
     return {
       renderedFrames: frames,
+      // WebKit goes to the top when the row of "Load older frames" is drawn again.
+      scrollTop: options.scrollTop,
       startIdx: 0,
       endIdx: frames.length,
       topPadding: 0,
@@ -20245,7 +20686,7 @@ function renderReplay(options = {}) {
   renderEarlierReplaySend(tab);
 
   const rawResponseText = buildRawResponse(tab.responseRecord);
-  const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
+  const respMode = shownReplayResponseView(tab.responseRecord);
   let responseText;
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
@@ -20352,16 +20793,20 @@ function replayRequestTextsEquivalent(left, right) {
 // Pretty view shows a JSON body reformatted, but the draft keeps the request as
 // captured: a signed or byte-compared body must not change because someone looked
 // at it. Once the operator edits the text, what they see becomes the draft.
-// ponytail: edit-then-undo keeps the formatted text, not the captured bytes.
+// The history of the editor keeps which draft a formatted text stands for
+// (`laidOutDraft`), so Undo gives the captured bytes back.
 function replayRequestEditorText(draft, tab = getActiveReplayTab()) {
   const text = draft || "";
+  laidOutDraft.last = null;
   // A body that is not UTF-8 shows in its charset, or its bytes as Burp's Raw
   // view does, in every view; the draft keeps it as Base64.
   if (replayTabBodyIsBinary(tab)) return rawRequestWithBinaryBody(text, bodyCharset(tab.baseRequest, tab));
   if (state.replayMessageViews.request !== "pretty") return text;
   const normalized = text.replace(/\r\n/g, "\n");
   const pretty = prettyFormat(normalized, {}, { jsonLines: false });
-  return pretty === normalized ? text : pretty;
+  if (pretty === normalized) return text;
+  laidOutDraft.last = { shown: pretty, draft: text };
+  return pretty;
 }
 
 function replayTabBodyIsBinary(tab) {
@@ -20397,23 +20842,24 @@ function replayEditorShowsDraft(shown, draft, tab = getActiveReplayTab()) {
     || replayDraftFromEditor(shown, tab) === draft;
 }
 
-function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
+/** `restored` says that Undo or Redo brought the text back, and the draft it stood for where that is another text. */
+function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null, restored = null) {
   const activeTab = getActiveReplayTab();
   if (!activeTab || activeTab.type === "websocket") {
     return;
   }
   const previousText = activeTab.requestText;
   const rendered = replayRequestEditorText(previousText);
-  if (rendered !== previousText && shownText === rendered) return;
-  const newText = replayDraftFromEditor(shownText, activeTab);
+  if (!restored && rendered !== previousText && shownText === rendered) return;
+  const newText = restored?.draft ?? replayDraftFromEditor(shownText, activeTab);
   let candidate = validatedCandidate;
-  if (!candidate && !acceptReplayRequestEdit(newText, activeTab, value => { candidate = value; })) {
+  if (!candidate && !acceptReplayRequestEdit(newText, activeTab, value => { candidate = value; }, !!restored)) {
     // CodeMirror rejects before dispatch; the legacy editor has already applied
     // its input, so restore the whole previous draft rather than trim the paste.
     setReplayRequestEditorText(rendered, { preserveSelection: true });
     return false;
   }
-  const { requestText: nextText, request: parsed } = candidate || replayRequestEditCandidate(activeTab, newText);
+  const { requestText: nextText, request: parsed } = candidate || replayRequestEditCandidate(activeTab, newText, !!restored);
   // Recover an older unsavable base only when the operator explicitly replaces
   // it with a complete, smaller request. Ordinary edits retain Reset's baseline.
   if (parsed && replayRequestSizeError("", activeTab.baseRequest)) {
@@ -20421,7 +20867,10 @@ function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
   }
   if (renderedHttpReplayDraftOwner?.tab === activeTab) renderedHttpReplayDraftOwner.preservedVersionDraft = null;
   activeTab.protobufEditRevision = (activeTab.protobufEditRevision || 0) + 1;
-  if (nextText !== newText) setReplayRequestEditorText(replayDraftShown(nextText, activeTab, shownText), { preserveSelection: true });
+  // Whatever is written here after an Undo ends Redo. Only Raw needs it: it
+  // shows what is sent, and not what Pretty had made of it.
+  const rewrite = restored ? restored.draft !== null && state.replayMessageViews.request !== "pretty" : nextText !== newText;
+  if (rewrite) setReplayRequestEditorText(replayDraftShown(nextText, activeTab, shownText), { preserveSelection: true });
   activeTab.requestText = nextText;
   activeTab.httpVersionMode = replayHttpVersionState(parsed, nextText, activeTab.httpVersionMode);
   activeTab.requestBytes = null;
@@ -20483,7 +20932,7 @@ const REPLAY_REQUEST_CHANGED = "The request changed since its response";
 function renderEarlierReplaySend(tab) {
   const earlier = earlierReplaySend(tab);
   const shown = !!earlier && tab.responseRecord?.id === earlier.responseRecord.id;
-  els.replayResponseMeta.textContent = shown ? REPLAY_REQUEST_CHANGED : ""; // The response says its status; its foot, the time.
+  els.replayResponseMeta.textContent = els.replayResponseMeta.title = shown ? REPLAY_REQUEST_CHANGED : ""; // The response says its status; its foot, the time.
   els.replayShowResponseButton?.classList.toggle("hidden", !earlier || shown || !!tab.notice);
   // Its redirect would be followed with the request as it is now.
   if (shown) els.replayFollowRedirectButton.classList.add("hidden");
@@ -20576,7 +21025,12 @@ function renderReplayResponseView(text) {
   // Use CodeMirror if container exists
   if (els.replayResponseCM) {
     const mode = state.replayMessageViews.response;
-    const cmMode = mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
+    const tab = getActiveReplayTab(), record = tab?.responseRecord;
+    const source = shownReplayResponseView(record) === "sources" ? replaySources().show(record, tab.id) : null;
+    if (source) text = shownStart(source.text);
+    else _replaySources?.hide();
+    // Each file has an editor of its own, which begins at the first line.
+    const cmMode = source ? `source ${source.name}` : mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
     // Recreate if mode changed
     if (_replayResponseCMView && _replayResponseCMMode !== cmMode) {
       _replayResponseCMView.destroy();
@@ -20587,6 +21041,7 @@ function renderReplayResponseView(text) {
       if (cmMode === "http") opts.httpHighlight = true;
       else if (cmMode === "hex") opts.hexHighlight = true;
       else if (cmMode === "diff") opts.diffHighlight = true;
+      else opts.sourceName = source.name;
       _replayResponseCMView = new SniperCodeView(els.replayResponseCM, opts);
       _replayResponseCMMode = cmMode;
     }
@@ -20672,7 +21127,7 @@ function accessHost() {
 function replayChangesHost() {
   const { field, set } = SniperReplayChanges.changesField(CM);
   const response = () => getActiveReplayTab()?.responseRecord?.response;
-  const isText = () => ["pretty", "raw"].includes(shownResponseView(state.replayMessageViews.response, response()));
+  const isText = () => ["pretty", "raw"].includes(shownReplayResponseView(getActiveReplayTab()?.responseRecord));
   return {
     box: document.getElementById("replayChanges"),
     button: document.getElementById("replayChangesButton"),
@@ -20712,7 +21167,7 @@ function syncReplayResponsePreview(placeholder) {
       editor: els.replayResponseCM?.closest(".editor-panel"),
       search: els.replayResponseSearchInput,
     },
-    shownResponseView(state.replayMessageViews.response, record?.response) === "render",
+    shownReplayResponseView(record) === "render",
     record
       ? { response: record.response || null, key: `${tab.id}:${record.id}`, url: recordPageUrl(record) }
       : { note: placeholder ?? "" },
@@ -20739,7 +21194,7 @@ function renderReplayResponseOnly(tab) {
   els.replayFollowRedirectButton.classList.toggle("hidden", !(isRedirect && hasLocation));
   renderEarlierReplaySend(tab);
   const rawResponseText = buildRawResponse(tab.responseRecord);
-  const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
+  const respMode = shownReplayResponseView(tab.responseRecord);
   let responseText;
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
@@ -20753,14 +21208,14 @@ function renderReplayResponseOnly(tab) {
 }
 
 function renderReplayViewTabs() {
-  const response = getActiveReplayTab()?.responseRecord?.response;
+  const record = getActiveReplayTab()?.responseRecord;
   document.querySelectorAll(".replay-view-tab").forEach((btn) => {
     const target = btn.dataset.replayTarget;
     const view = btn.dataset.replayView;
-    const shown = target === "response"
-      ? shownResponseView(state.replayMessageViews.response, response) : state.replayMessageViews[target];
+    const shown = target === "response" ? shownReplayResponseView(record) : state.replayMessageViews[target];
     btn.classList.toggle("active", shown === view);
-    if (view === "render") btn.hidden = !responseRenders(response);
+    if (view === "sources") btn.hidden = !responseHasSources(record);
+    if (view === "render") btn.hidden = !responseRenders(record?.response);
   });
   globalThis.SniperProtobufFields?.sync();
 }
@@ -21017,7 +21472,7 @@ function renderReplayViewContent(target) {
       renderReplayEmptyResponse(tab);
       return;
     }
-    const mode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
+    const mode = shownReplayResponseView(tab.responseRecord);
     const rawText = buildRawResponse(tab.responseRecord);
     let displayText;
     if (mode === "hex") {
@@ -21577,7 +22032,7 @@ function renderMatchReplaceRules() {
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}"${active && " data-goes-on"}>${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
             </tr>
@@ -21699,6 +22154,7 @@ function initializeTargetWorkspace() {
       apiDocs: document.getElementById("serviceMapApiDocs"),
     },
     getSessionId: currentSessionId,
+    goOnHere,
     formatTime: (at) => formatTimestamp(at),
     methodTone: (method) => methodTone(method),
     getEventStreamReady: () => targetServiceMapEventStreamReady(),
@@ -22698,7 +23154,7 @@ async function refreshFuzzerSavedRuns() {
 function reusableSniperPayloads(record) {
   const invalid = () => new Error("The payloads of this saved run cannot be read back. Its results still show.");
   const count = record.payload_count, markers = record.marker_count;
-  if (!Number.isSafeInteger(count) || count < 1 || count > 5000
+  if (!Number.isSafeInteger(count) || count < 1 || count > 10000
     || !Number.isSafeInteger(markers) || markers < 1 || markers > 128
     || count * markers > 50000 || !Array.isArray(record.results)
     || record.results.length > count * markers) throw invalid();
@@ -22787,7 +23243,7 @@ async function readFuzzerSavedRun(action) {
       const payloadsText = !rows ? textOf(payloads)
         : rows[0].reduce((text, _, at) => SniperFuzzerWorkflow.withPayloadList(text, at, textOf(rows.map((row) => row[at]))), "");
       if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024
-        || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 5000) {
+        || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 10000) {
         throw new Error("This saved run is too large for the editors. Your draft was not replaced.");
       }
       const target = normalizeFuzzerTargetOverride(record.target);
@@ -23527,8 +23983,16 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
     .some((field) => (previous[field] ?? null) !== (current[field] ?? null));
 }
 
-// Save is there while something is unsaved, and on once the rule on screen has
-// a search term; a rule without one matches nothing. Unsaved rows are marked.
+// Save is about the rule on screen: half of another one would run at once. With
+// nothing else unsaved, the whole list says the same.
+function rulesWithTheOneShown() {
+  const { matchReplaceRules: rules, matchReplaceSavedRules: saved, selectedMatchReplaceRuleId: shown } = state;
+  if (!rules.some((rule) => rule.id !== shown && matchReplaceRuleUnsaved(rule))) return {};
+  return { rules: rules.map((rule) => rule.id === shown ? rule : saved.find((it) => it.id === rule.id)).filter(Boolean) };
+}
+
+// Save is there while the rule on screen is unsaved, and on once it has a search
+// term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
   const addsHeader = selected && matchReplaceRuleAddsHeader(selected);
@@ -23536,7 +24000,7 @@ function updateMatchReplaceSaveState() {
   els.matchReplaceReplace.placeholder = addsHeader ? "X-Test: 1" : "bar.example.com";
   const ready = selected?.search
     || (addsHeader && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
-  const dirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  const dirty = !!selected && matchReplaceRuleUnsaved(selected);
   els.saveMatchReplaceRuleButton.hidden = !dirty;
   els.saveMatchReplaceRuleButton.disabled = !ready || !dirty;
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
@@ -24029,7 +24493,7 @@ function fuzzerPayloadTextWithinLimits(text, payloads) {
   if (new TextEncoder().encode(text).length > 4 * 1024 * 1024) {
     throw new Error("Payload editor text, including line separators, cannot exceed 4 MiB.");
   }
-  if (fuzzerPayloadCount(text) > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
+  if (fuzzerPayloadCount(text) > 10000) throw new Error("Fuzzer payload count cannot exceed 10000.");
   payloads = payloads || splitFuzzerPayloadLines(text);
   const check = SniperFuzzerWorkflow.validatePayloads(payloads);
   if (!check.valid) throw new Error(check.errors.join(" "));
@@ -24045,7 +24509,7 @@ function fuzzerPayloadsOf(text) {
 // Only Pitchfork shows the lists after the first. Where they are what is too
 // much, nobody could see why, and the server saves no draft with that many.
 function fuzzerPayloadsThatFit(text) {
-  const fits = (part) => fuzzerPayloadCount(part) <= 5000 && new TextEncoder().encode(part).length <= 4 * 1024 * 1024;
+  const fits = (part) => fuzzerPayloadCount(part) <= 10000 && new TextEncoder().encode(part).length <= 4 * 1024 * 1024;
   if (state.fuzzerAttackType === "pitchfork" || fits(text)) return text;
   const [first] = SniperFuzzerWorkflow.payloadLists(text);
   return fits(first) ? first : text;
@@ -24057,7 +24521,7 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const template = parseFuzzerRequestTemplate(raw);
   const payloadText = state.fuzzerPayloadsText || "";
   if (new TextEncoder().encode(payloadText).length > 4 * 1024 * 1024) throw new Error("Payload editor text, including line separators, cannot exceed 4 MiB.");
-  if (fuzzerPayloadCount(payloadText) > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
+  if (fuzzerPayloadCount(payloadText) > 10000) throw new Error("Fuzzer payload count cannot exceed 10000.");
   const payloads = fuzzerPayloadsOf(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
@@ -24540,7 +25004,7 @@ function applyFuzzerPayloadList(payloads, mode = "append") {
   if (!incoming.valid) throw new Error(incoming.errors.join(" "));
   const shown = fuzzerPayloadListText();
   const existing = mode === "replace" || !shown ? [] : fuzzerPayloadTextWithinLimits(shown);
-  if (existing.length + payloads.length > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
+  if (existing.length + payloads.length > 10000) throw new Error("Fuzzer payload count cannot exceed 10000.");
   const next = [...existing, ...payloads];
   const text = fuzzerPayloadsThatFit(fuzzerPayloadsTextWith(SniperFuzzerWorkflow.payloadText(next)));
   fuzzerPayloadTextWithinLimits(text);
@@ -24740,6 +25204,11 @@ function initFuzzerSetupControls() {
     fuzzerSetupNode("fuzzerRangeEnd")?.value,
     fuzzerSetupNode("fuzzerRangeStep")?.value,
   )));
+  for (const id of ["fuzzerRangeStart", "fuzzerRangeEnd", "fuzzerRangeStep"]) {
+    fuzzerSetupNode(id)?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.repeat && !event.isComposing) fuzzerSetupNode("fuzzerGenerateRangeButton")?.click();
+    });
+  }
 }
 
 // Keeps beside a new draft the name of the saved sign-in that it has, so that an
@@ -24882,6 +25351,8 @@ async function sendRecordToSequence(record, isCurrent = null) {
   }
 
   const { request, target } = draftOfCapturedRequest(editableRequestFromRecord(record));
+  // None is open after a restart: the one that the screen would show.
+  openFirstSequence();
   if (!state.editingSequence) {
     if (!(await createNewSequence())) {
       return;
@@ -24902,6 +25373,10 @@ async function sendRecordToSequence(record, isCurrent = null) {
     target,
     extractions: [],
   });
+  // Nobody has named it yet, and "New sequence" says nothing in a list of them.
+  if (state.editingSequence.steps.length === 1 && state.editingSequence.name === "New sequence") {
+    state.editingSequence.name = `${request.method} ${request.path.split("?")[0]}`;
+  }
   markSequenceDraftDirty();
   setActiveTool("sequence");
   if (!(await saveCurrentSequence())) {
@@ -25677,6 +26152,13 @@ async function createNewSequence() {
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
   renderSequencePanel();
+  // Its name comes next, unless somebody went on meanwhile. New is off till now.
+  const now = document.activeElement;
+  if (now && (now === document.body || now.disabled)) {
+    const name = document.getElementById("sequenceNameInput");
+    name.focus();
+    name.select();
+  }
   return true;
 }
 
@@ -25754,6 +26236,9 @@ function addSequenceStep() {
   });
   markSequenceDraftDirty();
   renderSequencePanel();
+  const request = [...document.getElementById("sequenceStepsContainer").querySelectorAll(".step-request-text")].pop();
+  request?.focus();
+  request?.select();
 }
 
 function removeSequenceStep(index) {
@@ -25762,6 +26247,8 @@ function removeSequenceStep(index) {
   const [step] = state.editingSequence.steps.splice(index, 1);
   markSequenceDraftDirty();
   renderSequencePanel();
+  const left = document.getElementById("sequenceStepsContainer").querySelectorAll(".step-remove");
+  goOnHere(left[Math.min(index, left.length - 1)] || document.getElementById("addSequenceStepButton"));
   showActionToast("Step deleted", "Undo", () => {
     const editing = state.editingSequence;
     if (editing?.id !== sequenceId) throw new Error("The step was not restored: its sequence is no longer open.");
@@ -26278,6 +26765,7 @@ async function runCurrentSequence() {
     return;
   }
   state.sequenceRunning = true;
+  const run = state.sequenceRun = { sequence: state.editingSequence, says: null, stop: null, isStopping: false };
   renderSequencePanel();
   const runSequenceId = state.editingSequence.id;
   const sessionId = currentSequenceSessionId();
@@ -26296,19 +26784,19 @@ async function runCurrentSequence() {
       return;
     }
     runDraftVersion = state.sequenceDraftVersion || 0;
+    // Stopped while it was saved.
+    if (run.isStopping) return;
 
-    const runBtn = document.getElementById("runSequenceButton");
-    runBtn.disabled = true;
-    runBtn.textContent = "Running…";
-
-    const response = await fetch(`/api/sequences/${runSequenceId}/run`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        session_id: sessionId,
-        expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
-      }),
+    run.says = document.createElement("span");
+    const { answer, stop } = SniperAtOnce.ask(replayDialogHost(), {
+      path: `/api/sequences/${runSequenceId}/run`,
+      body: { session_id: sessionId, expected_active_session_id: expectedActiveSessionIdForWrite(sessionId) },
+      says: run.says,
+      planned: state.editingSequence.steps.length,
     });
+    run.stop = stop;
+    renderSequenceRuns();
+    const response = await answer;
     if (!ownsRun()) return;
     if (!response.ok) {
       const errText = await readApiErrorMessage(response, `Sequence failed (${response.status})`);
@@ -26338,12 +26826,18 @@ async function runCurrentSequence() {
   }
 }
 
+// The step that is out ends first, and the run then comes back with its results.
+function stopSequenceRun() {
+  state.sequenceRun.isStopping = true;
+  state.sequenceRun.stop?.();
+  syncSequenceRunButton();
+}
+
 function syncSequenceRunButton() {
   const runBtn = document.getElementById("runSequenceButton");
-  const editing = state.editingSequence;
   const sequenceRunning = Boolean(state.sequenceRunning);
-  runBtn.disabled = sequenceRunning || !editing || !editing.steps?.length;
-  runBtn.textContent = sequenceRunning ? "Running…" : "Run";
+  runBtn.disabled = !sequenceRunning && !state.editingSequence?.steps?.length;
+  runBtn.textContent = !sequenceRunning ? "Run" : state.sequenceRun.isStopping ? "Stopping…" : "Stop";
 }
 
 function renderSequenceList() {
@@ -26371,7 +26865,7 @@ function renderSequenceList() {
         const selected = def.id === state.selectedSequenceId ? "selected" : "";
         const displayName = sequenceDisplayName(def.name);
         return `<tr class="history-row ${selected}" data-seq-id="${def.id}">
-          <td><button type="button" class="seq-select" data-seq-select="${escapeHtml(def.id)}" aria-pressed="${def.id === state.selectedSequenceId}">${escapeHtml(displayName)}</button></td>
+          <td><button type="button" class="seq-select" data-seq-select="${escapeHtml(def.id)}" aria-pressed="${def.id === state.selectedSequenceId}"${selected && " data-goes-on"}>${escapeHtml(displayName)}</button></td>
           <td>${def.steps.length}</td>
           <td><button type="button" class="seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}">&times;</button></td>
         </tr>`;
@@ -26616,8 +27110,9 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
 }
 
 // A run that completed has nothing to say.
-function sequenceRunStatusLabel(status) {
-  return status === "completed" ? "" : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
+function sequenceRunStatusLabel({ status, stopped }) {
+  return status === "completed" ? "" : stopped ? "Stopped"
+    : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
 }
 
 function renderSequenceRuns() {
@@ -26629,8 +27124,11 @@ function renderSequenceRuns() {
   const own = state.sequencePastRuns.filter((past) => past.sequence_id === openId);
   const known = new Set(state.sequenceDefinitions.map((def) => def.id));
   const named = state.sequencePastRuns.filter((past) => past.sequence_id !== openId && !(openId && known.has(past.sequence_id)));
-  document.getElementById("sequenceRunMeta").innerHTML = run
-    ? [run.sequence_id === openId ? "" : escapeHtml(sequenceDisplayName(run.sequence_name)), sequenceRunStatusLabel(run.status)].filter(Boolean).join(" · ") : "";
+  const meta = document.getElementById("sequenceRunMeta");
+  meta.innerHTML = run
+    ? [run.sequence_id === openId ? "" : escapeHtml(sequenceDisplayName(run.sequence_name)), sequenceRunStatusLabel(run)].filter(Boolean).join(" · ") : "";
+  const { says, sequence } = (state.sequenceRunning && state.sequenceRun) || {};
+  if (says) meta.replaceChildren(sequence.id === openId ? "" : `${sequenceDisplayName(sequence.name)} · `, says);
   document.getElementById("sequenceRunResultsBody").innerHTML = run
     ? run.step_results.map((sr, i) => {
         const label = escapeHtml(sr?.label || `Step ${i + 1}`);
@@ -26655,7 +27153,7 @@ function renderSequenceRuns() {
     `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
         <td><button type="button" class="seq-select">${escapeHtml(formatTimestamp(r.started_at))}</button>${
           index < own.length ? "" : `<p class="sequence-step-values">${escapeHtml(sequenceDisplayName(r.sequence_name))}</p>`}</td>
-        <td>${sequenceRunStatusLabel(r.status)}</td>
+        <td>${sequenceRunStatusLabel(r)}</td>
       </tr>`).join("")
     || `<tr class="empty-row"><td colspan="2">No past runs</td></tr>`;
 }
@@ -27361,7 +27859,7 @@ async function loadResponseInterceptDetail(id, options = {}) {
 
 function buildEditableRawResponse(resp, { bytes = false } = {}) {
   const source = resp || {};
-  let text = `HTTP/1.1 ${source.status ?? 200}\r\n`;
+  let text = `HTTP/1.1 ${source.status ?? 200}${source.reason ? ` ${source.reason}` : ""}\r\n`;
   for (const h of normalizedHeaders(source.headers)) {
     text += `${h.name}: ${h.value}\r\n`;
   }
@@ -27384,7 +27882,7 @@ function parseEditableRawResponse(text, original, requestMethod = "", { bytes = 
   const lines = head.split("\n").filter((line) => line.length > 0);
   const statusLine = lines[0] || "";
   const hasStatusLine = /^HTTP\//i.test(statusLine);
-  const statusMatch = hasStatusLine ? statusLine.match(/^HTTP\/[0-9.]+\s+(\d{3})(?:\s+.*)?$/i) : null;
+  const statusMatch = hasStatusLine ? statusLine.match(/^HTTP\/[0-9.]+\s+(\d{3})(?:\s+(.*))?$/i) : null;
   if (hasStatusLine && !statusMatch) {
     throw new Error("Invalid response status line in editor");
   }
@@ -27430,6 +27928,9 @@ function parseEditableRawResponse(text, original, requestMethod = "", { bytes = 
 
   return {
     status,
+    // The usual ones are not shown, so a line without any says nothing of
+    // them, unless there were some to take out.
+    reason: statusMatch?.[2] || (statusMatch && original?.reason ? "" : undefined),
     headers,
     body: bodyText,
     body_encoding: bodyEncoding,
@@ -27465,6 +27966,7 @@ function renderResponseIntercepts() {
       row.addEventListener("click", () => {
         selectInterceptQueueItem("response", row.dataset.id).catch((error) => console.error(error));
       });
+      row.addEventListener("contextmenu", (event) => showResponseInterceptMenu(event, row.dataset.id));
     });
   }
   updateInterceptQueueSelectionStatus("response", filteredResponseIntercepts);
@@ -28569,14 +29071,17 @@ function canStoreReplayRequest(requestText, request, action = "apply this edit")
   return false;
 }
 
-function replayRequestEditCandidate(tab, newText) {
+function replayRequestEditCandidate(tab, newText, restored = false) {
   // Preserve body bytes when only headers changed in a newline-normalizing editor,
   // and only auto-update Content-Length when the body itself changed so manual
-  // Content-Length edits are never overwritten on every keystroke.
+  // Content-Length edits are never overwritten on every keystroke. A text that
+  // Undo or Redo restored comes with the length it had.
   const before = splitRawHttpMessage(tab.requestText);
   const after = splitRawHttpMessage(newText);
   let bodyChanged = false;
-  if (tab.baseRequest?.body_encoding !== "base64") {
+  if (restored) {
+    // Nothing to keep or to count.
+  } else if (tab.baseRequest?.body_encoding !== "base64") {
     if (before.body.replace(/\r\n?/g, "\n") === after.body.replace(/\r\n?/g, "\n")) {
       const boundary = /\r?\n\r?\n/.exec(newText);
       if (boundary) newText = newText.slice(0, boundary.index + boundary[0].length) + before.body;
@@ -28609,10 +29114,10 @@ function replayRequestEditCandidate(tab, newText) {
   return { request, requestText: request?._normalizedRawText || newText };
 }
 
-function acceptReplayRequestEdit(text, tab = getActiveReplayTab(), acceptedCandidate = null) {
+function acceptReplayRequestEdit(text, tab = getActiveReplayTab(), acceptedCandidate = null, restored = false) {
   if (!tab || tab.type === "websocket" || replayEditorShowsDraft(text, tab.requestText, tab)) return true;
   if (!canStoreReplayRequest(text, null)) return false;
-  const candidate = replayRequestEditCandidate(tab, text);
+  const candidate = replayRequestEditCandidate(tab, text, restored);
   if (!canStoreReplayRequest(candidate.requestText, candidate.request || tab.baseRequest)) return false;
   if (acceptedCandidate) acceptedCandidate(candidate);
   return true;
@@ -28840,9 +29345,11 @@ function showReplaySendMenu(event) {
   // The document closes a menu on a click that reaches it.
   event.stopPropagation();
   const [method] = (tab.requestText || "").trimStart().split(/\s/, 1);
+  const sent = earlierReplaySend(tab) ? null : tab.responseRecord;
   showChoiceMenu(els.replaySendMenuButton, [{ rows: [
     { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
     ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
+    ...(SniperCheckToken.fits(sent) ? [{ label: "Check token…", pick: () => SniperCheckToken.open({ ...replayDialogHost(), openFinding }, sent.id) }] : []),
   ] }]);
 }
 
@@ -28858,9 +29365,10 @@ function replayTabSend(tab) {
   };
 }
 
+// What a window says of the request. A long query filled it, and stands in the tab.
 function replaySendLine({ request, target }) {
   const host = target ? joinAuthority(target.host, target.port) : request.host;
-  return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}`;
+  return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path.split("?")[0]}`;
 }
 
 // What a dialog of Replay, or one like it, asks of the window.
@@ -28925,17 +29433,32 @@ function openReplayStripMenu(event, items) {
 function askReplayGroupName(click, name, save, label = "Group name") {
   click?.stopPropagation();
   const from = document.activeElement;
-  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">`;
+  sessionContextMenuEl.innerHTML = `<div class="settings-inline-control"><input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">
+    <button class="secondary-action" type="button">Save</button></div>`;
   const input = sessionContextMenuEl.querySelector("input");
-  input.addEventListener("keydown", (event) => {
+  const leave = (next) => {
+    closeSessionContextMenu();
+    from?.focus({ preventScroll: true });
+    // By the mouse nothing had it before the menu.
+    goOnHere();
+    if (next) save(next);
+  };
+  const take = () => {
+    const next = normalizeReplayTabCustomLabel(input.value);
+    if (next) leave(next);
+    else input.focus();
+  };
+  const button = sessionContextMenuEl.querySelector("button");
+  button.addEventListener("click", take);
+  sessionContextMenuEl.querySelector("div").addEventListener("keydown", (event) => {
     event.stopPropagation();
     if (event.isComposing || event.keyCode === 229) return;
-    const next = event.key === "Enter" ? normalizeReplayTabCustomLabel(input.value) : "";
-    if (event.key === "Escape" || next) {
-      closeSessionContextMenu();
-      from?.focus({ preventScroll: true });
+    if (event.key === "Escape") leave();
+    else if (event.key === "Enter" && event.target !== button) {
+      // Or the editor behind it, which gets the focus, takes this key too.
+      event.preventDefault();
+      take();
     }
-    if (next) save(next);
   });
   input.focus();
   input.select();
@@ -29574,7 +30097,14 @@ function wireReplayTabRows(strip) {
     row.classList.toggle("has-more", row.scrollWidth - row.clientWidth - row.scrollLeft > 1));
   strip.addEventListener("scroll", fade, { passive: true, capture: true });
   new MutationObserver(fade).observe(strip, { childList: true, subtree: true });
-  new ResizeObserver(fade).observe(strip.parentElement);
+  let width;
+  new ResizeObserver(() => {
+    // Not for one more row, nor on the way back from another screen (no width).
+    const now = strip.parentElement.clientWidth || width;
+    if (now !== width) scrollActiveReplayTabIntoView();
+    width = now;
+    fade();
+  }).observe(strip.parentElement);
   // The wheel of a mouse turns one way only.
   strip.addEventListener("wheel", (event) => {
     const row = event.target.closest(".replay-tab-list");
@@ -30365,7 +30895,7 @@ function strictIntegerInRange(value, min, max) {
 }
 
 function defaultHttpPortForScheme(scheme) {
-  return String(scheme || "").toLowerCase() === "http" ? "80" : "443";
+  return ["http", "ws"].includes(String(scheme || "").toLowerCase()) ? "80" : "443";
 }
 
 function normalizeHttpRequestAuthority(authority, scheme = "https") {
@@ -31541,7 +32071,8 @@ function focusPaneCloseTarget(target) {
 }
 
 function restoreModalFocus(previous, fallback = document.querySelector(".main-tab.active")) {
-  const canFocus = (target) => target?.isConnected && !target.disabled && target.tabIndex >= 0
+  // An editor has no tabindex of its own, which WebKit reads as -1.
+  const canFocus = (target) => target?.isConnected && !target.disabled && (target.tabIndex >= 0 || target.isContentEditable)
     && target.getClientRects().length && window.getComputedStyle(target).visibility !== "hidden";
   let target = [previous, fallback].find(canFocus);
   // Navigation can hide the supplied region while the dialog is loading.
@@ -32000,6 +32531,8 @@ function renderHistoryCell(colKey, item, entry) {
     case "status":
       return `<td><span class="status-pill-row ${statusTone(item.status)}">${escapeHtml(formatStatus(item.status))}</span></td>`;
     case "length":
+      // Its size is not known before its end.
+      if (item.answer_open) return '<td class="col-center" title="The answer has not ended yet"><span class="note-preview is-own">Open</span></td>';
       return `<td class="col-center">${escapeHtml(item._sizeLabel || formatSize(item.response_bytes ?? 0))}</td>`;
     case "mime":
       return `<td class="col-center">${escapeHtml(item._mime || inferMimeType(item))}</td>`;
@@ -32365,6 +32898,7 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
   state.historyHiddenColumns = sanitizeHistoryHiddenColumns(snapshot?.history_hidden_columns);
   state.query = sanitizeHttpQuery(snapshot?.http_query);
+  state.searchSessionId = snapshot?.search_session_id || "";
   state.method = sanitizeHttpMethod(snapshot?.http_method);
   state.sortKey = sanitizeHttpSortKey(snapshot?.http_sort_key);
   state.sortDirection = sanitizeHttpSortDirection(snapshot?.http_sort_direction);
@@ -32483,6 +33017,7 @@ function snapshotUiSettings() {
     history_hidden_columns: [...state.historyHiddenColumns],
     ws_column_widths: { ...state.wsColumnWidths },
     http_query: sanitizeHttpQuery(state.query),
+    search_session_id: state.searchSessionId || "",
     http_method: sanitizeHttpMethod(state.method),
     http_sort_key: sanitizeHttpSortKey(state.sortKey),
     http_sort_direction: sanitizeHttpSortDirection(state.sortDirection),
@@ -32993,18 +33528,18 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   if (!pill) return;
   const unconfirmed = state.httpCaptureUnconfirmedSessions?.has(currentSessionId()) || false;
   const capturing = state.runtime?.http_capture_enabled !== false;
-  const idle = capturing && !unconfirmed && sessionFeed(currentSessionId()).kind === "none";
+  // Nothing to capture and nothing to pause in a session that receives nothing.
+  const idle = !unconfirmed && sessionFeed(currentSessionId()).kind === "none";
+  pill.parentElement?.classList.toggle("hidden", idle);
   pill.setAttribute("aria-checked", String(capturing));
-  document.getElementById("httpCaptureState").textContent = unconfirmed ? "Capture unconfirmed" : capturing ? "" : "Paused";
+  document.getElementById("httpCaptureState").textContent = unconfirmed ? "Capture unconfirmed" : capturing || idle ? "" : "Paused";
   if (unconfirmed) {
     pill.title = `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`;
     return;
   }
-  pill.title = idle
-    ? "Recording is on, but no traffic reaches this session. Click to pause."
-    : capturing
-      ? "Recording proxied traffic. Click to pause; traffic still passes through."
-      : "Not recording. Traffic still passes through. Click to resume.";
+  pill.title = capturing
+    ? "Recording proxied traffic. Click to pause; traffic still passes through."
+    : "Not recording. Traffic still passes through. Click to resume.";
   const currentActivity = state.sessionActivity?.get?.(currentSessionId());
   if (currentActivity && !unconfirmed) currentActivity.capturePaused = !capturing;
   if (redrawSidebar && typeof renderSessionSidebar === "function") renderSessionSidebar();
@@ -33081,9 +33616,7 @@ function applyFilterSettings() {
     try {
       new RegExp(searchTerm, els.filterCaseSensitive.checked ? "" : "i");
     } catch (error) {
-      const message = `Invalid regex: ${error.message}`;
-      if (els.historyMeta && state.filterModalTarget !== "serviceMap") els.historyMeta.textContent = message;
-      showToast(message, "error");
+      showToast(`Invalid regex: ${error.message}`, "error");
       return;
     }
   }
@@ -33401,7 +33934,8 @@ function buildRawResponseHead(record) {
     .map((header) => `${header.name}: ${header.value}`)
     .join("\n");
   const httpVer = record.response_http_version || record.http_version || "HTTP/1.1";
-  const statusLine = `${httpVer} ${record.status ?? 0}`;
+  // Only a held response has words of its own.
+  const statusLine = `${httpVer} ${record.status ?? 0}${response.reason ? ` ${response.reason}` : ""}`;
   return headers ? `${statusLine}\n${headers}` : statusLine;
 }
 
@@ -35465,7 +35999,7 @@ function resolveActiveSearchInput(target) {
       || document.getElementById("replayRequestCM")?.contains(node)) {
       if (isVisibleInput(els.replayRequestSearchInput)) return els.replayRequestSearchInput;
     }
-    if (els.replayResponseView?.contains(node) || document.getElementById("replayResponseCM")?.contains(node)) {
+    if (els.replayResponseView?.contains(node) || document.getElementById("replayResponseCM")?.parentElement?.contains(node)) {
       if (isVisibleInput(els.replayResponseSearchInput)) return els.replayResponseSearchInput;
     }
     const findingsReqPane = document.getElementById("findingsReqSearchInput")?.closest(".findings-pane, .message-pane, .inspector-pane, .findings-detail-pane");
@@ -35490,7 +36024,7 @@ function resolveActiveSearchInput(target) {
       "http-history": "searchInput",
       intercept: "interceptSearchInput",
       "tcp-history": "tcpSearch",
-      "websockets-history": "websocketSearchInput",
+      "websockets-history": state.wsKeyboardFocus === "frames" ? "websocketFrameSearch" : "websocketSearchInput",
       findings: "findingsFilterSearch",
     };
     const id = byProxyTab[state.activeProxyTab];
@@ -35942,75 +36476,6 @@ function updateWsHandshakeSearch() {
   if (els.wsHandshakeSearchMeta) {
     els.wsHandshakeSearchMeta.innerHTML = buildSearchMeta(lineCount, result.count);
   }
-}
-
-// The message in the editor. A last line that is empty has a break of the
-// editor's own behind it, or the caret could not stand there, and so has an
-// editor that was emptied. That break is no part of the message.
-function wsMessageText() {
-  return els.wsMessageHighlight.innerText.replace(/\n$/, "");
-}
-
-function setWsMessageHighlightText(text) {
-  if (!els.wsMessageHighlight) return;
-  els.wsMessageHighlight.textContent = text.endsWith("\n") ? `${text}\n` : text;
-  applyWsMessageJsonHighlight();
-}
-
-function applyWsMessageJsonHighlight() {
-  if (!els.wsMessageHighlight) return;
-  const text = els.wsMessageHighlight.innerText || "";
-  // Only apply JSON highlighting if it looks like JSON
-  const trimmed = text.trim();
-  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    const savedCaret = saveContentEditableCaret(els.wsMessageHighlight);
-
-    els.wsMessageHighlight.innerHTML = highlightJson(text);
-
-    if (document.activeElement === els.wsMessageHighlight) {
-      restoreContentEditableCaret(els.wsMessageHighlight, savedCaret);
-    }
-  }
-}
-
-function highlightJson(text) {
-  const source = String(text ?? "");
-  const tokenPattern = /("(?:[^"\\]|\\.)*")\s*:|("(?:[^"\\]|\\.)*")|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|(true|false)\b|(null)\b|([{}[\]:,])/g;
-  let cursor = 0;
-  let html = "";
-  let match;
-
-  while ((match = tokenPattern.exec(source)) !== null) {
-    html += escapeHtml(source.slice(cursor, match.index));
-    const [token, key, str, num, bool, nul, punct] = match;
-    if (key) html += `<span class="json-key">${escapeHtml(key)}</span>${escapeHtml(token.slice(key.length))}`;
-    else if (str) html += `<span class="json-string">${escapeHtml(str)}</span>`;
-    else if (num) html += `<span class="json-number">${escapeHtml(num)}</span>`;
-    else if (bool) html += `<span class="json-bool">${escapeHtml(bool)}</span>`;
-    else if (nul) html += `<span class="json-null">${escapeHtml(nul)}</span>`;
-    else if (punct) html += `<span class="json-punct">${escapeHtml(punct)}</span>`;
-    else html += escapeHtml(token);
-    cursor = tokenPattern.lastIndex;
-  }
-
-  html += escapeHtml(source.slice(cursor));
-  return html;
-}
-
-let wsMessageHighlightTimer = null;
-let wsMessageHighlightPendingText = null;
-let wsMessageHighlightComposing = false;
-
-function scheduleWsMessageJsonHighlight(text) {
-  if (wsMessageHighlightComposing) return;
-  wsMessageHighlightPendingText = text;
-  if (wsMessageHighlightTimer) return;
-  wsMessageHighlightTimer = window.setTimeout(() => {
-    wsMessageHighlightTimer = null;
-    if (els.wsMessageHighlight && wsMessageText() === wsMessageHighlightPendingText) {
-      applyWsMessageJsonHighlight();
-    }
-  }, 120);
 }
 
 function renderHeaderList(headers) {
@@ -36479,12 +36944,6 @@ function ensureWsReplayFrameTracking(tab) {
   return tab.wsFrameIndexes;
 }
 
-function resetWsReplayFrameTracking(tab) {
-  if (!tab || typeof tab !== "object") return;
-  tab.wsFrameIndexes = new Set();
-  tab.wsNextFrameIndex = 0;
-}
-
 function trackWsReplayFrameIndex(tab, frame, fallbackIndex = 0) {
   const indexes = ensureWsReplayFrameTracking(tab);
   const frameIndex = wsFrameIndexValue(frame, fallbackIndex);
@@ -36640,6 +37099,7 @@ function snapshotWsReplayFrames(tab, budget = null) {
       body_encoding: encoding,
       body_size: bodySize,
       preview_truncated: Boolean(frame.preview_truncated || preview.truncated || bodySize > preview.bodyBytes),
+      connected_at: frame.connected_at,
     });
   }
   if (selected.length < frames.length) {
@@ -36787,6 +37247,13 @@ function createWsReplayTab(seed = {}) {
     wsSetupNotice: appendWsSetupNotice(seed.setupQueueNotice || "", limitedSetupQueue.notice),
     wsSetupQueue: limitedSetupQueue.items,
   };
+  // A captured Host that names another server goes out as it was, as in an HTTP
+  // tab. A duplicate says itself whether its headers follow the server.
+  const hosts = tab.wsHeaders.filter((header) => headerNameEquals(header, "host"));
+  if (seed.handshakeEdited == null && hosts.length && hosts.map(({ value }) => value).join("\n") !== wsReplayHostHeaderValue(tab)) {
+    tab.wsHandshakeText = tab.wsHeaders.map(({ name, value }) => `${name}: ${value}`).join("\n");
+    tab.wsHandshakeEdited = true;
+  }
   rebuildWsReplayFrameTracking(tab);
   state.replayTabs.push(tab);
   state.activeReplayTabId = tab.id;
@@ -36898,11 +37365,7 @@ async function wsConnect() {
       const text = await resp.text().catch(() => "Connection failed");
       throw new Error(text);
     }
-    tab.wsFrames = [];
-    resetWsReplayFrameTracking(tab);
-    tab.wsFramesTruncated = false;
-    tab.wsSelectedFrameIndex = -1;
-    tab.wsFrameWindowStart = null;
+    startWsFrames(tab);
     scheduleWorkspaceStateSave();
     renderWsFrameList();
     startWsPoll(tab);
@@ -36926,6 +37389,15 @@ async function wsConnect() {
     renderReplayTabs();
     showToast(tab.wsError || "WebSocket connection failed.", "error");
   }
+}
+
+// The frames of the connections before stay. The server numbers those of each
+// from 0, and the tab goes on behind its last one.
+function startWsFrames(tab) {
+  tab.wsFrameBase = nextWsFrameIndex(tab);
+  tab.wsConnectedAgain = null;
+  tab.wsSelectedFrameIndex = -1;
+  tab.wsFrameWindowStart = null;
 }
 
 async function runSetupQueue(tab, lifecycleToken = tab?.wsLifecycleToken) {
@@ -37053,6 +37525,23 @@ function parseWsHandshakeHeaders(tab) {
   return merged;
 }
 
+async function showWsConnectMenu() {
+  const tab = getActiveReplayTab();
+  const rows = await SniperSignIns.controller.handshakeRows({
+    scheme: tab.wsScheme, host: wsReplayHostHeaderValue(tab), method: "GET", path: "/",
+    headers: parseWsHandshakeHeaders(tab), body: "", body_encoding: "utf8", preview_truncated: false,
+  }, (headers) => {
+    tab.wsHandshakeText = headers.map(({ name, value }) => `${name}: ${value}`).join("\n");
+    tab.wsHandshakeEdited = true;
+    scheduleWorkspaceStateSave();
+    if (getActiveReplayTab() !== tab) return;
+    els.wsHandshakeHeaders.value = tab.wsHandshakeText;
+    // Else nothing on the screen says that it was put on.
+    els.wsHandshakeHeaders.closest("details").open = true;
+  });
+  if (getActiveReplayTab() === tab) showChoiceMenu(els.wsConnectMenuButton, [{ label: "Sign in as", rows }]);
+}
+
 function wsReplayHostHeaderValue(tab) {
   if (!tab) return "";
   const scheme = tab.wsScheme || "wss";
@@ -37083,6 +37572,62 @@ function refreshWsHandshakeHeadersForTarget(tab) {
   tab.wsHandshakeText = "";
 }
 
+// A message that is no text is on screen as its bytes, one character for each, as
+// Replay and Intercept show such a body, and is kept as their Base64.
+function wsMessageShown({ wsEditorText, wsMessageType, wsEditorBodyEncoded }) {
+  const text = wsEditorText || "";
+  return wsMessageType === "text" ? text
+    : binaryBodyText(wsReplayBodyForSend(text, wsMessageType, wsEditorBodyEncoded)) ?? text;
+}
+
+function renderWsMessage(tab) {
+  const owner = tab.wsMessageOwner ||= {}, view = getCMView("wsMessage");
+  // A letter typed among bytes goes as UTF-8 and stays a letter until the tab is opened again.
+  if (view?._owner === owner && tab.wsMessageType !== "text" && tab.wsEditorBodyEncoded
+    && binaryBodyBase64(view.getText()) === tab.wsEditorText) return;
+  updateCodePaneCM("wsMessage", els.wsMessageCM, wsMessageShown(tab), {
+    mode: "message", readOnly: false, owner, placeholder: "Type a message…", onChange: keepWsMessage,
+  });
+}
+
+function keepWsMessage(shown) {
+  const tab = getActiveReplayTab();
+  if (!tab || tab !== renderedWsReplayTab) return;
+  tab.wsEditorBodyEncoded = tab.wsMessageType !== "text";
+  tab.wsEditorText = tab.wsEditorBodyEncoded ? binaryBodyBase64(shown) : shown;
+  scheduleWorkspaceStateSave();
+}
+
+/** Puts a message into the editor; `encoded` says that `text` is Base64 of its bytes. */
+function openWsMessage(tab, text, type, encoded) {
+  // Undo would bring a text back that is then read as bytes, or bytes as a text.
+  if ((tab.wsMessageType === "text") !== (type === "text")) tab.wsMessageOwner = null;
+  Object.assign(tab, { wsEditorText: text, wsMessageType: type, wsEditorBodyEncoded: encoded, wsTextOfBytes: false });
+  if (els.wsMessageType) els.wsMessageType.value = type;
+  renderWsMessage(tab);
+  scheduleWorkspaceStateSave();
+}
+
+/** The message stays the same bytes as another type, but for those that no text can have. */
+function setWsMessageType(tab, type) {
+  if (type === tab.wsMessageType) return;
+  const shown = wsMessageShown(tab);
+  if (type !== "text") {
+    const isText = tab.wsMessageType === "text" && !tab.wsTextOfBytes;
+    openWsMessage(tab, isText ? btoa(Array.from(new TextEncoder().encode(shown), (byte) => String.fromCharCode(byte)).join(""))
+      : binaryBodyBase64(shown), type, true);
+    return;
+  }
+  try {
+    const bytes = base64ToBytes(binaryBodyBase64(shown));
+    openWsMessage(tab, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes), type, false);
+  } catch (_error) {
+    // Each byte is a letter of the text then, and a byte again as another type.
+    openWsMessage(tab, shown, type, false);
+    tab.wsTextOfBytes = true;
+  }
+}
+
 function wsSend() {
   const sending = sendWsMessage();
   state._wsSending = Promise.allSettled([state._wsSending, sending]);
@@ -37093,13 +37638,11 @@ async function sendWsMessage() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket" || tab.wsStatus !== "connected") return;
 
-  const body = els.wsMessageEditor.value;
   const lifecycleToken = tab.wsLifecycleToken;
   const sendingSessionId = tab.wsSessionId || currentSessionId();
 
-  tab.wsMessageType = normalizeWsMessageType(els.wsMessageType.value);
   const binary = tab.wsMessageType !== "text";
-  const sendBody = wsReplayBodyForSend(body, tab.wsMessageType, tab.wsEditorBodyEncoded);
+  const sendBody = wsReplayBodyForSend(tab.wsEditorText || "", tab.wsMessageType, tab.wsEditorBodyEncoded);
   scheduleWorkspaceStateSave();
 
   try {
@@ -37224,7 +37767,7 @@ async function refreshWsReplayFramesOnce(tab, options = {}) {
   const sessionId = encodeURIComponent(rawSessionId);
   if (!rawSessionId) return false;
   const sinceIndex = nextWsFrameIndex(tab);
-  const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex}&session_id=${sessionId}`)
+  const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex - (tab.wsFrameBase || 0)}&session_id=${sessionId}`)
     .catch(() => null);
   if (!isWsReplayTabAlive(tab, lifecycleToken)) return false;
   if (!resp || !resp.ok) {
@@ -37259,6 +37802,8 @@ async function refreshWsReplayFramesUntilSettled(tab, options = {}) {
       sessionId: options.sessionId || null,
     });
     sawFrame = sawFrame || added;
+    // Nothing comes after the server's close.
+    if (tab.wsFrames?.some((frame) => frame.kind === "close" && frame.direction === "server_to_client" && !(frame.index < tab.wsFrameBase))) return sawFrame;
     await new Promise((resolve) => window.setTimeout(resolve, WS_REPLAY_FINAL_POLL_INTERVAL_MS));
   } while (Date.now() - started < WS_REPLAY_FINAL_POLL_TIMEOUT_MS);
   return sawFrame;
@@ -37349,7 +37894,7 @@ function startWsPoll(tab) {
     if (!tab.wsPollTimer || tab.wsPollGeneration !== generation || !isWsReplayTabAlive(tab, lifecycleToken)) return;
     try {
       const sessionId = encodeURIComponent(tab.wsSessionId || state.activeSession?.id || "");
-      const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex}&session_id=${sessionId}`);
+      const resp = await fetch(`/api/replay/ws-frames/${tab.id}?since=${sinceIndex - (tab.wsFrameBase || 0)}&session_id=${sessionId}`);
       if (!tab.wsPollTimer || tab.wsPollGeneration !== generation || !isWsReplayTabAlive(tab, lifecycleToken)) return;
       if (!resp.ok) {
         if (resp.status === 404 || resp.status === 409) {
@@ -37412,8 +37957,15 @@ function applyWsReplayFramePollResponse(tab, data, sinceIndex) {
       renderWsStatus();
     }
   }
-  const incomingFrames = normalizeWebsocketFrames(data?.frames);
-  const firstRetainedIndex = Number(data?.first_retained_index);
+  const base = tab.wsFrameBase || 0;
+  const incomingFrames = normalizeWebsocketFrames(data?.frames).map((frame) => ({ ...frame, index: frame.index + base }));
+  if (base && !tab.wsConnectedAgain && (data?.status === "connected" || incomingFrames.length)) {
+    tab.wsConnectedAgain = incomingFrames[0]?.captured_at || new Date().toISOString();
+    scheduleWsFrameListRender(tab);
+  }
+  // Its first frame keeps when that was, for the line above it.
+  if (incomingFrames.length && tab.wsFrames?.at(-1)?.index < base) incomingFrames[0].connected_at = tab.wsConnectedAgain;
+  const firstRetainedIndex = Number(data?.first_retained_index) + base;
   const serverGap = typeof data?.gap === "boolean"
     ? data.gap === true
     : (Number.isFinite(firstRetainedIndex) && firstRetainedIndex > sinceIndex);
@@ -37456,7 +38008,7 @@ function applyWsReplayFramePollResponse(tab, data, sinceIndex) {
   }
 
   let nextIndex = Math.max(sinceIndex, Number(tab.wsNextFrameIndex) || nextWsFrameIndex(tab));
-  const responseNextIndex = Number(data?.next_index);
+  const responseNextIndex = Number(data?.next_index) + base;
   if (Number.isFinite(responseNextIndex)) {
     nextIndex = Math.max(nextIndex, responseNextIndex);
   }
@@ -37548,8 +38100,7 @@ function renderWsReplay() {
   if (els.wsMessageType) {
     els.wsMessageType.value = normalizeWsMessageType(tab.wsMessageType);
   }
-  els.wsMessageEditor.value = tab.wsEditorText || "";
-  setWsMessageHighlightText(tab.wsEditorText || "");
+  renderWsMessage(tab);
 
   renderWsStatus();
   renderWsSetupQueue();
@@ -37653,16 +38204,7 @@ function renderWsSetupQueue() {
       const idx = parseInt(row.dataset.idx);
       const item = setupQueue[idx];
       if (item) {
-        const kind = normalizeWsMessageType(item.kind);
-        els.wsMessageEditor.value = item.body;
-        if (els.wsMessageType) {
-          els.wsMessageType.value = kind;
-        }
-        tab.wsMessageType = kind;
-        tab.wsEditorText = item.body;
-        tab.wsEditorBodyEncoded = !!item.bodyEncoded;
-        setWsMessageHighlightText(item.body);
-        scheduleWorkspaceStateSave();
+        openWsMessage(tab, item.body, normalizeWsMessageType(item.kind), !!item.bodyEncoded);
       }
     });
   });
@@ -37689,6 +38231,7 @@ function renderWsStatus() {
   els.wsConnectButton.textContent = targetLocked ? "Disconnect" : "Connect";
   els.wsConnectButton.classList.toggle("accent-action", !targetLocked);
   els.wsConnectButton.classList.toggle("secondary-action", targetLocked);
+  els.wsConnectMenuButton.disabled = targetLocked;
   els.wsSchemeSelect.disabled = targetLocked;
   els.wsHostInput.disabled = targetLocked;
   els.wsPortInput.disabled = targetLocked;
@@ -37835,6 +38378,7 @@ function renderWsFrameList() {
   const tailWindowUnpinned = !hasSelectedFrame && !hasPreferredFrameWindow;
   tab.wsFrameWindowStart = tailWindowUnpinned && windowAtTail ? null : frameWindow.start;
 
+  const opened = (at) => `<tr class="frame-connection"><td colspan="5">Connected again ${formatHeldTime(at)}</td></tr>`;
   // The rows of Capture ▸ WebSocket. A kind is named where it is not plain text.
   els.wsFrameList.innerHTML = `<table class="mini-table frame-table">
     <thead><tr><th>#</th><th></th><th>Size</th><th>Time</th><th>Preview</th></tr></thead>
@@ -37842,19 +38386,19 @@ function renderWsFrameList() {
     const isClient = frame.direction === "client_to_server";
     const way = isClient ? "To the server" : "From the server";
     const kind = frame.kind && frame.kind !== "text" ? `[${frame.kind}] ` : "";
-    const body = frame.body_encoding === "base64" ? "" : (frame.body || "").slice(0, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS);
+    const body = frame.body_encoding === "base64" ? renderFramePreview(frame) : (frame.body || "").slice(0, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS);
     const time = frame.captured_at
       ? new Date(frame.captured_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
       : "";
 
-    return `<tr class="history-row${tab.wsSelectedFrameIndex === frame.index ? " frame-selected" : ""}" data-frame-index="${frame.index}">
+    return `${frame.connected_at ? opened(frame.connected_at) : ""}<tr class="history-row${tab.wsSelectedFrameIndex === frame.index ? " frame-selected" : ""}" data-frame-index="${frame.index}">
       <td class="cell-narrow">${frame.index + 1}</td>
       <td class="cell-narrow ${isClient ? "dir-client" : "dir-server"}"><span role="img" aria-label="${way}" title="${way}">${isClient ? "→" : "←"}</span></td>
       <td class="cell-narrow">${formatWsFrameSize(frame.body_size)}</td>
       <td class="cell-narrow">${time}</td>
       <td class="cell-url">${escapeHtml(`${kind}${body}` || "(empty)")}</td>
     </tr>`;
-  }).join("")}</tbody></table>`;
+  }).join("")}${windowAtTail && tab.wsConnectedAgain && frames.at(-1).index < tab.wsFrameBase ? opened(tab.wsConnectedAgain) : ""}</tbody></table>`;
 
   if ((wasNearBottom && windowAtTail) || (tailWindowUnpinned && windowAtTail)) {
     els.wsFrameList.scrollTop = els.wsFrameList.scrollHeight;
@@ -37903,17 +38447,8 @@ function renderWsFrameList() {
         return;
       }
       const messageType = wsReplayMessageTypeForFrame(frame);
-      const editorText = wsReplayEditorTextForFrame(frame);
-      const editorBodyEncoded = messageType !== "text" && frame.body_encoding === "base64";
-      if (els.wsMessageType) {
-        els.wsMessageType.value = messageType;
-      }
-      els.wsMessageEditor.value = editorText;
-      tab.wsMessageType = messageType;
-      tab.wsEditorText = editorText;
-      tab.wsEditorBodyEncoded = editorBodyEncoded;
-      setWsMessageHighlightText(editorText);
-      scheduleWorkspaceStateSave();
+      openWsMessage(tab, wsReplayEditorTextForFrame(frame), messageType,
+        messageType !== "text" && frame.body_encoding === "base64");
     }
   };
 
@@ -37936,8 +38471,12 @@ function renderWsFrameDetail() {
   els.wsFrameDetailPath.innerHTML = `<span class="${dirClass}">${dirLabel}</span> · ${escapeHtml(frame.kind || "")} · ${escapeHtml(sizeStr)}`;
   els.wsFrameDetailTitle.textContent = `Frame #${frame.index + 1}`;
 
-  let text = decodeWsFrameBody(frame);
+  if (frame.body_encoding === "base64") {
+    els.wsFrameDetailView.innerHTML = escapeHtml(renderBinaryFrameDetailText(frame));
+    return;
+  }
 
+  let text = frame.body || "";
   // Try to pretty-print JSON
   try {
     text = prettyJsonText(text);
@@ -37945,14 +38484,6 @@ function renderWsFrameDetail() {
   if (frame.preview_truncated) text += "\n\n[preview truncated]";
 
   els.wsFrameDetailView.innerHTML = renderCodeHtml(text, "pretty", "response");
-}
-
-function decodeWsFrameBody(frame) {
-  if (!frame || !frame.body) return "";
-  if (frame.body_encoding === "base64") {
-    return safeDecodeBase64(frame.body);
-  }
-  return frame.body;
 }
 
 function wsReplayMessageTypeForFrame(frame) {
@@ -38046,6 +38577,7 @@ function bindWsReplayEvents() {
   if (!els.wsConnectButton) return;
 
   els.wsConnectButton.addEventListener("click", wsConnectClicked);
+  els.wsConnectMenuButton.addEventListener("click", () => showWsConnectMenu().catch(handleWorkspaceActionError));
   els.wsFrameDetailClose.addEventListener("click", () => {
     const tab = getActiveReplayTab();
     tab.wsSelectedFrameIndex = -1;
@@ -38129,33 +38661,11 @@ function bindWsReplayEvents() {
   els.wsMessageType?.addEventListener("change", () => {
     const tab = getActiveReplayTab();
     if (tab && tab.type === "websocket") {
-      tab.wsMessageType = normalizeWsMessageType(els.wsMessageType.value);
-      tab.wsEditorBodyEncoded = false;
-      scheduleWorkspaceStateSave();
+      setWsMessageType(tab, normalizeWsMessageType(els.wsMessageType.value));
     }
   });
-  // WS Message highlight editor: input → sync to hidden textarea + JSON highlight
-  els.wsMessageHighlight.addEventListener("compositionstart", () => {
-    wsMessageHighlightComposing = true;
-  });
-  els.wsMessageHighlight.addEventListener("compositionend", () => {
-    wsMessageHighlightComposing = false;
-    scheduleWsMessageJsonHighlight(wsMessageText());
-  });
-  els.wsMessageHighlight.addEventListener("input", () => {
-    const plainText = wsMessageText();
-    els.wsMessageEditor.value = plainText;
-	    const tab = getActiveReplayTab();
-    if (tab && tab.type === "websocket") {
-      tab.wsEditorText = plainText;
-      tab.wsEditorBodyEncoded = false;
-      scheduleWorkspaceStateSave();
-    }
-    scheduleWsMessageJsonHighlight(plainText);
-  });
-
   // Cmd+Enter to send in WS editor
-  els.wsMessageHighlight.addEventListener("keydown", (e) => {
+  els.wsMessageCM.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       wsSend().catch(handleWsReplayActionError);
@@ -38476,6 +38986,8 @@ function openContextMenu(x, y, transactionId, answered = getHistoryItem(transact
   const item = getHistoryItem(transactionId);
   const currentColor = item?.color_tag || "";
   els.tryAroundButton?.classList.toggle("hidden", !SniperAround.fits(answered));
+  els.tryOtherSiteButton?.classList.toggle("hidden", !SniperOtherSite.fits(item ?? answered));
+  els.checkTokenButton?.classList.toggle("hidden", !SniperCheckToken.fits(item ?? answered));
   els.guessParametersButton?.classList.toggle("hidden", !SniperInputs.guesses(answered));
   els.askSchemaButton?.classList.toggle("hidden", !(item ?? answered)?.operation);
 
@@ -38586,7 +39098,8 @@ const SHORTCUT_REFERENCE = [
     ["shift+f10", "Open the menu of the selected result"],
   ]],
   ["Findings", [
-    ["delete", "Hide the selected finding"],
+    ["delete", "Hide the selected findings"],
+    ["shift+up / shift+down", "Select one more"],
   ]],
   ["Findings and Map details", [
     ["mod+r", "Send to Replay"],
@@ -38697,11 +39210,42 @@ function interceptRecordAsTransactionShape(intercept) {
   };
 }
 
-async function loadInterceptForMenu(interceptId) {
+async function loadInterceptForMenu(interceptId, queue = "request") {
   const sessionId = currentSessionId();
-  const response = await fetch(sessionQueryPath(`/api/intercepts/${interceptId}`, sessionId));
-  await requireOkResponse(response, "Could not load the intercepted request.");
+  const response = await fetch(sessionQueryPath(`${interceptQueueSpec(queue).basePath}/${interceptId}`, sessionId));
+  await requireOkResponse(response, `Could not load the intercepted ${queue}.`);
   return response.json();
+}
+
+// A held response has no request beside it, so there is nothing for Replay.
+function showResponseInterceptMenu(event, id) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (state.selectedResponseInterceptId !== id) {
+    selectInterceptQueueItem("response", id).catch((error) => console.error(error));
+  }
+  const isCurrent = createRecordClipboardOwner();
+  const target = { id, sessionId: currentSessionId(), record: state.responseIntercepts.find((item) => item.id === id) };
+  openReplayStripMenu(event, [
+    ["Copy URL", () => copyMenuTargetUrl(target)],
+    ...["headers", "body", "raw"].map((part) => [`Copy response ${part}`, () => copyHeldResponse(id, part, isCurrent)]),
+  ]);
+}
+
+async function copyHeldResponse(id, part, isCurrent) {
+  // As with a held request, the editor alone has an edit.
+  const draft = state.selectedResponseInterceptRecord?.id === id && state.responseInterceptEditorSeedId === id
+    ? interceptDraft("response", state.selectedResponseInterceptRecord) : null;
+  try {
+    const held = await loadInterceptForMenu(id, "response");
+    if (!isCurrent()) return;
+    const response = draft?.edited ? interceptForwardPayload("response", held, draft).response : held.response;
+    // A text that is not UTF-8 is known by its type.
+    const message = { ...response, body_preview: response.body, content_type: headerValue(response.headers, "content-type") };
+    await copyMessageContentForRecord({ ...held, status: response.status, response: message }, `response-${part}`, { isCurrent });
+  } catch (error) {
+    if (isCurrent()) handleClipboardActionError(error);
+  }
 }
 
 // An edit of a held request as Replay takes it.
@@ -38767,7 +39311,7 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
         const text = recordToFormat(record, format);
         if (!text) return null;
         return copyTextToClipboard(text, { isCurrent: clipboardOwner })
-          .then(() => { if (clipboardOwner()) showToast(`Copied as ${format}`); });
+          .then(() => { if (clipboardOwner()) showToast(copiedAs(format)); });
       }
       return null;
     })
@@ -39324,7 +39868,7 @@ async function flushPendingAnnotations(transactionId, options = {}) {
         if (summary.annotation_revision !== undefined) {
           state.selectedRecord.annotation_revision = summary.annotation_revision;
         }
-        renderDetail(state.selectedRecord, { preserveOriginalToggles: true });
+        renderDetail(state.selectedRecord, { again: true });
       }
     }
   } catch (error) {
@@ -39441,26 +39985,46 @@ bindButtonNames();
 function onRowMenuKey(event) {
   if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
   if (event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || getActiveModalAction()) return;
+  const open = (item, clientX, clientY) =>
+    !item.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX, clientY }));
+  // That of an editor is where its caret is.
+  const editor = event.target.closest?.(".cm-content"), view = editor && window.CM?.EditorView.findFromDOM(editor);
+  if (view) {
+    const caret = view.coordsAtPos(view.state.selection.main.head) || editor.getBoundingClientRect();
+    if (open(editor, caret.left, caret.bottom)) event.preventDefault();
+    return;
+  }
   let row = event.target.closest?.(".session-sidebar-row, .session-sidebar-group-toggle");
   if (!row) {
     if (isEditableTarget(event.target)) return;
-    row = [els.historyTableBody, els.websocketFramesBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows]
-      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected"))
+    // A connection can be chosen, and one of its frames too.
+    row = [els.historyTableBody, state.wsKeyboardFocus === "frames" ? els.websocketFramesBody : null, els.websocketTableBody, els.findingsBody, els.fuzzerResultsBody, els.dashboardSessionsBody, els.accessRows,
+      els.interceptTableBody, els.responseInterceptTableBody, els.eventLogList]
+      .map((body) => body?.querySelector("tr.selected, tr.frame-selected, tr.fuzzer-result-selected, tr.recon-selected, .event-log-row.selected"))
       .find((chosen) => chosen?.getClientRects().length);
   }
   if (!row) return;
   event.preventDefault();
   const { left, bottom } = row.getBoundingClientRect();
-  row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
+  open(row, left + 16, bottom);
 }
 document.addEventListener("keydown", onRowMenuKey);
+
+// Enter that is held down presses a button once: Forward has the focus again for
+// the next message, and would send what nobody has read.
+function onHeldEnter(event) {
+  if (event.repeat && event.key === "Enter" && event.target.closest?.("button")) event.preventDefault();
+}
+document.addEventListener("keydown", onHeldEnter, true);
 
 // ↑/↓ walk the menu that is open; the list behind it took them before. The
 // menus a button opens have keys of their own.
 let menuCameFrom = null;
 function onOpenMenuKeydown(event) {
   const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isSelectableTextTarget(event.target)) return;
+  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  // A field of the menu keeps them. One behind it, or an editor, does not.
+  if (isSelectableTextTarget(event.target) && event.target.closest(".context-menu")) return;
   const drawn = (element) => element.getClientRects().length > 0;
   const menu = Array.from(document.querySelectorAll(".context-menu:not(.choice-menu, .browser-menu)")).find(drawn);
   if (!menu) return;
@@ -39474,6 +40038,13 @@ function onOpenMenuKeydown(event) {
 }
 document.addEventListener("keydown", onOpenMenuKeydown, true);
 
+// WebKit takes the focus away from where it is for a press on a button. What is
+// chosen in a menu is about that place, and so are the keys after it.
+function keepFocusUnderMenu(event) {
+  if (event.target.closest(".context-menu") && !event.target.closest("input, textarea, select")) event.preventDefault();
+}
+document.addEventListener("mousedown", keepFocusUnderMenu, true);
+
 // The item goes out of view with its menu, and the focus with it. The list gets
 // it back before the item runs, so that a window which it opens ends there too.
 function leaveOpenMenu(event) {
@@ -39484,6 +40055,24 @@ function leaveOpenMenu(event) {
 }
 document.addEventListener("keydown", leaveOpenMenu, true);
 document.addEventListener("click", leaveOpenMenu, true);
+
+// An entry that stands for several has them behind it in the markup, out of
+// view. They come in the place of its menu, which keeps what it is about: a row
+// is pressed there still. After leaveOpenMenu, so the focus is back by then.
+function onMenuGroupClick(event) {
+  const group = event.target.closest("[data-menu-group]");
+  if (!group) return;
+  event.stopPropagation();
+  const menu = group.closest(".context-menu"), { left, top } = menu.getBoundingClientRect(), from = document.activeElement;
+  menu.classList.add("hidden");
+  const rows = [...group.nextElementSibling.children].filter((row) => !row.classList.contains("hidden")).map((row) => {
+    const checked = row.getAttribute("aria-checked");
+    return { label: row.textContent, on: checked === null ? undefined : checked === "true", pick: () => row.click() };
+  });
+  showChoiceMenu({ getBoundingClientRect: () => ({ left, top, bottom: top - 4 }), focus: () => from?.focus({ preventScroll: true }) },
+    [{ label: group.textContent, rows }]);
+}
+document.addEventListener("click", onMenuGroupClick, true);
 
 // The ⋯ menus are <details>, which close neither on Esc nor on a click
 // elsewhere. Esc is read before a dialog reads it, and closes the menu alone.
@@ -39554,11 +40143,8 @@ els.contextMenu.querySelectorAll(".color-dot").forEach((dot) => {
       closeContextMenu();
       return;
     }
-    const color = dot.dataset.color || null;
-    updateAnnotations(contextMenuTargetId, { color_tag: color }, contextMenuSessionId);
-    els.contextMenu.querySelectorAll(".color-dot").forEach((d) => {
-      d.classList.toggle("active", d.dataset.color === (color || ""));
-    });
+    updateAnnotations(contextMenuTargetId, { color_tag: dot.dataset.color || null }, contextMenuSessionId);
+    closeContextMenu();
   });
 });
 
@@ -39628,6 +40214,10 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       accessController?.ask(targetId);
     } else if (action === "try-around") {
       SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
+    } else if (action === "try-other-site") {
+      SniperOtherSite.open({ ...replayDialogHost(), openFinding }, targetId);
+    } else if (action === "check-token") {
+      SniperCheckToken.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "check-inputs") {
       SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "guess-parameters") {
@@ -39641,8 +40231,14 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {
       copyMenuTargetRecord(target, action);
+    } else if (action?.startsWith("save-as-har")) {
+      const params = new URLSearchParams({ ids: targetId, sign_ins: action === "save-as-har-with-sign-ins" });
+      if (targetSessionId) params.set("session_id", targetSessionId);
+      saveAsHar(params).catch(showSaveError);
     } else if (action === "compare-set-base") {
       setCompareBase(targetId);
+      const { sequence } = getHistoryItem(targetId) || {};
+      showToast(`Set ${sequence == null ? "" : `#${sequence} `}as compare base`);
     } else if (action === "compare-with-base") {
       openCompareModal(targetId).catch((error) => console.error(error));
     }
@@ -39685,6 +40281,65 @@ document.getElementById("wsFrameToReplayBtn").addEventListener("click", () => {
   }
   sendWsFrameToReplay(target.frameIdx);
 });
+
+document.getElementById("wsFrameCopyBtn").addEventListener("click", () => {
+  const target = wsFrameContextMenuTarget;
+  closeWsFrameContextMenu();
+  if (target && target.sessionId === state.selectedWebsocketRecord?.id) copyWebsocketFrame(target.frameIdx);
+});
+
+function copyWebsocketFrame(frameIdx) {
+  const frame = getWebsocketFrames(state.selectedWebsocketRecord).find((candidate) => candidate.index === frameIdx);
+  if (!frame?.body_preview) {
+    showToast(frame ? "The frame is empty." : "That WebSocket frame is no longer loaded.", "error");
+    return;
+  }
+  const cut = frame.preview_truncated;
+  const text = frame.body_encoding === "base64" ? renderBinaryFrameDetailText(frame)
+    : `${frame.body_preview}${cut ? "\n\n[frame incomplete]" : ""}`;
+  return copyTextToClipboard(text)
+    .then(() => showToast(cut ? "Copied frame preview" : "Copied frame"))
+    .catch(() => showToast("Could not copy.", "error"));
+}
+
+/* ─── The menu of a connection ─── */
+
+function showWebsocketConnectionMenu(event, id) {
+  event.preventDefault();
+  event.stopPropagation();
+  const connection = state.websocketSessions.find((item) => item.id === id);
+  if (!connection) return;
+  state.wsKeyboardFocus = "sessions";
+  const loaded = selectWebsocketSession(id).catch((error) => console.error(error));
+  const isCurrent = createRecordClipboardOwner();
+  const scheme = connection.scheme === "http" ? "ws" : connection.scheme === "https" ? "wss" : connection.scheme;
+  const target = { id, sessionId: currentSessionId(), record: { ...connection, scheme } };
+  openReplayStripMenu(event, [
+    ["Send to Replay", async () => {
+      await loaded;
+      if (!isCurrent()) return;
+      const record = state.selectedWebsocketRecord;
+      if (record?.id === id) openTransactionRecordInReplay(record);
+      else showToast("Could not load the WebSocket connection.", "error");
+    }],
+    ["Show in HTTP", () => showWebsocketHandshakeInHttp(connection, isCurrent).catch((error) => {
+      if (isCurrent()) showToast(error?.message || "Could not load the handshake.", "error");
+    })],
+    ["Copy URL", () => copyMenuTargetUrl(target)],
+  ]);
+}
+
+// The row of HTTP that opened a connection has another ID, and the same start.
+async function showWebsocketHandshakeInHttp(connection, isCurrent) {
+  const params = new URLSearchParams({ status: "101", since: connection.started_at, sort_key: "started_at", sort_direction: "asc", limit: "20", session_id: currentSessionId() });
+  const response = await fetch(`/api/transactions?${params}`);
+  await requireOkResponse(response, "Could not load the handshake.");
+  const rows = await response.json();
+  if (!isCurrent()) return;
+  const row = rows.find((item) => ["started_at", "host", "path"].every((key) => item[key] === connection[key]));
+  if (row) jumpToTransaction(row.id);
+  else showToast("HTTP has no row for this connection.", "error");
+}
 
 document.addEventListener("click", (event) => {
   if (!els.wsFrameContextMenu.contains(event.target)) {
@@ -39852,7 +40507,7 @@ function syncReplayRequestEditorForTab(tab) {
   } else {
     const cv = getCMView("replayReq");
     if (cv) {
-      cv.setContent(replayRequestEditorText(tab.requestText));
+      setReplayRequestEditorText(replayRequestEditorText(tab.requestText));
     } else if (els.replayRequestEditor) {
       els.replayRequestEditor.value = tab.requestText;
       renderReplayRequestHighlight(tab.requestText);
@@ -41028,6 +41683,7 @@ function applyCurlImport() {
   closeCurlImportModal();
   scheduleWorkspaceStateSave();
   renderToolPanels();
+  getCMView("replayReq")?.view.focus();
   if (result.notice) showToast(result.notice, "warning", 6000);
 }
 
@@ -41074,7 +41730,7 @@ function initReplayContextMenu() {
         const format = action.replace("copy-as-", "");
         const text = replayRequestToFormat(format, tab);
         if (text) {
-          copyTextToClipboard(text).then(() => showToast(`Copied as ${format}`)).catch(() => showToast("Could not copy.", "error"));
+          copyTextToClipboard(text).then(() => showToast(copiedAs(format))).catch(() => showToast("Could not copy.", "error"));
         }
       } else if (action === "import-curl") {
         openCurlImportModal();
@@ -41599,8 +42255,8 @@ function buildHttpDecorations(view, known = {}) {
         if (!lines.has(number)) lines.set(number, {});
         tokens = longBodyLineTokens(text, Math.max(from - line.from, 0), Math.min(to - line.from, text.length), bodyMode, lines.get(number));
       } else {
-        tokens = extractTokenRanges(number === 1 ? highlightStartLine(text, target)
-          : number < blank ? highlightHeaderLine(text) : highlightBodyLine(text, bodyMode), text);
+        tokens = extractTokenRanges(number > blank ? highlightBodyLine(text, bodyMode)
+          : number === 1 ? highlightStartLine(text, target) : highlightHeaderLine(text), text);
       }
       for (const token of tokens) {
         // Two parts of one long line can share a token.
@@ -41613,16 +42269,19 @@ function buildHttpDecorations(view, known = {}) {
   return CM.Decoration.set(builder);
 }
 
-const httpDecoPlugin = CM.ViewPlugin.fromClass(
+const messageDecoPlugin = (headOf) => CM.ViewPlugin.fromClass(
   class {
     constructor(view) { this.update({ view, docChanged: true }); }
     update({ view, docChanged, viewportChanged }) {
-      if (docChanged) this.known = {};
+      if (docChanged) this.known = { head: headOf(view.state.doc) };
       if (docChanged || viewportChanged) this.decorations = buildHttpDecorations(view, this.known);
     }
   },
   { decorations: (v) => v.decorations },
 );
+const httpDecoPlugin = messageDecoPlugin(httpMessageHead);
+// A message of a WebSocket is all body, and nothing says what it is.
+const bareMessageDecoPlugin = messageDecoPlugin(() => ({ blank: 0, bodyMode: "plain", lines: new Map() }));
 
 /** Colours a file of code. What a line begins in, such as a comment, the lines before it say. */
 function sourceDecoPlugin(name) {
@@ -41802,7 +42461,8 @@ function addCMUpdateListener(view, callback) {
           candidate = pending.candidate;
         }
       }
-      callback(lineEndings.text(update.state), candidate);
+      const restored = isReplay && update.transactions?.some((transaction) => transaction.isUserEvent("undo") || transaction.isUserEvent("redo"));
+      callback(lineEndings.text(update.state), candidate, restored ? { draft: laidOutDraft.at(update.state) } : null);
     }
   });
   const extensions = [listener];
@@ -42250,6 +42910,7 @@ function createBaseExtensions(options = {}) {
     exts.push(CM.placeholder(options.placeholder));
   }
   if (options.httpHighlight) exts.push(httpDecoPlugin, encodedPreviewPlugin);
+  if (options.messageHighlight) exts.push(bareMessageDecoPlugin, encodedPreviewPlugin);
   if (options.sourceName) exts.push(sourceDecoPlugin(options.sourceName), encodedPreviewPlugin);
   if (options.hexHighlight) {
     exts.push(hexDecoPlugin);
@@ -42352,6 +43013,31 @@ function createLineEndingTracker() {
   };
 }
 const lineEndings = createLineEndingTracker();
+// The draft that the text in Replay's editor stands for, where Pretty laid that
+// text out (`replayRequestEditorText` sets the last one). The history keeps it
+// beside the text it belongs to.
+const laidOutDraft = (() => {
+  const record = CM.StateEffect.define();
+  const field = CM.StateField.define({
+    create: () => null,
+    update(draft, transaction) {
+      if (transaction.docChanged) draft = null;
+      for (const effect of transaction.effects) if (effect.is(record)) draft = effect.value;
+      return draft;
+    },
+  });
+  const of = (text) => laidOutDraft.last?.shown === text ? laidOutDraft.last.draft : null;
+  const at = (state) => state.field(field, false) ?? null;
+  return {
+    last: null,
+    field,
+    of,
+    at,
+    record: (text) => record.of(of(text)),
+    undoable: CM.invertedEffects.of((transaction) => transaction.docChanged
+      ? [record.of(at(transaction.startState))] : []),
+  };
+})();
 const setSearchActiveIndex = CM.StateEffect.define();
 const searchDecoField = CM.StateField.define({
   create() {
@@ -42458,7 +43144,8 @@ class SniperCodeView {
         // Initial content is a baseline, not an undoable edit from an empty pane.
         doc: options.content || "",
         extensions: [...createBaseExtensions(options), searchDecoField, changedDecoField, packetEvidenceField,
-          lineEndings.field.init(() => lineEndings.marks(options.content || "")), lineEndings.undoable],
+          lineEndings.field.init(() => lineEndings.marks(options.content || "")), lineEndings.undoable,
+          laidOutDraft.field.init(() => laidOutDraft.of(options.content || "")), laidOutDraft.undoable],
       }),
       parent: container,
     });
@@ -42491,6 +43178,7 @@ class SniperCodeView {
     view.sniperDecodedPreview?.hide();
     const nextText = text || "";
     if (lineEndings.text(view.state) === nextText) {
+      if (laidOutDraft.at(view.state) !== laidOutDraft.of(nextText)) view.dispatch({ effects: laidOutDraft.record(nextText) });
       return;
     }
     this.replaceText({ from: 0, to: view.state.doc.length, insert: nextText }, nextText);
@@ -42501,6 +43189,7 @@ class SniperCodeView {
     view.sniperDecodedPreview?.hide();
     const nextText = text || "";
     if (lineEndings.text(view.state) === nextText) {
+      if (laidOutDraft.at(view.state) !== laidOutDraft.of(nextText)) view.dispatch({ effects: laidOutDraft.record(nextText) });
       return;
     }
     // Replace only what differs, so the caret moves with the text around it when
@@ -42525,7 +43214,7 @@ class SniperCodeView {
     if (hidden) viewState.inView = true;
     cmProgrammaticViews.add(view);
     try {
-      view.dispatch({ changes, effects: lineEndings.record(text) });
+      view.dispatch({ changes, effects: [lineEndings.record(text), laidOutDraft.record(text)] });
     } finally {
       cmProgrammaticViews.delete(view);
       if (hidden) viewState.inView = false;
@@ -42614,7 +43303,7 @@ function initCMSearchNavigation(metaElement, cmKey) {
 }
 
 function updateCodePaneCM(key, container, text, options = {}) {
-  const mode = options.mode || "http"; // "http" | "hex" | "diff"
+  const mode = options.mode || "http"; // "http" | "message" | "hex" | "diff"
   const editable = options.readOnly === false;
   let restoreFocus = false;
   let suspendedEditableState = null;
@@ -42628,10 +43317,16 @@ function updateCodePaneCM(key, container, text, options = {}) {
       onChange: previous._onChange, wired: previous._onChangeWired,
     } : previous._suspendedEditableState;
   }
+  // Raw and Pretty of one draft are no edit. With nothing to undo before it, the
+  // switch would be what Undo takes back, and what there is to redo would go.
+  const now = editable && previous?._editable && previous.view.state;
+  const isOnlyLaidOut = now && lineEndings.text(now) !== (text || "")
+    && (laidOutDraft.at(now) ?? lineEndings.text(now)) === (laidOutDraft.of(text) ?? text)
+    && !CM.undo({ state: now, dispatch() {} });
   // Undo history belongs to one document owner. Tab/session replacement must
   // retire it even when the new document has the same text or persisted ID.
   if (_cmViews[key] && (_cmViews[key]._hlMode !== mode || !!_cmViews[key]._editable !== editable
-    || _cmViews[key]._owner !== options.owner || _cmViews[key]._container && _cmViews[key]._container !== container)) {
+    || isOnlyLaidOut || _cmViews[key]._owner !== options.owner || _cmViews[key]._container && _cmViews[key]._container !== container)) {
     restoreFocus = _cmViews[key]._hlMode === mode && !!_cmViews[key]._editable === editable
       && _cmViews[key].view.hasFocus;
     _cmViews[key].destroy();
@@ -42648,6 +43343,7 @@ function updateCodePaneCM(key, container, text, options = {}) {
     if (mode === "http") cmOpts.httpHighlight = true;
     else if (mode === "hex") cmOpts.hexHighlight = true;
     else if (mode === "diff") cmOpts.diffHighlight = true;
+    else if (mode === "message") cmOpts.messageHighlight = true;
     else if (mode === "source") cmOpts.sourceName = options.owner;
     if (options.placeholder) cmOpts.placeholder = options.placeholder;
     if (options.payloadHighlight) cmOpts.payloadHighlight = true;
@@ -42668,11 +43364,13 @@ function updateCodePaneCM(key, container, text, options = {}) {
     cv._onChange = options.onChange;
     cv._onChangeWired = true;
   }
-  cv.setContent(text || "");
+  if (!options.again) cv.setContent(text || "");
+  else if (cv.getText() !== (text || "")) cv.setContentPreservingSelection(text);
 
   // Preserve the same literal query used while typing, including whitespace.
   const query = options.search || "";
-  const searchResult = cv.applySearch(query, { classes: options.searchClasses });
+  const found = options.again ? cv.view.state.field(searchDecoField) : null;
+  const searchResult = found?.query === query ? found : cv.applySearch(query, { classes: options.searchClasses });
 
   // Changed-line highlights (Modified view). Applied after setContent, which
   // clears them, so this is the authoritative re-apply for the new text.

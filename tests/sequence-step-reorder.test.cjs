@@ -24,7 +24,7 @@ function fixture(count = 3) {
   document.activeElement = document.body;
   const node = () => ({ innerHTML: '', textContent: '', disabled: false, listeners: {},
     classList: { toggle() {}, add() {}, remove() {}, contains: () => false }, querySelectorAll: () => [],
-    addEventListener(type, callback) { this.listeners[type] = callback; },
+    replaceChildren() {}, addEventListener(type, callback) { this.listeners[type] = callback; },
     focus() { document.activeElement = this; }, scrollIntoView() {} });
   const field = (value, tagName = 'INPUT') => Object.assign(node(), { value, tagName,
     selectionStart: tagName === 'SELECT' ? undefined : 0, selectionEnd: tagName === 'SELECT' ? undefined : 0,
@@ -104,7 +104,7 @@ function fixture(count = 3) {
     const binding = appSource.match(new RegExp(`  onClickWithProgress\\(document\\.getElementById\\("${id}"\\), \\(\\) =>\\n    ${handler}\\(\\)\\.catch\\(handleSequenceActionError\\)\\);`));
     assert.ok(binding); vm.runInContext(binding[0], c);
   }
-  vm.runInContext(appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(\) => \{[^]*?\n  \}\);/)[0], c);
+  vm.runInContext(appSource.match(/  document\.getElementById\("runSequenceButton"\)\.addEventListener\("click", \(event\) => \{[^]*?\n  \}\);/)[0], c);
   c.renderSequencePanel();
   return { c, state, document, name, container, remote, requests, saves, creates, runs, errors, notices,
     savePromises, newPromises, runPromises, cards: () => cards,

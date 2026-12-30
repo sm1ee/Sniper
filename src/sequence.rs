@@ -15,6 +15,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
+    access::Going,
     agent::hidden::Unseen,
     event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::response_text,
@@ -160,6 +161,10 @@ pub struct SequenceRunRecord {
     /// can have fewer results; records from before this was kept lack it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_steps: Option<usize>,
+    /// The person stopped it. A status of its own would keep an older version
+    /// from reading the session, so it is one that failed there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -174,6 +179,8 @@ pub struct SequenceRunSummary {
     pub step_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// Which step failed, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -190,6 +197,7 @@ impl SequenceRunRecord {
             status: self.status.clone(),
             step_count: self.step_results.len(),
             planned_steps: self.planned_steps,
+            stopped: self.stopped,
             error: self.failure(),
         }
     }
@@ -414,7 +422,7 @@ fn sanitize_sequence_step_result(mut result: StepResult) -> Option<StepResult> {
         }
     }
     if let Some(status) = result.status {
-        if !(100..=599).contains(&status) {
+        if !(100..=999).contains(&status) {
             return None;
         }
     }
@@ -968,6 +976,13 @@ fn unset_variable(
     })
 }
 
+/// Who waits for a run. It sends no further step once they are gone, or once
+/// they stopped it.
+pub struct Caller {
+    pub(crate) waits: Weak<()>,
+    pub(crate) going: Going,
+}
+
 /// `agent` is the token of the run that asked. Each request stays where the
 /// agent asked to send it then, and none follows once the run may not send.
 pub async fn run_sequence(
@@ -975,7 +990,7 @@ pub async fn run_sequence(
     session: Arc<SessionContext>,
     definition: SequenceDefinition,
     agent: Option<&str>,
-    caller: Option<Weak<()>>,
+    caller: Option<Caller>,
 ) -> Result<SequenceRunRecord> {
     if definition.steps.is_empty() {
         return Err(anyhow!("Sequence has no steps"));
@@ -1005,10 +1020,17 @@ pub async fn run_sequence(
         )
         .await;
 
+    let mut is_stopped = false;
     for step in &definition.steps {
-        let stopped = if agent.is_some_and(|token| !state.agents.may_send(token)) {
+        is_stopped = caller.as_ref().is_some_and(|it| it.going.is_stopped());
+        let stopped = if is_stopped {
+            Some("Not sent: the run was stopped.".to_string())
+        } else if agent.is_some_and(|token| !state.agents.may_send(token)) {
             Some("The person stopped the agent.".to_string())
-        } else if caller.as_ref().is_some_and(|it| it.strong_count() == 0) {
+        } else if caller
+            .as_ref()
+            .is_some_and(|it| it.waits.strong_count() == 0)
+        {
             Some("The run ended here: the program or window that started it went away.".to_string())
         } else {
             unset_variable(&step.request, &definition, &variables)
@@ -1048,6 +1070,7 @@ pub async fn run_sequence(
                 status: SequenceRunStatus::Failed,
                 step_results: cut_results,
                 planned_steps: Some(definition.steps.len()),
+                stopped: false,
             })
             .await;
         session.schedule_state_persist();
@@ -1151,6 +1174,9 @@ pub async fn run_sequence(
             None => Ok(record),
         }) {
             Ok(record) => {
+                if let Some(caller) = &caller {
+                    caller.going.has_sent_one();
+                }
                 let response_body = record
                     .response
                     .as_ref()
@@ -1256,9 +1282,21 @@ pub async fn run_sequence(
         status,
         step_results,
         planned_steps: Some(definition.steps.len()),
+        stopped: is_stopped,
     };
 
-    let (level, title, message) = if failed {
+    let (level, title, message) = if is_stopped {
+        (
+            EventLevel::Info,
+            "Stopped",
+            format!(
+                "{} · before step {} of {}",
+                definition.name,
+                record.step_results.len(),
+                definition.steps.len()
+            ),
+        )
+    } else if failed {
         (
             EventLevel::Warn,
             "Failed",
@@ -1950,6 +1988,7 @@ mod tests {
             status: SequenceRunStatus::Completed,
             step_results: Vec::new(),
             planned_steps: None,
+            stopped: false,
         };
         let mut restored_run = SequenceRunRecord {
             id: Uuid::new_v4(),
@@ -1962,9 +2001,11 @@ mod tests {
                 .map(|index| step_result(&format!("step-{index}")))
                 .collect(),
             planned_steps: None,
+            stopped: false,
         };
         restored_run.step_results[0].label = "x".repeat(MAX_SEQUENCE_RESTORED_RUN_FIELD_BYTES + 1);
-        restored_run.step_results[1].status = Some(700);
+        restored_run.step_results[1].status = Some(1000);
+        restored_run.step_results[3].status = Some(999);
         restored_run.step_results[2].extracted = HashMap::from([(
             "token".to_string(),
             "x".repeat(MAX_SEQUENCE_VARIABLE_VALUE_BYTES + 1),
@@ -1984,7 +2025,7 @@ mod tests {
             result.label.len() <= MAX_SEQUENCE_RESTORED_RUN_FIELD_BYTES
                 && result
                     .status
-                    .is_some_and(|status| (100..=599).contains(&status))
+                    .is_some_and(|status| (100..=999).contains(&status))
         }));
         assert!(runs[0].step_results.iter().all(|result| result
             .extracted
@@ -2897,6 +2938,7 @@ mod tests {
                 status: SequenceRunStatus::Completed,
                 step_results: Vec::new(),
                 planned_steps: None,
+                stopped: false,
             }
         }
 

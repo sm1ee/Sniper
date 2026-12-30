@@ -137,15 +137,15 @@ ventana en `127.0.0.1:23001`.
 |---|---|
 | **Proxy** | Reenvío HTTP, MITM HTTPS, llamadas gRPC, cadena de proxy upstream HTTP/SOCKS5 con credenciales, CA raíz persistente, página de certificado `https://sniper`. **Connect elsewhere** lleva un host a otro servidor y deja su nombre en la petición y en TLS |
 | **Browsers** | Un clic abre un navegador conectado al proxy y a la CA, que también puede controlar un agente de IA |
-| **Capture** | Historial HTTP, sesiones WebSocket, cola de interceptación, reglas Replace, renderizado de respuestas HTML e imágenes en sandbox. **hosts not read** lista los hosts cuyo HTTPS Sniper no pudo leer, y por qué. **Import…** trae un archivo HAR o peticiones guardadas desde Burp |
+| **Capture** | Historial HTTP, sesiones WebSocket en cuyas tramas se puede buscar, cola de interceptación, reglas Replace, renderizado de respuestas HTML e imágenes en sandbox. **hosts not read** lista los hosts cuyo HTTPS Sniper no pudo leer, y por qué. **Import…** trae un archivo HAR o peticiones guardadas desde Burp, y **Save as HAR** guarda uno con los inicios de sesión que Sniper conoce ocultos |
 | **TCP** | Relés para protocolos no HTTP: listeners TCP o UDP hacia un destino, con descifrado TLS y acceso desde otros dispositivos si lo permites, además de túneles CONNECT que no llevan HTTP, descifrados si van en TLS. Cada conexión se lee como conversación en Hex o Texto, dividida en mensajes y buscable; Intercept retiene, edita, reenvía o descarta lecturas, y Replay las vuelve a enviar ([guía](../guides/tcp-relay.md)) |
-| **Findings** | Comprobaciones pasivas de datos sensibles, código fuente y archivos que entrega un servidor, errores y páginas de depuración de cada lenguaje, CORS, cabeceras faltantes, problemas de JWT y los endpoints de gestión y direcciones de backend que detecta Service Map. Una entrada por problema y sitio, host, endpoint o valor, y las de un mismo problema en un host son una sola fila que se despliega; **Rescan** vuelve a revisar el tráfico capturado. **Check inputs…**, en el menú de una petición, envía signos inofensivos en cada uno de sus valores y muestra los que hacen tropezar al servidor. **Guess parameters…** prueba unos 1450 nombres, o 104 cabeceras, en un GET y muestra los que cambian la respuesta. **Copy report** redacta un hallazgo con su petición, sin los datos de inicio de sesión |
+| **Findings** | Comprobaciones pasivas de datos sensibles, código fuente y archivos que entrega un servidor, errores y páginas de depuración de cada lenguaje, CORS, cabeceras faltantes, problemas de JWT y los endpoints de gestión y direcciones de backend que detecta Service Map. Una entrada por problema y sitio, host, endpoint o valor, y las de un mismo problema en un host son una sola fila que se despliega; **Rescan** vuelve a revisar el tráfico capturado. **Check inputs…**, en el menú de una petición, envía signos inofensivos en cada uno de sus valores y muestra los que hacen tropezar al servidor, también el que abre un archivo, redirige a otro sitio, escribe una cabecera o se lee como operador de una base de datos. **Guess parameters…** prueba unos 1450 nombres, o 104 cabeceras, en un GET y muestra los que cambian la respuesta. **Add finding…** anota uno tuyo. **Copy report** redacta un hallazgo con su petición, sin los datos de inicio de sesión |
 | **Scan ▸ Recon** | Descubrimiento de endpoints por sesión con un rastreador limitado al Scope, urlscan y Wayback, con consentimiento por servicio externo y límites opcionales |
 | **Scan ▸ Active scan** | Plantillas comunitarias de Nuclei: las plantillas activadas revisan el tráfico capturado dentro del Scope sin enviar nada; un escaneo manual envía las que elijas a los destinos que indiques |
-| **Scan ▸ Access** | **Check access…**, en el menú de una petición, la envía, o envía una por cada endpoint de la lista, con tus otras cuentas y sin sesión iniciada, e indica quién recibe los mismos datos. Solo salen GET, HEAD y consultas GraphQL. **Through a cache** pregunta además si una caché entrega tu página a cualquiera. **Try ways around…**, en un 401 o 403, escribe la dirección de hasta 24 formas más y muestra solo las que lo evitan |
+| **Scan ▸ Access** | **Check access…**, en el menú de una petición, la envía, o envía una por cada endpoint de la lista, con tus otras cuentas y sin sesión iniciada, e indica quién recibe los mismos datos. Solo salen GET, HEAD y consultas GraphQL. **Through a cache** pregunta además si una caché entrega tu página a cualquiera. **Try ways around…**, en un 401 o 403, escribe la dirección de hasta 24 formas más y muestra solo las que lo evitan. **Try as another site…** dice si una página de otro sitio puede leer una respuesta con tus cookies. **Check token…** dice si el servidor acepta un JWT que nadie firmó |
 | **Sign-ins** | **Save sign-in…** guarda con un nombre las cookies y cabeceras de inicio de sesión de una petición. Replay, Check access, `sniper-cli` y el agente usan la cuenta por ese nombre |
 | **Known vulnerabilities** | Avisos para versiones detectadas de librerías frontend, a partir de retire.js, CISA KEV y FIRST EPSS descargados una vez al día y contrastados en local: hallazgos Info e insignias en Service Map, pistas para confirmar |
-| **Replay** | Edita y reenvía cualquier petición capturada, sobrescribe host y puerto y renderiza la respuesta. Sobre HTTP/1.x cada byte sale como lo escribiste. **Changes** marca lo que difiere de la respuesta anterior. Las pestañas relacionadas van en grupos que se pliegan. **Send at once…**, en el menú junto a Send, envía una petición hasta 50 veces para que todas lleguen en el mismo momento, o cada pestaña de un grupo una vez. **Check change…**, en el mismo menú, envía una escritura una sola vez como otra cuenta y dice si después su dueño recibe algo distinto. **Fields** lee cuerpos Protobuf (sin esquema), MessagePack, CBOR, gRPC y gRPC-Web, y edita campos de peticiones Protobuf, MessagePack y CBOR. **GraphQL** muestra la consulta de una petición con sus saltos de línea y las variables, y escribe de vuelta lo que edites. Un cuerpo no textual, como una subida de archivo, se edita un carácter por byte —como en la vista Raw de Burp— y los bytes sin tocar se envían intactos. El texto en un juego de caracteres que su tipo nombra, como EUC-KR, se edita como texto y se envía en ese juego. **Import cURL** lee formularios `-F` |
+| **Replay** | Edita y reenvía cualquier petición capturada, sobrescribe host y puerto y renderiza la respuesta. Sobre HTTP/1.x cada byte sale como lo escribiste. **Changes** marca lo que difiere de la respuesta anterior. Las pestañas relacionadas van en grupos que se pliegan. **Send at once…**, en el menú junto a Send, envía una petición hasta 50 veces para que todas lleguen en el mismo momento, o cada pestaña de un grupo una vez, y dice qué muestra una página antes y después. **Check change…**, en el mismo menú, envía una escritura una sola vez como otra cuenta o como otro sitio y dice si después su dueño recibe algo distinto. Ahí mismo, **Also send** añade un campo que la página muestra, como `role`, y dice si el servidor lo aceptó. **Fields** lee cuerpos Protobuf (sin esquema), MessagePack, CBOR, gRPC y gRPC-Web, y edita campos de peticiones Protobuf, MessagePack y CBOR. **GraphQL** muestra la consulta de una petición con sus saltos de línea y las variables, y escribe de vuelta lo que edites. Un cuerpo no textual, como una subida de archivo, se edita un carácter por byte —como en la vista Raw de Burp— y los bytes sin tocar se envían intactos. El texto en un juego de caracteres que su tipo nombra, como EUC-KR, se edita como texto y se envía en ese juego. **Import cURL** lee formularios `-F` |
 | **Fuzzer** | Listas de payloads enviadas en posiciones marcadas (Sniper, Battering ram o Pitchfork, con una lista por posición), incluso dentro de un cuerpo binario como una subida de archivo, en segundo plano con progreso, Stop, retardo entre peticiones y parada al coincidir una respuesta. Ordena los resultados por Odd para ver primero los que respondieron distinto, o selecciona un valor en una respuesta y muéstralo en una columna para cada resultado |
 | **Tools** | Decodificación, codificación, hashes, lectura y firma de JWT y transformaciones de datos |
 | **Sessions** | Espacios de trabajo separados, cada uno con sus registros, Scope y estado, listados junto a cada herramienta: un clic muestra una sesión y su fila indica desde dónde recibe, peticiones retenidas y tareas activas o terminadas. Una sesión puede capturar por un puerto propio mientras las demás también capturan, con su propio navegador y listeners TCP. La lista agrupa, fija y ordena sesiones, y permite elegir qué mostrar bajo el nombre: dominios, última captura, fecha de creación o peticiones |
@@ -158,14 +158,14 @@ ventana en `127.0.0.1:23001`.
 
 ## Capturas de pantalla
 
-Todas tomadas en Sniper v0.5.2 con tráfico sintético de `example.com`.
+Todas tomadas en Sniper v0.5.3 con tráfico sintético de `example.com`.
 
 ### Session
 
 Tamaño, peticiones, hallazgos, Scope, elementos fijados, reglas y escaneos de una sesión en una sola página, con una tabla de todas las sesiones en la pestaña contigua. El icono de engranaje sobre la lista de sesiones abre esta vista.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-session.jpg" width="800" alt="Página Session junto a la lista de sesiones: peticiones, Findings, última captura y tamaño de la sesión abierta, su Scope, hosts más activos, peticiones marcadas, escaneo manual y Findings por severidad. La lista tiene una sesión fijada, dos grupos y Default, y muestra en qué puerto recibe cada sesión" />
+  <img src="../assets/sniper-v0.5.3-session.jpg" width="800" alt="Página Session junto a la lista de sesiones: peticiones, Findings, última captura y tamaño de la sesión abierta, su Scope, hosts más activos, peticiones marcadas, escaneo manual y Findings por severidad. La lista tiene una sesión fijada, dos grupos y Default, y muestra en qué puerto recibe cada sesión" />
 </p>
 
 ### Replay
@@ -173,7 +173,7 @@ Tamaño, peticiones, hallazgos, Scope, elementos fijados, reglas y escaneos de u
 Edita una petición capturada, vuelve a enviarla y lee la respuesta al lado. **Changes** marca lo que difiere de la respuesta anterior.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-replay.jpg" width="800" alt="Replay con dos pestañas en un grupo llamado Orders y una que abrió el agente: a la izquierda una petición POST /v1/cart con otro cupón y a la derecha su respuesta JSON 201 con los dos valores que cambiaron marcados" />
+  <img src="../assets/sniper-v0.5.3-replay.jpg" width="800" alt="Replay con dos pestañas en un grupo llamado Orders y una que abrió el agente: a la izquierda una petición POST /v1/cart con otro cupón y a la derecha su respuesta JSON 201 con los dos valores que cambiaron marcados" />
 </p>
 
 ### Scan ▸ Active scan
@@ -181,7 +181,7 @@ Edita una petición capturada, vuelve a enviarla y lee la respuesta al lado. **C
 Ejecuta plantillas de Nuclei contra los destinos que indiques; cada coincidencia se abre con el intercambio que la demuestra.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-scan.jpg" width="800" alt="Scan, Active scan: un escaneo manual terminado de admin.example.com con ocho plantillas y cuatro coincidencias, y la petición y respuesta coincidentes de /actuator/env" />
+  <img src="../assets/sniper-v0.5.3-scan.jpg" width="800" alt="Scan, Active scan: un escaneo manual terminado de admin.example.com con ocho plantillas y cuatro coincidencias, y la petición y respuesta coincidentes de /actuator/env" />
 </p>
 
 ### Scan ▸ Access
@@ -189,7 +189,7 @@ Ejecuta plantillas de Nuclei contra los destinos que indiques; cada coincidencia
 Envía peticiones con tus otras cuentas y sin sesión iniciada, y mira quién recibe los mismos datos.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-access.jpg" width="800" alt="Scan, Access: nueve endpoints de Alice comprobados como Bob y sin sesión iniciada. Bob recibe los mismos datos en un pedido de Alice y su factura, y ambas respuestas están abiertas una al lado de la otra" />
+  <img src="../assets/sniper-v0.5.3-access.jpg" width="800" alt="Scan, Access: nueve endpoints de Alice comprobados como Bob y sin sesión iniciada. Bob recibe los mismos datos en un pedido de Alice y su factura, y ambas respuestas están abiertas una al lado de la otra" />
 </p>
 
 ### Intercept
@@ -197,7 +197,7 @@ Envía peticiones con tus otras cuentas y sin sesión iniciada, y mira quién re
 Retén una petición antes de salir, edítala y luego reenvíala o descártala.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-intercept.jpg" width="800" alt="Intercept reteniendo tres peticiones: POST /v1/cart está abierta con cabeceras y cuerpo JSON para editar, y botones Drop y Forward" />
+  <img src="../assets/sniper-v0.5.3-intercept.jpg" width="800" alt="Intercept reteniendo tres peticiones: POST /v1/cart está abierta con cabeceras y cuerpo JSON para editar, y botones Drop y Forward" />
 </p>
 
 ### Fuzzer
@@ -206,7 +206,7 @@ Envía listas de payloads en posiciones marcadas y compara código de estado, lo
 La [guía rápida de Fuzzer (한국어)](../guides/fuzzer-assisted-workflow.ko.md) muestra qué pegar, cómo marcar un valor y cómo previsualizar antes de enviar.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-fuzzer.jpg" width="800" alt="Fuzzer con un número de pedido marcado y resultados ordenados por Odd: primero una respuesta más larga que las demás, luego los 404, con el cliente de cada pedido en una columna" />
+  <img src="../assets/sniper-v0.5.3-fuzzer.jpg" width="800" alt="Fuzzer con un número de pedido marcado y resultados ordenados por Odd: primero una respuesta más larga que las demás, luego los 404, con el cliente de cada pedido en una columna" />
 </p>
 
 ### Findings
@@ -214,7 +214,7 @@ La [guía rápida de Fuzzer (한국어)](../guides/fuzzer-assisted-workflow.ko.m
 Comprobaciones pasivas y coincidencias de plantillas, cada una con su evidencia resaltada. Un hallazgo del agente se puede enviar de nuevo: **Retest** indica si sigue ahí ([cómo](../integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-findings.jpg" width="800" alt="Findings con lo más grave primero: un problema hallado en tres sitios es una sola fila marcada ×3, y un hallazgo del agente está abierto con «Reproduced 3 of 3» y las palabras coincidentes resaltadas en su respuesta" />
+  <img src="../assets/sniper-v0.5.3-findings.jpg" width="800" alt="Findings con lo más grave primero: un problema hallado en tres sitios es una sola fila marcada ×3, y un hallazgo del agente está abierto con «Reproduced 3 of 3» y las palabras coincidentes resaltadas en su respuesta" />
 </p>
 
 ### Map ▸ Flow
@@ -222,7 +222,7 @@ Comprobaciones pasivas y coincidencias de plantillas, cada una con su evidencia 
 Las peticiones de un origen en orden cronológico, carga de página por carga de página.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-flow.jpg" width="800" alt="Map, Flow: el cliente, www.example.com, api.example.com, auth.example.org y static.example.net en carriles, con peticiones y redirecciones de cada carga de página en orden temporal" />
+  <img src="../assets/sniper-v0.5.3-flow.jpg" width="800" alt="Map, Flow: el cliente, www.example.com, api.example.com, auth.example.org y static.example.net en carriles, con peticiones y redirecciones de cada carga de página en orden temporal" />
 </p>
 
 ### Tools
@@ -230,7 +230,7 @@ Las peticiones de un origen en orden cronológico, carga de página por carga de
 Pegar un JWT abre la herramienta JWT: cabecera y claims decodificados, el token firmado con la clave que escribas y variantes <code>alg: none</code> listas.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-tools.jpg" width="800" alt="Tools con un JWT pegado: cabecera y claims decodificados, el token firmado con la clave escrita abajo y variantes alg none" />
+  <img src="../assets/sniper-v0.5.3-tools.jpg" width="800" alt="Tools con un JWT pegado: cabecera y claims decodificados, el token firmado con la clave escrita abajo y variantes alg none" />
 </p>
 
 ## CLI y agentes de IA

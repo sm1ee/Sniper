@@ -34,8 +34,32 @@ test('pending editor uses raw bytes, direction labels, and one explicit revision
   // The Stream shows what was written; a forward needs no notice of its own.
   assert.equal(f.get('tcpInterceptNotice').textContent,'');
   await resolveRefresh(f,[{...pending,pending_id:'p2',sequence:2}]);
-  assert.equal(f.get('tcpForward').disabled,true,'next chunk must be explicitly selected after decision');
-  assert.equal(f.get('tcpPendingHex').value,'');
+  assert.equal(f.get('tcpPendingPicker').value,'p2','the next range is chosen, as the next message is in HTTP');
+  assert.equal(f.get('tcpForward').disabled,false);
+});
+test('after a decision of the person the next range is chosen, whenever it comes',async()=>{
+  for(const [action,state] of [['tcpForward','forwarding'],['tcpDrop','dropped']]){
+    const f=fixture();await ready(f);f.get(action).listeners.click();
+    f.requests[2].resolve({});await tick();await resolveRefresh(f,[{...pending,state}]);
+    assert.equal(f.get('tcpForward').disabled,true);
+    let poll=f.controller.refresh();await resolveRefresh(f);await poll;
+    assert.equal(f.get('tcpPendingPicker').value,'');
+    poll=f.controller.refresh();await resolveRefresh(f,[{...pending,pending_id:'s1',sequence:3,direction:'server_to_client',state:'forwarding'},{...pending,pending_id:'p2',sequence:4}]);await poll;
+    assert.equal(f.get('tcpPendingPicker').value,'p2',action);
+    assert.equal(f.get('tcpForward').disabled,false);
+  }
+  const f=fixture();await ready(f);f.get('tcpForwardAll').listeners.click();
+  f.requests[2].resolve({});await tick();await resolveRefresh(f,[{...pending,pending_id:'p2',sequence:2}]);
+  assert.equal(f.get('tcpPendingPicker').value,'p2');
+});
+test('the second click of a double click does not send the range that came after',async()=>{
+  const f=fixture();await ready(f);f.get('tcpForward').listeners.click({detail:1});
+  f.requests[2].resolve({});await tick();await resolveRefresh(f,[{...pending,pending_id:'p2',sequence:2}]);
+  const sent=f.requests.length;
+  for(const id of ['tcpForward','tcpDrop'])f.get(id).listeners.click({detail:2});
+  assert.equal(f.requests.length,sent);
+  f.get('tcpForward').listeners.click({detail:1});
+  assert.match(f.requests[sent].path,/pending\/p2\/decision/);
 });
 test('unchanged forward omits replacement, drop never sends editor content',async()=>{
   for(const action of ['tcpForward','tcpDrop']){
@@ -78,7 +102,7 @@ test('close accepts 204 without claiming closed or persistence; history has orig
   assert.match(f.get('tcpInterceptNotice').textContent,/Closing/);
   f.controller.setConnection({...connection,status:'closed',intercept_events:[{...pending,sequence:2,state:'dropped',selected_length:0,written_bytes:0,original_offset:2,destination_offset:2},{...pending,pending_id:'first',sequence:1,state:'forwarded',selected_length:3,written_bytes:3,selected_base64:'QQD/',original_offset:0,destination_offset:0}]});
   assert.equal(f.get('tcpCloseConnection').disabled,true);assert.equal(f.get('tcpForward').disabled,true);
-  const rows=f.get('tcpInterceptHistory').children;assert.match(rows[0].children[0].textContent,/#1.*2 B → 3 B$/);
+  const rows=f.get('tcpInterceptHistory').children;assert.match(rows[0].children[0].textContent,/#2.*2 B → 3 B$/);
   assert.match(rows[0].children[1].children[0].textContent,/Original.*\n00 ff/s);
   assert.match(rows[0].children[1].children[1].textContent,/Sent\n41 00 ff/);
 });
@@ -86,6 +110,14 @@ test('invalid editor cannot send; forwarding state stays read-only; choosing oth
   const f=fixture();await ready(f,[pending,{...pending,pending_id:'s1',direction:'server_to_client',state:'forwarding'}]);
   f.get('tcpPendingHex').value='f';f.get('tcpForward').listeners.click();assert.equal(f.requests.length,2);assert.match(f.get('tcpInterceptError').textContent,/whole hex byte pairs/);
   f.get('tcpPendingPicker').value='s1';f.get('tcpPendingPicker').listeners.change();assert.equal(f.get('tcpForward').disabled,true);assert.match(f.get('tcpForward').textContent,/client/);
+});
+
+// The server counts them from zero, and the first read "Intercepted #0".
+test('ranges are counted from one, in the picker and in the history',async()=>{
+  const f=fixture();await ready(f,[{...pending,sequence:0},{...pending,pending_id:'p2',sequence:1}]);
+  assert.deepEqual(f.get('tcpPendingPicker').children.map(option=>option.textContent.split(' ')[0]),['#1','#2']);
+  f.controller.setConnection({...connection,intercept_events:[{...pending,sequence:0,state:'forwarded',selected_length:2,written_bytes:2}]});
+  assert.match(f.get('tcpInterceptHistory').children[0].children[0].textContent,/^Intercepted #1 · /);
 });
 
 test('external resolution never silently selects the following pending bytes', async () => {

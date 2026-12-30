@@ -110,7 +110,7 @@ test("frontend, CSS and backend index defaults and resize bounds remain unchange
   assert.equal(c.createDefaultHistoryColumnWidths().index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths(undefined).index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths({ host: 444 }).index, 48);
-  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 28px\)\)/);
+  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(6ch \+ 28px\)\)/);
   const backendDefaults = settings.match(/fn default_history_column_widths\(\)[^]*?\n\}/)[0];
   assert.match(backendDefaults, /\("index"\.to_string\(\), 48\)/);
 });

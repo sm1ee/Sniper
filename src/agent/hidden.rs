@@ -11,6 +11,7 @@ use std::{
 use regex::{Match, Regex};
 
 use crate::{
+    access::inputs::is_of_an_account,
     model::percent_encode,
     scanner::{percent_decode, spells_letters_of_another_script},
     service_map_auth::{is_scheme, mask},
@@ -22,6 +23,8 @@ pub const CUT: char = '…';
 pub const SHORTEST: usize = 16;
 /// A password is one all the same, where its name tells it.
 const SHORTEST_PASSWORD: usize = 4;
+/// The one on the back of a card has three digits.
+const SHORTEST_CODE: usize = 3;
 /// A part of a value beside a cut is told by whole blocks of it, which lie at
 /// fixed places: its first eight bytes, the next eight and so on. The agent can
 /// write such a text too, and gets the same answer to a right and a wrong letter
@@ -251,6 +254,13 @@ impl fmt::Debug for Unseen {
 }
 
 impl Unseen {
+    /// Those that a text can have.
+    pub fn within(&self, text: &str) -> Self {
+        let text = Text::new(text);
+        let has = |value: &&String| text.may_have(value);
+        Self(self.0.iter().filter(has).cloned().collect())
+    }
+
     /// A text with zeros for what is hidden in it, so that the rest stays in
     /// its place. Its first `head` bytes are headers.
     pub fn blank(&self, text: &str, head: usize) -> String {
@@ -368,7 +378,11 @@ pub fn touches(value: &str, asked: &str) -> bool {
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     let quote = r#"((?:\\*["'])?)"#;
     let sign = format!(r"{quote}([ \t]*)([:=])([ \t]*){quote}");
-    let field = format!(r"(?i)([a-z][a-z0-9_.$-]*)(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
+    // `비번`, as it is and in a URL.
+    let of_another_script =
+        format!(r"(?:%(?:25)*[c-f][0-9a-f](?:%(?:25)*[89ab][0-9a-f])+|[^\x00-\x7f{CUT}])+");
+    let name = format!("[a-z][a-z0-9_.$-]*|{of_another_script}");
+    let field = format!(r"(?i)({name})(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
     Regex::new(&field).expect("a valid pattern")
 });
 /// What stands between the parts of a list, in JSON that is in a text too.
@@ -515,8 +529,8 @@ pub fn from_its_key(text: &[u8], from: usize) -> usize {
 
 /// How long the value of a field is at least when it signs in, by the name of
 /// the field. None for a name that says nothing of the kind.
-fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
-    let name: String = name
+fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
+    let name: String = its
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|letter| letter.to_ascii_lowercase())
@@ -536,15 +550,34 @@ fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
     {
         None
     } else if ends("token apikey accesskey jwt sessionid sessid authorization")
-        || is("sid session auth")
+        || is("sid session auth xsid xsession xauth")
         || after_cut && begun("password secret token apikey sessionid")
     {
         Some(8)
     } else if in_url && (ends("signature") || is("sig code ticket samlresponse")) {
         Some(SHORTEST)
     } else {
-        None
+        // In a URL that is in another one it is encoded once more.
+        let mut meant = its.to_string();
+        while meant.contains('%') && percent_decode(&meant) != meant {
+            meant = percent_decode(&meant);
+        }
+        let of_an_account = is_of_an_account(&meant).then_some(SHORTEST_CODE);
+        of_an_account.or((in_url && ends("key")).then_some(SHORTEST))
     }
+}
+
+/// `?key=` and `?sortKey=` have a word, a file or a time as often as what opens something.
+/// A name that says what it opens, such as `serviceKey`, counts from fewer letters on.
+fn is_a_name(name: &str, shortest: usize, value: &str) -> bool {
+    let is_made = |part: &str| {
+        let has_a_digit = part.bytes().any(|it| it.is_ascii_digit());
+        let has_a_letter = part.bytes().any(|it| it.is_ascii_alphabetic());
+        part.len() >= SHORTEST || part.len() >= SHORTEST_PART && has_a_digit && has_a_letter
+    };
+    shortest == SHORTEST
+        && name.to_ascii_lowercase().ends_with("key")
+        && (value.contains(['/', '.', ':']) || !value.split(['-', '_']).any(is_made))
 }
 
 fn is_word(word: &str) -> bool {
@@ -610,8 +643,11 @@ fn is_told(shortest: usize, value: &str, typed: bool) -> bool {
 pub fn tells(name: &str, value: &str, typed: bool) -> bool {
     // `user[password]`
     let name = name.trim_end_matches(['[', ']']).rsplit('[').next();
-    let shortest = shortest(name.unwrap_or_default(), typed, false);
-    shortest.is_some_and(|shortest| value.len() > LONGEST_LABEL || is_told(shortest, value, typed))
+    let name = name.unwrap_or_default();
+    shortest(name, typed, false).is_some_and(|shortest| {
+        value.len() > LONGEST_LABEL
+            || is_told(shortest, value, typed) && !is_a_name(name, shortest, value)
+    })
 }
 
 /// Whether a text looks like a credential and not like a word, a time, a count
@@ -652,6 +688,8 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     // Where the last long value ended, and how deep in URLs its field was if an
     // encoded sign ended it. A field in it has a part of it, and is passed over.
     let mut long = (0, None);
+    // A list has the same ones in each of its parts.
+    let mut names = HashMap::new();
     for field in FIELD.captures_iter(text) {
         let (all, name) = (field.get(0).expect("whole"), field.get(1).expect("a name"));
         let group = |index: usize| field.get(index).map_or("", |part| part.as_str());
@@ -668,7 +706,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
                 .iter()
                 .any(|end| before.ends_with(end));
         let in_url = sign.is_empty() || sign == "=" && opened.is_empty() && begins_a_field;
-        let Some(shortest) = shortest(&text[name.clone()], in_url, after_cut) else {
+        let its = (&text[name.clone()], in_url, after_cut);
+        let known = names.entry(its);
+        let Some(shortest) = *known.or_insert_with(|| shortest(its.0, in_url, after_cut)) else {
             continue;
         };
         let end = if !opened.is_empty() {
@@ -687,8 +727,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             rest.find(|letter: char| !letter.is_ascii_digit())
                 .unwrap_or(rest.len())
         } else if sign == ":" {
-            // A line of a file of settings. A script has a comma or a brace.
-            let line = before.trim_end_matches([' ', '\t', '-']);
+            // A line of a file of settings. A script has a comma or a brace. The
+            // evidence of a finding can begin in the name: `_PASSWORD: `.
+            let line = before.trim_end_matches([' ', '\t', '-', '_']);
             if !line.is_empty() && !line.ends_with('\n') {
                 continue;
             }
@@ -749,13 +790,14 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         for _ in 0..field.get(7).map_or(1, |depth| depth.len() / 2 + 1) {
             meant = percent_decode(&meant);
         }
+        let is_a_name = is_a_name(its.0, shortest, &meant);
         let shortest = match text[value.end..].starts_with(CUT) {
             true => shortest.min(SHORTEST_PART),
             false => shortest,
         };
         // A script's `;a.b=c` and `a = b` are none that was typed.
         let typed = in_url && spaced.is_empty() && !before.ends_with(';');
-        if is_told(shortest, &meant, typed) {
+        if is_told(shortest, &meant, typed) && !is_a_name {
             found.push(value);
         }
     }
@@ -1476,6 +1518,8 @@ mod tests {
             "var apiKey = '<>';",
             "id: 1\nDB_PASSWORD=<>\nport: 2",
             "client_secret: <>\n",
+            // As the evidence of a finding begins, which has not all of the name.
+            "_PASSWORD: <>",
             // A form.
             "username=alice&password=<>&remember=1",
             "user%5Bpassword%5D=<>&x=1",
@@ -1546,6 +1590,141 @@ mod tests {
         assert_eq!(told(&cut), [&HEX[4..]]);
     }
 
+    /// What Check inputs leaves out as a password, a code or a key stands in the path
+    /// of what it finds, which the agent and a report show.
+    #[test]
+    fn what_a_check_leaves_out_is_hidden() {
+        const VALUE: &str = "Hx7qLm92Tz";
+        for name in [
+            "pin",
+            "otp",
+            "passcode",
+            "cvv",
+            "userPw",
+            "upw",
+            "clave",
+            "motdepasse",
+            "kennwort",
+            "mpin",
+            "tpin",
+            "vcode",
+            "accessCode",
+            "loginKey",
+            "securityAnswer",
+            "unlockCode",
+            "recoveryPhrase",
+            "licenseKey",
+            "ssh_key",
+            "passe",
+            "parola",
+            "matkhau",
+            "userpass",
+            "비번",
+            "패스워드",
+        ] {
+            let encoded = encoded(name);
+            for text in [
+                format!("/search?q=abc&{encoded}={VALUE}"),
+                format!("/search?{encoded}={VALUE}&q=abc HTTP/1.1"),
+                format!(
+                    "https://example.com/a?next=%2Fb%3F{}%3D{VALUE}%26q%3D1",
+                    super::encoded(&encoded)
+                ),
+                format!(r#"{{"q":"abc","{name}":"{VALUE}"}}"#),
+                format!(r#"{{"pay":"{{\"{name}\":\"{VALUE}\"}}"}}"#),
+            ] {
+                assert_eq!(told(&text), [VALUE], "{text}");
+            }
+        }
+        for text in [
+            "/pay?cvv=123&page=2",
+            r#"{"cvv":"123"}"#,
+            r#"{"cvv":123,"amount":20}"#,
+        ] {
+            assert_eq!(told(text), ["123"], "{text}");
+        }
+        for text in [
+            "/map?pinned=1234&shopping=4321&zipcode=90210&errorCode=1042&keyCode=1300",
+            r#"{"tokenType":"Bearer","token_count":1234,"secretName":"my-secret","pin":true}"#,
+            r#"{"compass":"north","bypass":"never","code":"NOT_FOUND"}"#,
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
+
+    // An app's own header of a session, and `Sid` with a value that is as short.
+    #[test]
+    fn a_session_under_a_name_with_an_x_is_hidden() {
+        for (name, value) in [
+            ("X-Sid", "9f2c7be1a04d4c6e8b51"),
+            ("X-Sid", "kq82mzpw41xt"),
+            ("X-Session", "kq82mzpw41xt"),
+            ("X-Auth", "ann:kq82mzpw41"),
+            ("Sid", "kq82mzpw41xt"),
+        ] {
+            let head = format!("GET /a HTTP/1.1\r\nHost: example.com\r\n{name}: {value}\r\n\r\n");
+            assert_eq!(told(&head), [value], "{head}");
+        }
+        for head in [
+            "GET /a HTTP/1.1\r\nX-Auth: required\r\nX-Session: new-session\r\n\r\n",
+            "GET /a HTTP/1.1\r\nX-Side: 9f2c7be1a04d4c6e8b51\r\nTaxAuth: kq82mzpw41xt\r\n\r\n",
+        ] {
+            assert!(told(head).is_empty(), "{head}: {:?}", told(head));
+        }
+    }
+
+    // The link of WordPress to set a new password has it under `key`, and so have
+    // others what they keep a file, a page or a word under.
+    #[test]
+    fn a_key_in_an_address_is_hidden_where_it_can_open_something() {
+        // As services call theirs: `crtfc_key` of DART, `confmKey` of juso.go.kr.
+        const NAMES: [&str; 4] = ["key", "crtfc_key", "confmKey", "partnerkey"];
+        for value in [
+            "9ent1FtGIrAcPd1bBr2i",
+            "FtGIrAcPdbBrixQmZrQh",
+            "wc_order_Ab3dE5fG7hI9j",
+        ] {
+            for name in NAMES {
+                for text in [
+                    format!("/wp-login.php?action=rp&{name}={value}&login=anna"),
+                    format!("action=activate&{name}={value}"),
+                ] {
+                    assert_eq!(told(&text), [value], "{text}");
+                }
+            }
+        }
+        // A key that says what it is of is one with a `/` and with ten letters too.
+        for value in ["Hx7qLm92Tz", "Ab3%2FdE5fG7hI9jKl1%2BmN3%3D%3D"] {
+            for name in ["serviceKey", "loginKey"] {
+                let text = format!("/api?{name}={value}&page=2");
+                assert_eq!(told(&text), [value], "{text}");
+            }
+        }
+        for value in [
+            "price",
+            "price-low-to-high-by-name",
+            "iphone-15-pro-max-256gb",
+            "checkout.hero2.title_long",
+            "product:1234:price-list",
+            "2024-12-30T10:00:00Z",
+            "uploads/3f1c9a2b-7d4e-4a51-9c0e-5b7f21d3a6e8/invoice.pdf",
+            "uploads%2F3f1c9a2b7d4e%2Finvoice.pdf",
+        ] {
+            for name in NAMES.into_iter().chain(["sortKey", "cache-key"]) {
+                let text = format!("/files?{name}={value}&page=2");
+                assert!(told(&text).is_empty(), "{text}: {:?}", told(&text));
+            }
+        }
+        for text in [
+            r#"{"key":"9ent1FtGIrAcPd1bBr2i","cacheKey":"9ent1FtGIrAcPd1bBr2i"}"#,
+            "/files?monkey=9ent1FtGIrAcPd1&keys=9ent1FtGIrAcPd1bBr2i&key=9ent1FtGIrAcPd1",
+            // Shorter than sixteen, and a name that says no key.
+            "/files?wskey=w56XyZaBcDeF&appid=9ent1FtGIrAcPd1bBr2i",
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
+
     #[test]
     fn a_name_in_another_field_tells_as_one_beside_the_value() {
         for (name, value, typed, tells) in [
@@ -1562,7 +1741,13 @@ mod tests {
             ("token", "20261224", false, false),
             ("csrf_token", "tk81Lmz0", false, false),
             ("user[name]", "tk81Lmz0", true, false),
-            ("password_hint", "tk81Lmz0", true, false),
+            ("password_hint", "tk81Lmz0", true, true),
+            ("key", "9ent1FtGIrAcPd1bBr2i", true, true),
+            ("key", "uploads/3f1c9a2b7d4e.pdf", true, false),
+            ("crtfc_key", "9ent1FtGIrAcPd1bBr2i", true, true),
+            ("crtfc_key", "uploads/3f1c9a2b7d4e.pdf", true, false),
+            ("crtfc_key", "9ent1FtGIrAcPd1bBr2i", false, false),
+            ("serviceKey", "Ab3/dE5fG7hI9jKl1+mN3==", true, true),
         ] {
             assert_eq!(super::tells(name, value, typed), tells, "{name}: {value}");
         }

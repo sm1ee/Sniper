@@ -324,7 +324,7 @@ fn tool_list() -> Vec<Value> {
             "file_read",
             true,
             "A text file of this conversation, in parts: one that the person sent, or one you made. \
-             Its values that sign in are hidden.",
+             Values whose name says that they sign in are hidden.",
             json!({
                 "file": text("Its name. Of two with the same name it is the last one."),
                 "from_line": number("Read on from this line."),
@@ -1148,15 +1148,7 @@ impl Tools {
 
     /// A captured request by the number the person sees in History.
     async fn record(&self, number: u64) -> Result<TransactionRecord> {
-        let args = HistoryListArgs {
-            before_sequence: Some(number.saturating_add(1)),
-            limit: Some(1),
-            page: true,
-            ..Default::default()
-        };
-        let rows = self.rows(&args).await?;
-        let row = rows.iter().find(|row| row.sequence == number);
-        let row = row.with_context(|| format!("HTTP has no request #{number}"))?;
+        let row = numbered_row(&self.api, Some(self.session), number).await?;
         self.by_id(row.id).await
     }
 
@@ -1643,6 +1635,7 @@ impl Tools {
             Err(_) => "its request is no longer in HTTP".to_string(),
         };
         let returned = finding.title.strip_suffix(" comes back unescaped");
+        let kind = finding.kind_of_text();
         // The check of a cookie's flags quotes its whole header.
         let evidence = match finding.rule_id.is_empty() && finding.category == "cookie" {
             true => mask("set-cookie", &finding.evidence, &|value| {
@@ -1653,6 +1646,10 @@ impl Tools {
                 let count = finding.evidence.chars().count();
                 format!("({count} characters of the page. Read the response to see it.)")
             }
+            _ if kind.is_some() => format!(
+                "({}. Read the response to see it.)",
+                kind.unwrap_or_default()
+            ),
             false => actions::shown_evidence(
                 !finding.rule_id.is_empty(),
                 finding
@@ -2238,7 +2235,7 @@ fn cut(text: &str, longest: usize) -> String {
     }
 }
 
-fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
+pub(super) fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
     match page {
         HistoryListResponse::Items(items) | HistoryListResponse::Page { items, .. } => items,
     }

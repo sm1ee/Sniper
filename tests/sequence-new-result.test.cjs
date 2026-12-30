@@ -172,3 +172,15 @@ test('empty-state New binding still creates a fresh empty selection', async () =
   await f.click('sequenceEmptyNewButton'); await f.post(); assert.equal(await f.finish(), true);
   assert.equal(f.state.selectedSequenceId, 'new-1'); assert.equal(f.state.sequenceRunResult, null);
 });
+
+test('a new sequence is ready to be named, unless somebody went on meanwhile', async () => {
+  for (const wentOn of [false, true]) {
+    const f = fixture(), name = f.document.getElementById('sequenceNameInput'), did = [];
+    Object.assign(name, { focus: () => did.push('focus'), select: () => did.push('select') });
+    f.document.body = {}; f.document.activeElement = f.document.body;
+    await f.click();
+    if (wentOn) f.document.activeElement = {};
+    await f.post(); await f.finish();
+    assert.deepEqual(did, wentOn ? [] : ['focus', 'select']);
+  }
+});

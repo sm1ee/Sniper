@@ -324,7 +324,7 @@ async fn the_scripts_that_a_script_names_are_got_once() {
     assert_eq!(fixture.named().await, named);
 
     let got = fixture.get(None).await.unwrap();
-    assert_eq!(got["says"], "2 scripts read, 2 endpoints more");
+    assert_eq!(got["says"], "2 scripts read, 2 endpoints more.");
     let seen = fixture.seen();
     let lines = ["GET /assets/admin.js?v=2", "GET /assets/billing.js"];
     assert_eq!(fixture.lines(), lines);
@@ -372,7 +372,7 @@ async fn a_list_with_no_room_is_not_said_to_be_all() {
     let many = (0..2_001).map(|it| format!(r#"get("/api/{}/list");"#, word(it)));
     let many = many.collect::<String>() + r#"import("./admin.js")"#;
     fixture.capture(&many).await;
-    let says = "1 script read, 0 endpoints more. Not all endpoints are listed";
+    let says = "1 script read, 0 endpoints more. Not all endpoints are listed.";
     assert_eq!(fixture.says().await, says);
 }
 
@@ -387,7 +387,7 @@ async fn another_origin_does_not_get_the_sign_in_and_no_redirect_is_followed() {
         .await;
     assert_eq!(fixture.named().await, [&*on_files, "/assets/moved.js"]);
     let says = fixture.says().await;
-    assert_eq!(says, "1 script read, 1 endpoint more. 1 of 2 did not come");
+    assert_eq!(says, "1 script read, 1 endpoint more. 1 of 2 did not come.");
     let seen = fixture.seen();
     assert_eq!(
         fixture.lines(),
@@ -411,7 +411,7 @@ async fn it_ends_when_the_server_has_enough_or_has_no_scripts() {
         (Shop::StartPage, "These names lead to no scripts.", 5),
         (
             Shop::Busy,
-            "1 script read, 1 endpoint more. Stopped at 429",
+            "1 script read, 1 endpoint more. Stopped at 429.",
             2,
         ),
     ] {
@@ -427,7 +427,7 @@ async fn it_ends_when_the_server_has_enough_or_has_no_scripts() {
     let fixture = Fixture::start().await;
     fixture.capture_names(&names[..2]).await;
     fixture.shop_is(Shop::Gone);
-    assert_eq!(fixture.says().await, "2 of 2 did not come");
+    assert_eq!(fixture.says().await, "2 of 2 did not come.");
     assert!(fixture.named().await.is_empty());
     let nothing = fixture.get(None).await.unwrap_err();
     assert_eq!(nothing, "No script is named that HTTP does not have.");
@@ -490,7 +490,7 @@ async fn a_stop_ends_it_and_what_came_is_told() {
     let (got, status) = tokio::join!(gets.send(), stops);
     assert_eq!(status, 200);
     let got: Value = got.unwrap().json().await.unwrap();
-    let says = "1 script read, 1 endpoint more. Stopped after 1 request";
+    let says = "1 script read, 1 endpoint more. Stopped after 1 request.";
     assert_eq!((&got["says"], &got["sent"]), (&json!(says), &json!(1)));
     assert_eq!(fixture.lines(), ["GET /assets/1.js"]);
     assert_eq!(fixture.named().await.len(), 2);
@@ -599,7 +599,7 @@ async fn the_agent_gets_them_after_one_card() {
         (title, detail)
     };
     let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
-    assert_eq!(got.unwrap()["says"], "2 scripts read, 2 endpoints more");
+    assert_eq!(got.unwrap()["says"], "2 scripts read, 2 endpoints more.");
     assert_eq!(title, format!("Get 2 scripts from {}?", fixture.shop));
     let whom = "Signed in as the captured requests were, but not at another origin";
     assert_eq!(
@@ -645,7 +645,7 @@ async fn the_maps_come_with_the_scripts_and_are_no_sign_of_the_app() {
     assert_eq!(fixture.missing("maps").await, ["/maps/index.js.map?v=2"]);
 
     let says = fixture.says().await;
-    assert_eq!(says, "1 script read, 1 endpoint more. 1 source map read");
+    assert_eq!(says, "1 script read, 1 endpoint more. 1 source map read.");
     let lines = ["GET /assets/admin.js", "GET /maps/index.js.map?v=2"];
     assert_eq!(fixture.lines(), lines);
     let page = format!("http://{}/account/orders", fixture.shop);
@@ -658,15 +658,15 @@ async fn the_maps_come_with_the_scripts_and_are_no_sign_of_the_app() {
     assert_eq!(list["scripts"], Value::Null);
     assert_eq!(list["maps"][0]["guessed"], true);
     assert_eq!(fixture.missing("maps").await, ["/assets/admin.js.map"]);
-    assert_eq!(fixture.says().await, "1 source map read");
+    assert_eq!(fixture.says().await, "1 source map read.");
 
     // One was there, so the folder goes on. This one has none.
     fixture.capture_with(text, names).await;
     let later = r#"import("./later.js")"#;
     fixture.capture_with(&format!("{text}{later}"), names).await;
-    assert_eq!(fixture.says().await, "1 script read, 1 endpoint more");
+    assert_eq!(fixture.says().await, "1 script read, 1 endpoint more.");
     assert_eq!(fixture.missing("maps").await, ["/assets/later.js.map"]);
-    assert_eq!(fixture.says().await, "No source maps are there");
+    assert_eq!(fixture.says().await, "No source maps are there.");
     let nothing = fixture.get(None).await.unwrap_err();
     assert_eq!(nothing, "No script is named that HTTP does not have.");
 
@@ -705,7 +705,7 @@ async fn a_map_is_kept_whole_where_another_answer_is_cut() {
     fixture
         .capture_with("a()", "\n//# sourceMappingURL=index.js.map")
         .await;
-    assert_eq!(fixture.says().await, "1 source map read");
+    assert_eq!(fixture.says().await, "1 source map read.");
     let session = fixture.state.session().await;
     session.persist().await.unwrap();
     let loaded = fixture.state.sessions.load_context(session.id()).unwrap();
@@ -739,7 +739,7 @@ async fn an_origin_without_maps_is_left_alone() {
         assert!(fixture.says().await.starts_with("7 scripts read"));
         assert_eq!(fixture.missing("maps").await.len(), 7);
         fixture.toy.seen.lock().unwrap().clear();
-        assert_eq!(fixture.says().await, "No source maps are there");
+        assert_eq!(fixture.says().await, "No source maps are there.");
         assert_eq!(fixture.lines().len(), 5);
         assert!(fixture.missing("maps").await.is_empty());
     }
@@ -757,7 +757,7 @@ async fn the_card_says_how_many_are_maps() {
         (title, detail)
     };
     let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
-    let says = "1 script read, 1 endpoint more. No source maps are there";
+    let says = "1 script read, 1 endpoint more. No source maps are there.";
     assert_eq!(got.unwrap()["says"], says);
     let what = "1 script and 1 source map";
     assert_eq!(title, format!("Get {what} from {}?", fixture.shop));

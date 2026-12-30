@@ -373,8 +373,10 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>, cu
     let name = regex(
         &NAME,
         // Next.js has the whole name of some, one after the other, in front.
+        // The boundary is of ASCII alone: with one of Unicode the regex crate goes on
+        // ten times as slow from the first letter that is not, in the whole script.
         &format!(
-            r"(?<of>{WORD})(?:\.p\s*\+\s*|\.u\s*=\s*(?:function\s*\(\s*{WORD}\s*\)|\(?\s*{WORD}\s*\)?\s*=>)\s*(?:\{{\s*(?://[^\n]*\s*)*return\b)?\s*(?<whole>(?:{WORD}\s*===\s*{WORD}\s*\?\s*{TEXT}\s*:\s*)*))(?<name>(?:{part}\s*\+\s*)+{TEXT})\s*(?<more>\+?)"
+            r"(?<of>{WORD})(?:\.p\s*\+\s*|\.u\s*=\s*(?:function\s*\(\s*{WORD}\s*\)|\(?\s*{WORD}\s*\)?\s*=>)\s*(?:\{{\s*(?://[^\n]*\s*)*return(?-u:\b))?\s*(?<whole>(?:{WORD}\s*===\s*{WORD}\s*\?\s*{TEXT}\s*:\s*)*))(?<name>(?:{part}\s*\+\s*)+{TEXT})\s*(?<more>\+?)"
         ),
     );
     let part = regex(
@@ -729,7 +731,9 @@ struct Missed {
 
 impl Missed {
     fn why(&self) -> String {
-        let why = self.why.as_ref().map(|why| format!(": {why}"));
+        // It can be a sentence of its own, and stands in one.
+        let why = self.why.as_ref();
+        let why = why.map(|why| format!(": {}", why.trim_end_matches('.')));
         why.unwrap_or_default()
     }
 }
@@ -774,7 +778,10 @@ impl Came {
         }
         let stopped = self.stopped.as_ref();
         says.extend(stopped.map(|when| format!("Stopped {when}")));
-        says.join(". ")
+        says.iter()
+            .map(|it| format!("{it}."))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -1118,6 +1125,13 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
                 "/shop/js/admin-overview.d84819f0.js /shop/js/127.978d0861.js /shop/js/billing.f9ed709f.js",
             ),
             (
+                "behind and before letters that are not ASCII",
+                PACK,
+                r#"t("Lädt …");n.u=function(e){// é
+return"js/"+{36:"d84819f0"}[e]+".js"};n.p="/shop/";t("é")"#,
+                "/shop/js/d84819f0.js",
+            ),
+            (
                 "its number as the minifier writes it, below the page",
                 PACK,
                 r#"n.u=e=>"static/js/"+e+"."+{1e3:"4c1f",12:"9d0c"}[e]+".chunk.js",n.g=1,n.p="""#,
@@ -1392,7 +1406,7 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             .collect();
         let getting = session.scripts_left.begin().unwrap();
         let came = get(&state, &session, &maps, &getting, || true).await;
-        assert_eq!(came.says(), "1 of 3 source maps read. Stopped at 1 MB");
+        assert_eq!(came.says(), "1 of 3 source maps read. Stopped at 1 MB.");
         shop.abort();
         let _ = std::fs::remove_dir_all(dir);
     }

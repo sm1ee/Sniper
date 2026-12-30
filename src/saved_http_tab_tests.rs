@@ -349,6 +349,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         check: None,
         hidden: false,
         also_at: Vec::new(),
+        digest: String::new(),
     };
     let finding_id = finding.id;
     session.scanner.push(finding).await;

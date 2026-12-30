@@ -34,7 +34,7 @@ pub const KINDS: [&str; 15] = [
     "saml",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AuthSignal {
     pub kind: &'static str,
     /// The header, cookie or parameter name, or the scheme, for the kinds

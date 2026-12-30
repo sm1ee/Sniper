@@ -121,7 +121,7 @@ test('clean cached snapshots preserve DOM, selection, scroll and filters while c
   assert.equal(f.state.snapshot, before); assert.equal(f.els.canvas.styleWrites, draws); assert.equal(f.els.canvas.replacements, replacements);
   assert.equal(f.state.query, 'app'); assert.equal(f.state.endpointMethod, 'GET'); assert.equal(f.state.endpointPath, 'items');
   assert.equal(f.els.viewport.scrollLeft, 45); assert.equal(f.els.viewport.scrollTop, 67); assert.equal(f.els.catalog.scrollTop, 123);
-  assert.match(f.els.status.textContent, /Incomplete: origin_limit/);
+  assert.match(f.els.status.textContent, /Incomplete: origin limit/);
   // Public projection completeness neither stops nor forces enrichment reads.
   await f.advance(5000); assert.equal(fresh(f.maps().at(-1)), null);
   await f.finish(snapshot('enriched', 5, { complete: true, enriched: true }));
@@ -179,7 +179,7 @@ for (const boundary of ['document', 'page', 'tool', 'view', 'destroy']) test(`${
 test('replacing a destroyed controller on the same elements leaves only the new handlers/timer', async () => {
   const f = fixture(); await f.load(); f.controller.destroy();
   const next = f.context.SniperServiceMap.createController(f.options); next.setVisible(true);
-  assert.equal(f.doc.listenerCount(), 1); assert.equal(f.context.listenerCount(), 2); assert.equal(f.timers.size, 1);
+  assert.equal(f.doc.listenerCount(), 1); assert.equal(f.context.listenerCount(), 4); assert.equal(f.timers.size, 1);
   f.els.scope.dispatch('click'); assert.equal(f.maps().length, 2); assert.equal(next.getState().scopeOnly, true); assert.equal(f.state.scopeOnly, false);
   next.destroy(); assert.equal(f.timers.size, 0); assert.equal(f.doc.listenerCount(), 0);
 });

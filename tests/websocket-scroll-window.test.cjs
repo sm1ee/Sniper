@@ -28,7 +28,7 @@ function createFixture(kind, { headerHeight = 27, leadingHeight = 0, rowCount = 
   const render = () => kind === "sessions"
     ? context.websocketRenderedSessionWindow(rows)
     : context.websocketRenderedFrameWindow(rows, { leadingHeight });
-  return { shell, bottom, render };
+  return { shell, bottom, render, context, rows };
 }
 
 for (const kind of ["sessions", "frames"]) {
@@ -64,6 +64,16 @@ for (const kind of ["sessions", "frames"]) {
     assert.equal(result.endIdx, 5);
   });
 }
+
+// "Load older frames" is a button in the first row, and drawing that again took
+// the list to its top in WebKit.
+test("a list of frames that is drawn whole says where it was", () => {
+  const { shell, context, rows } = createFixture("frames", { rowCount: 1000, scrollTop: 1500 });
+  assert.equal(context.websocketRenderedFrameWindow(rows, { scrollTop: 1500 }).scrollTop, 1500);
+  assert.equal(shell.scrollTop, 1500);
+  const draw = appSource.match(/^function renderWebsocketFrameTable[^]*?^}/m)[0];
+  assert.match(draw, /innerHTML = [^]*Number\.isFinite\(frameWindow\.scrollTop\)[^]*frameShell\.scrollTop = frameWindow\.scrollTop;/);
+});
 
 test("frame scrolling includes both the header and the older-frame notice", () => {
   const { shell, bottom, render } = createFixture("frames", { headerHeight: 38, leadingHeight: 27 });

@@ -14,7 +14,9 @@ use std::{
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedRwLockWriteGuard, RwLock};
+use tokio::sync::{
+    broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedRwLockWriteGuard, RwLock, RwLockReadGuard,
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -25,6 +27,7 @@ use crate::model::{
     compact_annotation_client_versions_for_insert, MessageRecord, TrafficKind, TransactionRecord,
     TransactionSummary,
 };
+use crate::service_map_parts::{MapParts, RowNumbers};
 use crate::unread::{UnreadHosts, UnreadIndex};
 
 #[derive(Clone, Debug, Default)]
@@ -132,21 +135,21 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
     }
     if filters
         .status
-        .is_some_and(|status| !(100..=599).contains(&status))
+        .is_some_and(|status| !(100..=999).contains(&status))
     {
-        return Err("status must be between 100 and 599".to_string());
+        return Err("status must be between 100 and 999".to_string());
     }
     if let Some(range) = filters.status_range.as_deref() {
         let valid = match parse_status_range(range) {
             Some(StatusPredicate::Class(_)) => true,
             Some(StatusPredicate::Range(lo, hi)) => {
-                (100..=599).contains(&lo) && (100..=599).contains(&hi)
+                (100..=999).contains(&lo) && (100..=999).contains(&hi)
             }
             _ => false,
         };
         if !valid {
             return Err(
-                "status_range must be a class such as 4xx or an ordered range within 100-599"
+                "status_range must be a class such as 4xx or an ordered range within 100-999"
                     .to_string(),
             );
         }
@@ -286,9 +289,13 @@ pub struct TransactionStore {
     // Saved-data cursors expire when the underlying store is reconstructed.
     saved_cursor_generation: Uuid,
     inner: Arc<RwLock<StoreInner>>,
-    /// Inserts share it until the journal has their row, so that those that come
-    /// together are written together. Whatever else changes the store has it alone.
+    /// Inserts and updates share it until the journal has their row, so that those
+    /// that come together are written together. Whatever else changes the store has
+    /// it alone.
     insert_lock: Arc<RwLock<()>>,
+    /// An update holds the one that its ID names. Those of one row go one after the
+    /// other, as each reads the row first, and no more than these are in memory.
+    updates: [AsyncMutex<()>; 16],
     /// Held while a row gets its number and its place in the journal. It is what
     /// the next row waits for, as memory has them in the same order.
     last_insert: AsyncMutex<Option<Listed>>,
@@ -316,6 +323,8 @@ pub struct TransactionStore {
     read_only_bodies: bool,
     /// Libraries read from retained scripts and pages; see `LibraryCaches`.
     library_versions: Mutex<LibraryCaches>,
+    /// What the rows give the map, taken once.
+    map_parts: Mutex<MapParts>,
     /// The last whole-history map, serialized; see `cached_service_map`.
     service_map_result: Mutex<Option<CachedServiceMap>>,
     /// What the last site map was built from, and the tag of its bytes.
@@ -323,6 +332,9 @@ pub struct TransactionStore {
     max_entries: Option<usize>,
     next_sequence: AtomicU64,
     next_event_sequence: AtomicU64,
+    /// Held while an event gets its number and goes out: whoever follows them
+    /// skips one with a lower number than the last.
+    event_order: Mutex<()>,
     /// See `client_answers`.
     client_answers: AtomicU64,
     #[cfg(test)]
@@ -383,11 +395,15 @@ impl IntoIterator for TransactionPersistenceSnapshot {
     }
 }
 
+/// Puts what has come so far of an open answer into a copy of its row.
+type SoFar = Arc<dyn Fn(&mut TransactionRecord) + Send + Sync>;
+
 /// Metadata-only ownership of provisional records. The synchronous mutex is
 /// never held across an await, filesystem operation, or callback.
 #[derive(Default)]
 struct InProgressTransactions {
     leases: Mutex<HashMap<Uuid, HashSet<Uuid>>>,
+    so_far: Mutex<HashMap<Uuid, SoFar>>,
     notify: Arc<Notify>,
 }
 
@@ -407,6 +423,11 @@ impl InProgressTransactions {
         }
     }
 
+    fn so_far(&self, id: &Uuid) -> Option<SoFar> {
+        let so_far = self.so_far.lock().unwrap_or_else(|it| it.into_inner());
+        so_far.get(id).cloned()
+    }
+
     fn release(&self, id: Uuid, token: Uuid) {
         let mut leases = self
             .leases
@@ -420,6 +441,9 @@ impl InProgressTransactions {
         }
         drop(leases);
         if remove {
+            let mut so_far = self.so_far.lock().unwrap_or_else(|it| it.into_inner());
+            so_far.remove(&id);
+            drop(so_far);
             self.notify.notify_one();
         }
     }
@@ -455,6 +479,20 @@ pub struct InProgressTransactionGuard {
     registry: Arc<InProgressTransactions>,
     id: Uuid,
     token: Uuid,
+}
+
+impl InProgressTransactionGuard {
+    /// Whoever opens the row gets `so_far` of its answer until this guard is
+    /// dropped. The row in memory, and with it all that is saved, stays as it is.
+    pub(crate) fn show_so_far(
+        &self,
+        so_far: impl Fn(&mut TransactionRecord) + Send + Sync + 'static,
+    ) {
+        let mut all = (self.registry.so_far)
+            .lock()
+            .unwrap_or_else(|it| it.into_inner());
+        all.insert(self.id, Arc::new(so_far));
+    }
 }
 
 impl Drop for InProgressTransactionGuard {
@@ -1113,9 +1151,19 @@ struct LibraryBudget {
     waiting: usize,
 }
 
-/// Below this many pending bodies one thread reads them faster than starting
-/// the others.
-const PARALLEL_LIBRARY_READS_MIN: usize = 64;
+/// Below this many bodies one thread reads them faster than starting the others.
+const PARALLEL_BODY_READS_MIN: usize = 64;
+
+fn threads_for_bodies(bodies: usize) -> usize {
+    if bodies < PARALLEL_BODY_READS_MIN {
+        return 1;
+    }
+    // As `visit_records`: the proxy and the window go on.
+    thread::available_parallelism().map_or(2, |all| (all.get() / 2).clamp(2, 4))
+}
+
+/// Reads a record with its bodies: None for one that is gone or cannot be read.
+pub(crate) type ReadBodies<'a> = &'a mut dyn FnMut() -> Option<TransactionRecord>;
 
 /// Below this many records one thread builds their summaries faster than
 /// starting the others.
@@ -1142,14 +1190,14 @@ fn summarize_records(entries: &[Arc<TransactionRecord>]) -> Vec<CachedSummary> {
             .chunks(entries.len().div_ceil(threads))
             .map(|chunk| scope.spawn(move || summarize(chunk)))
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
+        // `collect` would double the list as it comes, and could keep room for almost
+        // as many rows again. This has some for the next ones.
+        let mut all = Vec::with_capacity(entries.len() + entries.len() / 8);
+        for handle in handles {
+            let some = handle.join();
+            all.extend(some.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        all
     })
 }
 
@@ -1159,22 +1207,26 @@ fn summarize_records(entries: &[Arc<TransactionRecord>]) -> Vec<CachedSummary> {
 fn library_lookup(
     inner: &StoreInner,
     caches: &mut LibraryCaches,
-    row: &crate::service_map::ServiceMapRow,
+    index: usize,
+    body_kind: crate::service_map_libraries::Kind,
+    origin: &str,
+    (session_id, generation): (Uuid, Uuid),
     budget: &mut LibraryBudget,
 ) -> Option<Result<Vec<crate::service_map_libraries::Detection>, PendingLibrary>> {
     use crate::{
         service_map::EvidenceKey,
         service_map_body::BodySource,
-        service_map_libraries::{kind, MAX_BYTES_PER_MAP, MAX_ROW_BYTES},
+        service_map_libraries::{MAX_BYTES_PER_MAP, MAX_ROW_BYTES},
     };
-    let body_kind = kind(row)?;
-    let key = EvidenceKey::parse(&row.evidence_id)?;
-    let row_key = (key.record_id, key.revision);
+    let record = &inner.entries[index];
+    let revision = inner.body_generations[index];
+    let row_key = (record.id, revision);
     if let Some(found) = caches.rows.get(&row_key) {
         return Some(Ok(found.clone()));
     }
-    let index = service_map_body_row_index(inner, &key).ok()?;
-    let record = &inner.entries[index];
+    if inner.unresolved_body_generations.contains(&revision) {
+        return None;
+    }
     let response = record.response.as_ref()?;
     if !BodySource::text_record_is_readable(record) {
         caches.rows.insert(row_key, Vec::new());
@@ -1216,9 +1268,15 @@ fn library_lookup(
         }
     };
     Some(Err(PendingLibrary {
-        key,
+        key: EvidenceKey {
+            session_id,
+            generation,
+            sequence: record.sequence,
+            revision,
+            record_id: record.id,
+        },
         kind: body_kind,
-        url: format!("{}{}", row.origin, record.path),
+        url: format!("{origin}{}", record.path),
         source,
     }))
 }
@@ -1313,7 +1371,7 @@ enum LibrarySource {
     Retained(crate::session::BodyLocator, Uuid),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CachedSummary {
     summary: TransactionSummary,
     method_upper: String,
@@ -1327,6 +1385,8 @@ struct CachedSummary {
     quick_haystack: String,
     advanced_haystack: String,
     advanced_haystack_lower: String,
+    /// See `MapParts`: anew with each change of the row, as the summary is.
+    map_numbers: RowNumbers,
 }
 
 impl CachedSummary {
@@ -1400,6 +1460,7 @@ impl CachedSummary {
             quick_haystack,
             advanced_haystack,
             advanced_haystack_lower,
+            map_numbers: RowNumbers::default(),
         }
     }
 
@@ -1509,7 +1570,7 @@ impl StoreInner {
         }
     }
 
-    fn push(&mut self, record: TransactionRecord, summary: TransactionSummary) {
+    fn push(&mut self, record: TransactionRecord, summary: CachedSummary) {
         self.unread.note(&record);
         let Some(logical) = self.head_offset.checked_add(self.entries.len()) else {
             self.rebase_indices();
@@ -1518,7 +1579,7 @@ impl StoreInner {
             self.locators.remove(&record.id);
             self.body_generations.push_back(Uuid::new_v4());
             self.entries.push_back(Arc::new(record));
-            self.summaries.push_back(CachedSummary::new(summary));
+            self.summaries.push_back(summary);
             return;
         };
         self.by_id.insert(record.id, logical);
@@ -1526,7 +1587,7 @@ impl StoreInner {
         self.locators.remove(&record.id);
         self.body_generations.push_back(Uuid::new_v4());
         self.entries.push_back(Arc::new(record));
-        self.summaries.push_back(CachedSummary::new(summary));
+        self.summaries.push_back(summary);
     }
 
     fn trim_to_max_entries(&mut self, max_entries: usize) -> bool {
@@ -1614,6 +1675,7 @@ impl TransactionStore {
             saved_cursor_generation: Uuid::new_v4(),
             inner: Arc::new(RwLock::new(inner)),
             insert_lock: Arc::new(RwLock::new(())),
+            updates: Default::default(),
             last_insert: AsyncMutex::new(None),
             events,
             retention_events,
@@ -1631,6 +1693,7 @@ impl TransactionStore {
             storage_dir: None,
             read_only_bodies: false,
             library_versions: Mutex::new(LibraryCaches::default()),
+            map_parts: Default::default(),
             service_map_result: Mutex::new(None),
             site_map_tag: Mutex::new(None),
             max_entries,
@@ -1638,6 +1701,7 @@ impl TransactionStore {
             next_event_sequence: AtomicU64::new(
                 max_seq.max(latest_event_sequence).saturating_add(1),
             ),
+            event_order: Mutex::new(()),
             client_answers: AtomicU64::new(0),
             #[cfg(test)]
             before_transaction_event_hook: Mutex::new(None),
@@ -1776,6 +1840,10 @@ impl TransactionStore {
             listed: Some(listed),
         };
         drop(last);
+        // Before its turn: the rows behind it, and whoever reads the list, wait
+        // for what is left.
+        let summary = record.summary();
+        let cached = CachedSummary::new(summary.clone());
         let journal_fallback_required = match written {
             Some(written) => {
                 let written = written.await;
@@ -1790,7 +1858,6 @@ impl TransactionStore {
             None => true,
         };
         row.its_turn().await;
-        let summary = record.summary();
         let mut inner = self.inner.write().await;
         if let Some(index) = inner.index_of(&record.id) {
             inner.service_map_metadata_epoch = Uuid::new_v4();
@@ -1799,7 +1866,10 @@ impl TransactionStore {
             if inner.locators.contains_key(&record.id) {
                 match rehydrate_checked(&inner.entries[index], &inner, self.storage_dir.as_deref())
                 {
-                    Ok(full) => inner.entries[index] = Arc::new(full),
+                    Ok(full) => {
+                        inner.entries[index] = Arc::new(full);
+                        inner.summaries[index].map_numbers = RowNumbers::default();
+                    }
                     Err(error) => {
                         let generation = inner.body_generations[index];
                         inner.unresolved_body_generations.insert(generation);
@@ -1814,7 +1884,7 @@ impl TransactionStore {
                 .insert(record.id, self.latest_event_sequence());
         }
         let is_client_answer = is_answer_to_a_client(&record);
-        inner.push(record, summary.clone());
+        inner.push(record, cached);
         self.count_client_answer(is_client_answer);
         let mut retention_trimmed = false;
         if let Some(max_entries) = self.max_entries {
@@ -2305,7 +2375,22 @@ impl TransactionStore {
         let mut budget = LibraryBudget::default();
         let mut pending = Vec::new();
         for (row_index, row) in snapshot.rows.iter_mut().enumerate() {
-            match library_lookup(inner, &mut caches, row, &mut budget) {
+            let found = (|| {
+                let kind = crate::service_map_libraries::kind(row)?;
+                let key = crate::service_map::EvidenceKey::parse(&row.evidence_id)?;
+                let index = service_map_row_index(inner, &key).ok()?;
+                let of = (key.session_id, key.generation);
+                library_lookup(
+                    inner,
+                    &mut caches,
+                    index,
+                    kind,
+                    &row.origin,
+                    of,
+                    &mut budget,
+                )
+            })();
+            match found {
                 Some(Ok(found)) => merge_libraries(&mut row.libraries, found),
                 Some(Err(item)) => pending.push((row_index, item)),
                 None => {}
@@ -2342,12 +2427,7 @@ impl TransactionStore {
         if items.is_empty() {
             return read;
         }
-        // As `visit_records`: the proxy and the window go on.
-        let threads = if items.len() < PARALLEL_LIBRARY_READS_MIN {
-            1
-        } else {
-            thread::available_parallelism().map_or(2, |all| (all.get() / 2).clamp(2, 4))
-        };
+        let threads = threads_for_bodies(items.len());
         let started = std::time::Instant::now();
         let items = Mutex::new(items.into_iter().enumerate());
         let work = || {
@@ -2436,6 +2516,12 @@ impl TransactionStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn map_parts(&self) -> std::sync::MutexGuard<'_, MapParts> {
+        self.map_parts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn transactions_file(&self) -> Option<fs::File> {
         self.storage_dir
             .as_ref()
@@ -2453,8 +2539,9 @@ impl TransactionStore {
         origin_filter: Option<&String>,
         filters: &ListFilters,
         advanced_matcher: Option<&AdvancedSearchMatcher>,
+        catalog: crate::service_map_technology::CatalogVersion,
     ) -> Result<HashSet<String>, ServiceMapStreamError> {
-        use crate::service_map::{request_target, MAX_ORIGINS};
+        use crate::service_map::MAX_ORIGINS;
         let mut origins = HashSet::new();
         let mut read = VecDeque::new();
         while next > 0 {
@@ -2464,6 +2551,7 @@ impl TransactionStore {
                     .ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
             }
+            let mut parts = self.map_parts();
             let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
@@ -2487,9 +2575,14 @@ impl TransactionStore {
                 {
                     continue;
                 }
-                // These are the same admission checks as row projection and
-                // MapBuilder, without headers, body copies or derived clues.
-                let Some((target, _)) = request_target(record) else {
+                // These are the same admission checks as those of the read below
+                // and MapBuilder.
+                let Some(row) = parts.of(
+                    record,
+                    &inner.summaries[index].map_numbers,
+                    inner.entries.len(),
+                    catalog,
+                ) else {
                     continue;
                 };
                 if !scope
@@ -2498,11 +2591,13 @@ impl TransactionStore {
                 {
                     continue;
                 }
-                let origin = target.origin().ascii_serialization();
-                if origin_filter.is_some_and(|only| only != &origin) {
+                let origin = &row.sent.origin;
+                if origin_filter.is_some_and(|only| only != origin) {
                     continue;
                 }
-                origins.insert(origin);
+                if !origins.contains(origin) {
+                    origins.insert(origin.clone());
+                }
                 if origins.len() == MAX_ORIGINS {
                     return Ok(origins);
                 }
@@ -2534,8 +2629,7 @@ impl TransactionStore {
         read_for: std::time::Duration,
     ) -> Result<(crate::service_map::ServiceMap, usize), ServiceMapStreamError> {
         use crate::service_map::{
-            evidence_id, library_page, project_record, project_record_for_catalog, BoundedScope,
-            MapBuilder, MetadataSnapshot,
+            evidence_id, library_page, BoundedScope, MapBuilder, MetadataSnapshot, RowAt,
         };
         let mut scope = BoundedScope::new(include, exclude)
             .map_err(|_| ServiceMapStreamError::ScopeWorkLimit)?;
@@ -2578,6 +2672,7 @@ impl TransactionStore {
                     only.as_ref(),
                     filters,
                     advanced_matcher.as_ref(),
+                    catalog,
                 )
             })
             .transpose()?;
@@ -2600,6 +2695,8 @@ impl TransactionStore {
                     meta.retained_rows = next;
                 }
             }
+            let mut parts = self.map_parts();
+            parts.trim(inner.entries.len());
             let mut caches = self.library_caches();
             caches.trim(inner.entries.len());
             let mut scope_memo = ScopeMemo::of(filters);
@@ -2619,14 +2716,15 @@ impl TransactionStore {
                     meta.non_http_rows += 1;
                     continue;
                 }
-                note_favicon(&mut meta.favicons, record, || {
+                let evidence = || {
                     evidence_id(
                         session_id,
                         self.saved_cursor_generation,
                         inner.body_generations[index],
                         record,
                     )
-                });
+                };
+                note_favicon(&mut meta.favicons, record, evidence);
                 if !matches_filters(
                     &inner.summaries[index],
                     record,
@@ -2645,70 +2743,68 @@ impl TransactionStore {
                     meta.filtered_rows += 1;
                     continue;
                 }
-                let id = evidence_id(
-                    session_id,
-                    self.saved_cursor_generation,
-                    inner.body_generations[index],
+                let Some(row) = parts.of(
                     record,
-                );
-                let row = match catalog {
-                    crate::service_map_technology::CatalogVersion::V1 => project_record(record, id),
-                    crate::service_map_technology::CatalogVersion::V2 => {
-                        project_record_for_catalog(record, id, catalog)
-                    }
-                };
-                let Some(mut row) = row else {
+                    &inner.summaries[index].map_numbers,
+                    inner.entries.len(),
+                    catalog,
+                ) else {
                     meta.omitted_rows += 1;
                     meta.stopped_by
                         .insert("unsupported_or_oversized_metadata".into());
                     continue;
                 };
+                let origin = &row.sent.origin;
                 let in_scope = scope
-                    .contains(&row.scope_host)
+                    .contains(&row.sent.scope_host)
                     .map_err(|_| ServiceMapStreamError::ScopeWorkLimit)?;
                 // Charge only for included origins or assets their pages took
                 // from elsewhere. Excluded pages cannot use a read that would
                 // then be discarded, starving older included pages forever.
                 let page = library_page(&row);
-                let wanted = builder.wants_page(page.as_ref())
-                    && scoped_origins.as_ref().is_none_or(|origins| {
-                        page.as_ref().is_some_and(|page| origins.contains(page))
-                    });
-                let included = (!in_scope_only || in_scope)
-                    && only.as_ref().is_none_or(|origin| *origin == row.origin)
+                let wanted = builder.wants_page(page)
                     && scoped_origins
                         .as_ref()
-                        .is_none_or(|origins| origins.contains(&row.origin));
-                let lookup = if included || wanted {
-                    library_lookup(&inner, &mut caches, &row, &mut budget)
-                } else {
-                    None
+                        .is_none_or(|origins| page.is_some_and(|page| origins.contains(page)));
+                let included = (!in_scope_only || in_scope)
+                    && only.as_ref().is_none_or(|only| only == origin)
+                    && scoped_origins
+                        .as_ref()
+                        .is_none_or(|origins| origins.contains(origin));
+                let lookup = (row.answered.body_kind)
+                    .filter(|_| included || wanted)
+                    .and_then(|kind| {
+                        let of = (session_id, self.saved_cursor_generation);
+                        library_lookup(&inner, &mut caches, index, kind, origin, of, &mut budget)
+                    });
+                let at = RowAt {
+                    path: record.path.split(['?', '#']).next().unwrap_or(""),
+                    started_at: record.started_at,
+                    evidence: &evidence,
                 };
-                let waiting = match lookup {
-                    Some(Ok(found)) => {
-                        merge_libraries(&mut row.libraries, found);
-                        None
+                let named = &row.answered.libraries;
+                match lookup {
+                    // Its technologies wait for the body, which can name a version.
+                    Some(Err(item)) => {
+                        if builder.add(&row, at, &[], in_scope) || wanted {
+                            let page = page.cloned();
+                            pending.push((item, (page, origin.clone(), evidence(), named.clone())));
+                        }
                     }
-                    Some(Err(item)) => Some((
-                        item,
-                        page,
-                        row.origin.clone(),
-                        row.evidence_id.clone(),
-                        std::mem::take(&mut row.libraries),
-                    )),
-                    None => None,
-                };
-                if builder.add(row, in_scope) || wanted {
-                    pending.extend(waiting);
+                    Some(Ok(more)) if !more.is_empty() => {
+                        let mut named = named.clone();
+                        merge_libraries(&mut named, more);
+                        builder.add(&row, at, &named, in_scope);
+                    }
+                    _ => {
+                        builder.add(&row, at, named, in_scope);
+                    }
                 }
             }
             note_folded(&mut read, &inner, from..next);
             next = from;
         }
-        let (items, rows): (Vec<_>, Vec<_>) = pending
-            .into_iter()
-            .map(|(item, page, origin, evidence, found)| (item, (page, origin, evidence, found)))
-            .unzip();
+        let (items, rows): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
         for ((page, origin, evidence, mut found), more) in
             rows.into_iter().zip(self.read_libraries(items, read_for))
         {
@@ -4045,13 +4141,17 @@ impl TransactionStore {
         self.inner.blocking_read().index_of(&id).is_some()
     }
 
-    /// The pages that the path of this record answered with before it, newest
-    /// first. Blocks.
+    /// The pages that the path of this record answered with before it and that `is_one`
+    /// takes, newest first. Blocks.
     pub(crate) fn earlier_pages(
         &self,
         record: &TransactionRecord,
         limit: usize,
+        is_one: impl Fn(&TransactionRecord) -> bool,
     ) -> Vec<TransactionRecord> {
+        /// Their bodies are on disk, and whoever writes a row waits meanwhile. A check sends
+        /// up to 200 of them to one path.
+        const MOST_READ: usize = 500;
         let (path, _) = path_and_query(&record.path);
         let origin = format!("{}://{}", record.scheme, record.host);
         let Some(origin) = crate::service_map::canonical_origin(&origin) else {
@@ -4069,9 +4169,34 @@ impl TransactionStore {
                     .and_then(|it| it.content_type.as_deref());
                 kind.is_some_and(|kind| kind.to_ascii_lowercase().contains("html"))
             })
-            .take(limit)
+            .take(MOST_READ)
             .map(|earlier| self.rehydrate(earlier, &inner))
+            .filter(|earlier| is_one(earlier))
+            .take(limit)
             .collect()
+    }
+
+    /// The rows of the last `back` before this one that `may_be` takes, newest first,
+    /// without the bodies that are on disk: `whole` reads those. Blocks.
+    pub(crate) fn earlier(
+        &self,
+        record: &TransactionRecord,
+        back: usize,
+        limit: usize,
+        may_be: impl Fn(&TransactionRecord) -> bool,
+    ) -> Vec<Arc<TransactionRecord>> {
+        let inner = self.inner.blocking_read();
+        let before = inner.index_of(&record.id).unwrap_or(0);
+        (inner.entries.iter().take(before).rev().take(back))
+            .filter(|earlier| may_be(earlier))
+            .take(limit)
+            .cloned()
+            .collect()
+    }
+
+    /// A row of `earlier` with its bodies. Blocks.
+    pub(crate) fn whole(&self, record: &TransactionRecord) -> Arc<TransactionRecord> {
+        Arc::new(self.rehydrate(record, &self.inner.blocking_read()))
     }
 
     pub async fn count_held(&self, ids: &[Uuid]) -> usize {
@@ -4082,10 +4207,29 @@ impl TransactionStore {
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
         let inner = self.inner.read().await;
         let index = inner.index_of(&id)?;
+        self.opened(inner, index)
+    }
+
+    /// A row for who opens it: with the bodies that are on disk, and with what
+    /// has come so far of an answer that is still open.
+    fn opened(
+        &self,
+        inner: RwLockReadGuard<'_, StoreInner>,
+        index: usize,
+    ) -> Option<TransactionRecord> {
         let record = inner.entries.get(index)?;
-        // This is the one caller that needs the body text, so it is where a record
-        // whose bodies live on disk gets them back.
-        Some(self.rehydrate(record, &inner))
+        // Asked while the row cannot be filled in: one that says it is open has
+        // its bytes here still.
+        let is_open = |note: &String| note == crate::session::STREAMING_NOTE;
+        let so_far = (record.notes.iter().any(is_open))
+            .then(|| self.in_progress.so_far(&record.id))
+            .flatten();
+        let mut record = self.rehydrate(record, &inner);
+        drop(inner);
+        if let Some(so_far) = so_far {
+            so_far(&mut record);
+        }
+        Some(record)
     }
 
     /// The record with its bodies, without a copy of those that are in memory.
@@ -4124,8 +4268,8 @@ impl TransactionStore {
         let index = inner
             .entries
             .partition_point(|record| record.sequence < sequence);
-        let record = inner.entries.get(index)?;
-        (record.sequence == sequence).then(|| self.rehydrate(record, &inner))
+        (inner.entries.get(index)?.sequence == sequence).then_some(())?;
+        self.opened(inner, index)
     }
 
     /// The newest record that `is` it, without its bodies.
@@ -4229,43 +4373,74 @@ impl TransactionStore {
         accumulator: T,
         visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
     ) -> Option<(T, usize)> {
-        self.visit_with_bodies(ids, accumulator, move |accumulator, _, _, read| {
-            if let Some(record) = read() {
-                visit(accumulator, &record);
-            }
-        })
+        let ahead = |_, _, _: ReadBodies| None::<()>;
+        self.visit_with_bodies(
+            ids,
+            accumulator,
+            ahead,
+            move |accumulator, _, _, _, read| {
+                if let Some(record) = read() {
+                    visit(accumulator, &record);
+                }
+            },
+        )
         .await
     }
 
     /// The same for a `visit` that may know what a record has: it gets the ID of
     /// the record, that of its bodies, which an edit changes, and what reads them.
-    pub(crate) async fn visit_with_bodies<T: Send + 'static>(
+    /// Several threads make something of each record with `ahead` before that,
+    /// where there are many, and `visit` gets it.
+    pub(crate) async fn visit_with_bodies<T: Send + 'static, A: Send + 'static>(
         &self,
         ids: Vec<Uuid>,
         mut accumulator: T,
-        visit: impl Fn(&mut T, Uuid, Uuid, &mut dyn FnMut() -> Option<TransactionRecord>)
-            + Send
-            + 'static,
+        ahead: impl Fn(Uuid, Uuid, ReadBodies) -> Option<A> + Send + Sync + 'static,
+        visit: impl Fn(&mut T, Uuid, Uuid, Option<A>, ReadBodies) + Send + 'static,
     ) -> Option<(T, usize)> {
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut unreadable = 0;
             let mut file = Default::default();
-            for id in ids {
+            let make = |id: &Uuid, file: &mut _| {
                 // Asked before the bodies are read: those of an edit in between
                 // are then read once more, and never taken for newer ones.
                 let bodies = {
                     let inner = inner.blocking_read();
-                    inner.index_of(&id).map(|at| inner.body_generations[at])
+                    inner.body_generations[inner.index_of(id)?]
                 };
-                let Some(bodies) = bodies else { continue };
-                visit(&mut accumulator, id, bodies, &mut || {
-                    let read = read_whole(&inner, storage_dir.as_deref(), &id, &mut file)?;
-                    unreadable += usize::from(read.is_none());
-                    read
+                let mut read = || read_whole(&inner, storage_dir.as_deref(), id, file)?;
+                Some((bodies, ahead(*id, bodies, &mut read)))
+            };
+            let threads = threads_for_bodies(ids.len());
+            thread::scope(|scope| {
+                let (ids, make) = (&ids, &make);
+                // Each has a record of every few, and waits when it is far ahead.
+                let others = (0..threads).filter(|_| threads > 1).map(|first| {
+                    let (made, next) = mpsc::sync_channel(8);
+                    scope.spawn(move || {
+                        let mut file = Default::default();
+                        let own = ids.iter().skip(first).step_by(threads);
+                        own.map(|id| make(id, &mut file))
+                            .try_for_each(|it| made.send(it))
+                    });
+                    next
                 });
-            }
+                let others: Vec<_> = others.collect();
+                for (at, id) in ids.iter().enumerate() {
+                    let made = match others.get(at % threads) {
+                        Some(next) => next.recv().ok().flatten(),
+                        None => make(id, &mut file),
+                    };
+                    let Some((bodies, made)) = made else { continue };
+                    visit(&mut accumulator, *id, bodies, made, &mut || {
+                        let read = read_whole(&inner, storage_dir.as_deref(), id, &mut file)?;
+                        unreadable += usize::from(read.is_none());
+                        read
+                    });
+                }
+            });
             (accumulator, unreadable)
         })
         .await
@@ -4657,7 +4832,10 @@ impl TransactionStore {
         update: impl FnOnce(&mut TransactionRecord),
         require_journal_append: bool,
     ) -> io::Result<Option<TransactionSummary>> {
-        let _mutation_guard = self.insert_lock.write().await;
+        let _update_guard = self.updates[id.as_u128() as usize % self.updates.len()]
+            .lock()
+            .await;
+        let _insert_guard = self.insert_lock.read().await;
         let mut updated_record = {
             let inner = self.inner.read().await;
             let Some(index) = inner.index_of(&id) else {
@@ -4706,6 +4884,7 @@ impl TransactionStore {
             ));
         }
         let summary = updated_record.summary();
+        let cached = CachedSummary::new(summary.clone());
         let mut inner = self.inner.write().await;
         let Some(index) = inner.index_of(&id) else {
             return Ok(None);
@@ -4721,7 +4900,7 @@ impl TransactionStore {
         self.count_client_answer(is_client_answer);
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.body_generations[index] = Uuid::new_v4();
-        inner.summaries[index] = CachedSummary::new(summary.clone());
+        inner.summaries[index] = cached;
         // Memory is now newer than the line on disk. Leaving the locator in place
         // makes the next persist copy that stale line byte for byte and throw this
         // update away — silently, because the bodies it carries still look right.
@@ -5100,7 +5279,6 @@ impl TransactionStore {
     /// Counts only metadata; dangling references and duplicate lease owners do
     /// not inflate the number of protected existing UUIDs.
     pub async fn retention_status(&self, saved_source_ids: &HashSet<Uuid>) -> (usize, usize) {
-        let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
         (
             inner.entries.len(),
@@ -5115,7 +5293,6 @@ impl TransactionStore {
         saved_source_ids: &HashSet<Uuid>,
         target: Option<usize>,
     ) -> RetentionStatusDetails {
-        let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
         let mut protected = self.protected_existing_ids(&inner, saved_source_ids);
         let marked = inner.entries.iter().filter(|record| is_marked(record));
@@ -5306,6 +5483,7 @@ impl TransactionStore {
                 hook();
             }
         }
+        let _order = self.event_order.lock().unwrap_or_else(|it| it.into_inner());
         let event = TransactionEvent {
             event_sequence: self.next_event_sequence.fetch_add(1, Ordering::Relaxed),
             summary,
@@ -6217,25 +6395,37 @@ fn matches_filters<'a>(
 /// Whether the text of a row (`quick_haystack`) has what is searched, which can
 /// also be a URL or the first line of a request.
 fn quick_finds(text: &str, value: &str) -> bool {
-    if text.contains(value) {
-        return true;
-    }
-    let (method, address) = value.split_once(' ').unwrap_or(("", value));
-    let address = ["https://", "http://"]
-        .iter()
-        .find_map(|scheme| address.strip_prefix(scheme))
-        .unwrap_or(address);
-    let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
     // The ID and the number, then the method, the host and the path.
     let mut words = text.splitn(5, ' ').skip(2);
-    let (Some(its_method), Some(its_host), Some(rest)) = (words.next(), words.next(), words.next())
-    else {
-        return false;
+    let mut next = || words.next().unwrap_or_default();
+    text.contains(value) || finds_address(value, next(), next(), next())
+}
+
+/// Whether what is searched is the URL or the first line of a request. All of it
+/// is in lowercase, and the host as `host_without_default_port` gives it.
+pub(crate) fn finds_address(value: &str, its_method: &str, its_host: &str, its_path: &str) -> bool {
+    // A first line that was copied ends with its version, which no row shows.
+    let value = match value.rsplit_once(" http/") {
+        Some((line, version)) if version.bytes().all(|b| b.is_ascii_digit() || b == b'.') => line,
+        _ => value,
     };
+    let (method, address) = value.split_once(' ').unwrap_or(("", value));
+    let (scheme, address) = address
+        .split_once("://")
+        .filter(|(scheme, _)| matches!(*scheme, "https" | "http" | "wss" | "ws"))
+        .unwrap_or(("", address));
+    let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
+    // The row leaves out the port that its scheme implies.
+    let host = host_without_default_port(host, scheme);
+    // Without a scheme it can be either of the two.
+    let bare = [":443", ":80"].iter().find_map(|it| host.strip_suffix(it));
+    let bare = bare.filter(|_| scheme.is_empty()).unwrap_or(host);
     (method.is_empty() || method == its_method)
         && match path {
             "" => !host.is_empty() && its_host.contains(host),
-            _ => its_host.ends_with(host) && rest.starts_with(path),
+            _ => {
+                (its_host.ends_with(host) || its_host.ends_with(bare)) && its_path.starts_with(path)
+            }
         }
 }
 
@@ -6820,7 +7010,9 @@ pub(crate) mod tests {
     }
 
     // A URL from "Copy URL", or the first line of a request, found nothing: the
-    // row's text has a space between the host and the path.
+    // row's text has a space between the host and the path. The page asks the
+    // same of a request that comes in: tests/quick-search-address.test.cjs has
+    // this table too, so change the two together.
     #[tokio::test]
     async fn the_quick_search_finds_a_request_by_its_url_or_its_first_line() {
         let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
@@ -6841,6 +7033,20 @@ pub(crate) mod tests {
             ("POST /orders", 0),
             ("https://other.example.com/api/orders", 0),
             ("https://", 0),
+            ("POST /api/orders HTTP/1.1", 2),
+            ("POST https://shop.example.com/api/orders HTTP/2", 1),
+            ("/api/orders HTTP/1.1", 2),
+            ("GET /api/orders HTTP/1.1", 0),
+            ("POST /api/orders HTTP/x", 0),
+            ("https://shop.example.com:443/api/orders", 1),
+            ("POST https://shop.example.com:443/api/orders HTTP/1.1", 1),
+            ("https://shop.example.com:443", 1),
+            ("https://example.com:8443/api", 1),
+            ("http://shop.example.com:443/api", 0),
+            ("shop.example.com:443/api", 1),
+            ("POST shop.example.com:80/api/orders", 1),
+            ("shop.example.com:8443/api", 0),
+            ("example.com:443", 0),
         ] {
             let filters = ListFilters {
                 query: Some(query.into()),
@@ -10736,7 +10942,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             ListFilters {
-                status: Some(600),
+                status: Some(1000),
                 ..Default::default()
             },
             ListFilters {
@@ -10792,7 +10998,7 @@ pub(crate) mod tests {
     #[test]
     fn deletion_filters_reject_malformed_ranges_and_overflowing_times() {
         for range in [
-            "garbage", "299-200", "99-199", "500-600", "0xx", "6xx", "200-", "200",
+            "garbage", "299-200", "99-199", "500-1000", "0xx", "6xx", "200-", "200",
         ] {
             let filters = ListFilters {
                 status_range: Some(range.into()),
@@ -10817,7 +11023,7 @@ pub(crate) mod tests {
             };
             assert!(validate_delete_filters(&filters).is_err(), "{since}");
         }
-        for range in ["4xx", "200-299", "100-599"] {
+        for range in ["4xx", "200-299", "100-599", "600-999"] {
             assert!(validate_delete_filters(&ListFilters {
                 status_range: Some(range.into()),
                 ..Default::default()
@@ -11407,6 +11613,99 @@ pub(crate) mod tests {
         let listed: Vec<_> = listed.iter().map(|row| (row.sequence, row.id)).collect();
         assert_eq!(written, listed);
         assert!(written.is_sorted());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The end of each answer that was passed on as it came is an update, and each
+    // of them had the store alone until its line was written.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn updates_of_several_rows_are_written_together() {
+        let dir = std::env::temp_dir().join(format!("sniper-updates-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        let mut ids = Vec::new();
+        for at in 0..12_u128 {
+            let mut row = test_record("example.com");
+            row.id = Uuid::from_u128(at + 1);
+            ids.push(row.id);
+            store.insert(row).await;
+        }
+        watch_syncs(&journal);
+        // The writer cannot end what it does now until this goes.
+        let busy = WATCHED_SYNCS.lock().unwrap();
+        let changed = Arc::new(AtomicU64::new(0));
+        let mut updates = tokio::task::JoinSet::new();
+        for &id in &ids {
+            let (store, changed) = (Arc::clone(&store), Arc::clone(&changed));
+            updates.spawn(async move {
+                let update = |row: &mut TransactionRecord| {
+                    row.status = Some(204);
+                    changed.fetch_add(1, Ordering::Relaxed);
+                };
+                store.update_record_durable(id, update).await
+            });
+        }
+        let limit = Instant::now() + std::time::Duration::from_secs(30);
+        while changed.load(Ordering::Relaxed) < 12 && Instant::now() < limit {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let shown = store.snapshot(None).await;
+        assert!(shown.iter().all(|row| row.status != Some(204)));
+        drop(busy);
+        while let Some(update) = updates.join_next().await {
+            assert!(update.unwrap().unwrap().is_some());
+        }
+        let writes = watched_syncs(&journal).writes;
+        assert!(writes <= 2, "{writes} writes for 12 updates");
+        let shown = store.snapshot(None).await;
+        assert!(shown.iter().all(|row| row.status == Some(204)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // They share the store with the other rows, and each reads the row before it
+    // changes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn updates_of_one_row_lose_none_of_each_other() {
+        let dir = std::env::temp_dir().join(format!("sniper-one-row-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        let mut events = store.subscribe();
+        let row = test_record("example.com");
+        store.insert(row.clone()).await;
+        let mut updates = tokio::task::JoinSet::new();
+        for at in 0..100 {
+            let store = Arc::clone(&store);
+            updates.spawn(async move {
+                store.insert(test_record("example.com")).await;
+                let note = |row: &mut TransactionRecord| row.notes.push(at.to_string());
+                store.update_record_durable(row.id, note).await.unwrap();
+            });
+        }
+        while let Some(update) = updates.join_next().await {
+            update.unwrap();
+        }
+        let shown = store.get(row.id).await.unwrap();
+        assert_eq!(shown.notes.len(), row.notes.len() + 100);
+        // The last line is the row as memory has it.
+        let written = fs::read_to_string(&journal).unwrap();
+        let last = written.lines().rfind(|line| line.contains("\"update\""));
+        let last: serde_json::Value = serde_json::from_str(last.unwrap()).unwrap();
+        assert_eq!(last["record"]["notes"], serde_json::json!(shown.notes));
+        // Whoever follows them skips what has a lower number.
+        let told: Vec<u64> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| event.event_sequence)
+            .collect();
+        assert_eq!(told.len(), 201);
+        assert!(told.is_sorted());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -13643,6 +13942,45 @@ pub(crate) mod tests {
         assert_eq!((taken, unreadable), (rows, 1));
     }
 
+    // The texts of a session were read one after the other for the endpoints that
+    // nobody called.
+    #[tokio::test]
+    async fn bodies_are_read_ahead_by_several_threads_and_visited_in_their_order() {
+        let count = PARALLEL_BODY_READS_MIN + 40;
+        let rows = (0..count).rev();
+        let rows = rows.map(|n| test_record(&format!("{n}.example")));
+        let store = TransactionStore::from_records_with_max_entries(rows.collect(), None);
+        let mut ids = store.ids().await;
+        ids[70] = Uuid::new_v4();
+        let coming = Arc::new((Mutex::new(0), Condvar::new()));
+        let ahead = move |_, _, read: ReadBodies| {
+            let n: u64 = read()?.host.replace(".example", "").parse().unwrap();
+            let (others, came) = &*coming;
+            let mut others = others.lock().unwrap();
+            if n == 0 {
+                // The first one waits for another to be read beside it.
+                let limit = std::time::Duration::from_secs(30);
+                let (others, _) = came.wait_timeout_while(others, limit, |n| *n == 0).unwrap();
+                return Some(format!("0 with {}", *others > 0));
+            }
+            *others += 1;
+            came.notify_all();
+            drop(others);
+            thread::sleep(std::time::Duration::from_millis(7 - n % 7));
+            (n != 30).then(|| n.to_string())
+        };
+        let visit = |seen: &mut Vec<String>, _, _, made: Option<String>, read: ReadBodies| {
+            let host = read().unwrap().host;
+            seen.push(made.unwrap_or_else(|| format!("{host} alone")));
+        };
+        let seen = store.visit_with_bodies(ids, Vec::new(), ahead, visit);
+        let rows = (0..count).filter(|n| *n != 70);
+        let mut rows: Vec<_> = rows.map(|n| n.to_string()).collect();
+        rows[0] = "0 with true".into();
+        rows[30] = "30.example alone".into();
+        assert_eq!(seen.await.unwrap(), (rows, 0));
+    }
+
     #[tokio::test]
     async fn insert_waiting_on_journal_does_not_block_history_reads() {
         use std::{sync::Arc, time::Duration};
@@ -15534,7 +15872,7 @@ pub(crate) mod tests {
                 inner.trim_to_max_entries(1);
                 for host in ["c.example.com", "d.example.com"] {
                     let record = test_record(host);
-                    let summary = record.summary();
+                    let summary = CachedSummary::new(record.summary());
                     inner.push(record, summary);
                 }
                 drop(inner);
@@ -15616,6 +15954,18 @@ mod retention_status_tests {
     }
 
     #[tokio::test]
+    async fn the_status_does_not_wait_for_a_save() {
+        let store = TransactionStore::new();
+        store.insert(record()).await;
+        let _saving = store.insert_lock.write().await;
+        let none = HashSet::new();
+        let status = store.retention_status_details(&none, Some(1));
+        let second = std::time::Duration::from_secs(1);
+        let status = tokio::time::timeout(second, status).await.unwrap();
+        assert_eq!(status.total_count, 1);
+    }
+
+    #[tokio::test]
     async fn history_retention_duplicate_group_is_eligible_when_within_excess() {
         let duplicate = record();
         let store = TransactionStore::from_records_with_max_entries_and_event_sequence(
@@ -15633,3 +15983,7 @@ mod retention_status_tests {
 #[cfg(test)]
 #[path = "store_service_map_epoch_tests.rs"]
 mod service_map_epoch_tests;
+
+#[cfg(test)]
+#[path = "store_service_map_parts_tests.rs"]
+mod service_map_parts_tests;

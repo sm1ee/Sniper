@@ -191,12 +191,14 @@ test("a re-render keeps each row where it was scrolled and reveals the active ta
 
 test("a row fades while tabs lie past its edge, and a wheel that turns one way moves it", () => {
   const listeners = {};
-  let watch;
+  let watch, resize;
+  const revealed = [];
   const row = { scrollWidth: 900, clientWidth: 500, scrollLeft: 0, faded: null, classList: { toggle(name, on) { if (name === "has-more") row.faded = on; } } };
-  const strip = { parentElement: {}, querySelectorAll: () => [row], addEventListener: (type, run) => { listeners[type] = run; } };
+  const strip = { parentElement: { clientWidth: 520 }, querySelectorAll: () => [row], addEventListener: (type, run) => { listeners[type] = run; } };
   const { wireReplayTabRows } = loadFunctions(["wireReplayTabRows"], {
     MutationObserver: class { constructor(run) { watch = run; } observe() {} },
-    ResizeObserver: class { observe() {} },
+    ResizeObserver: class { constructor(run) { resize = run; } observe() {} },
+    scrollActiveReplayTabIntoView: () => revealed.push(strip.parentElement.clientWidth),
   });
   wireReplayTabRows(strip);
   watch();
@@ -214,4 +216,12 @@ test("a row fades while tabs lie past its edge, and a wheel that turns one way m
   assert.equal(row.faded, false);
   row.scrollWidth = 500;
   assert.equal(turn(0, 120)[0], false, "the page has the wheel where the row has no more");
+  // A narrower window left the active tab past the edge. A strip that only got a
+  // row more stays where the person scrolled it.
+  resize();
+  strip.parentElement.clientWidth = 300;
+  resize();
+  resize();
+  for (const width of [0, 300]) { strip.parentElement.clientWidth = width; resize(); }
+  assert.deepEqual(revealed, [520, 300], "nor does another screen and back move it");
 });

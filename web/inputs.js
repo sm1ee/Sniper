@@ -27,7 +27,8 @@
     const session = app.sessionId();
     const { backdrop, form, body, footer, element, button, warning } = root.SniperAtOnce.frame(app.document, kind.title);
     const what = element("p", "recon-help at-once-what");
-    const addresses = element("p", "recon-help at-once-what");
+    // What else is tried in which values, and where an address goes or why none does.
+    const more = element("div", "access-choices");
     const places = element("div", "at-once-answers");
     let place = kind.places[0]?.[0];
     places.setAttribute("role", "radiogroup");
@@ -49,7 +50,7 @@
     const says = element("p", "recon-help"), values = element("div", "at-once-answers around-ways");
     says.setAttribute("role", "status");
     values.hidden = true;
-    body.append(what, ...(place ? [places] : []), addresses, says, values);
+    body.append(what, ...(place ? [places] : []), more, says, values);
     const send = button("", ""), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     send.disabled = true;
@@ -122,8 +123,9 @@
       if (!answer || answer.in !== place) return;
       plan = answer;
       what.textContent = kind.line(plan);
-      // Which values go out as an address too, or why none does.
-      addresses.textContent = plan.addresses || "";
+      const lines = [...(plan.tries || []), plan.addresses].filter(Boolean);
+      // The first one says that a password in it goes out again and again.
+      more.replaceChildren(...lines.map((line, at) => element("p", plan.can_lock && !at ? "recon-warning" : "recon-help", line)));
       say(sendsLine(plan));
       if (plan.can_change) says.append(warning());
       send.disabled = false;
@@ -135,8 +137,10 @@
       for (const input of [send, ...choices]) input.disabled = true;
       start();
       cancel.textContent = "Stop";
+      // What had the focus is off until the end.
+      cancel.focus();
       // Whoever presses it has read the warning.
-      const result = await ask({ can_change: plan.can_change });
+      const result = await ask({ can_change: plan.can_change, can_lock: plan.can_lock });
       run = null;
       if (going.signal.aborted) return;
       for (const input of [send, ...choices]) input.disabled = false;
@@ -149,8 +153,8 @@
     });
     cancel.focus();
     return count().then(() => {
-      // Enter must not send what can change data.
-      if (plan && !plan.can_change) send.focus();
+      // Enter must not send what can change data or lock an account.
+      if (plan && !plan.can_change && !plan.can_lock) send.focus();
     });
   }
 

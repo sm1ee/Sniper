@@ -5,12 +5,13 @@
 
 use std::{ops::Range, sync::LazyLock};
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 
 use super::{
     failures::{DATABASE, PHP_ERROR, TEMPLATE},
     host_is_loopback, is_html_page_response, javascript_or_css_response, next_char_boundary,
     quoted::Answer,
+    words::{FirstWords, Of},
     Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
@@ -50,9 +51,15 @@ const fn page(
     }
 }
 
+const HANGFIRE: &str = "Hangfire dashboard exposed";
+const HANGFIRE_IS: &str =
+    "The page lists the jobs of the server with their arguments, and can start or delete them.";
 const VITE: &str = "Vite development server exposed";
 const NEXT: &str = "Next.js development server exposed";
 const WEBPACK: &str = "webpack development server exposed";
+
+const COVERAGE: &str = "Report of code coverage exposed";
+const COVERAGE_IS: &str = "The page shows the source code of the app line by line, or names its files, with what no test runs. The other files of the report stand beside it.";
 
 const HIGH: Severity = Severity::High;
 const MEDIUM: Severity = Severity::Medium;
@@ -104,6 +111,20 @@ static PAGES: &[Page] = &[
         "The page has a console that runs Ruby on the server, for whoever comes from an address that it allows.",
     ),
     page(
+        "Jenkins script console exposed",
+        HIGH,
+        Fine,
+        &["execute it on the server", "Groovy script", "name=\"script\""],
+        "The page runs Groovy on the server for whoever opens it, and Groovy runs commands. The logins that Jenkins keeps can be decrypted with it.",
+    ),
+    page(
+        "Cisco console exposed",
+        HIGH,
+        Fine,
+        &["command completed.", "/level/15/exec/"],
+        "The web server of the device runs its commands with all rights for whoever asks. `show running-config` gives its settings with their passwords, and `configure` changes them.",
+    ),
+    page(
         "Better Errors console exposed",
         HIGH,
         Failed,
@@ -125,6 +146,13 @@ static PAGES: &[Page] = &[
         "The page lists the last requests of every visitor. Each has its cookies, its session and its form.",
     ),
     page(
+        "ASP.NET trace exposed",
+        HIGH,
+        Always,
+        &["<h1>Application Trace</h1>", "class=\"tracecontent\""],
+        "The page lists the last requests of every visitor. Each has its cookies, its session and its form.",
+    ),
+    page(
         "ELMAH error log exposed",
         HIGH,
         Always,
@@ -137,6 +165,81 @@ static PAGES: &[Page] = &[
         Always,
         &["<title>Symfony Profiler</title>"],
         "The profiler has the requests of every visitor, with their cookies, sessions and queries, and phpinfo.",
+    ),
+    page(
+        "Laravel Telescope exposed",
+        HIGH,
+        Always,
+        &["window.Telescope = {"],
+        "Telescope has the requests of every visitor, with their sessions, queries, mails and log lines.",
+    ),
+    // Its menu, or the settings that its script reads: an article has the
+    // same title.
+    page(HANGFIRE, HIGH, Fine, &["Hangfire Dashboard</title>", "/recurring\""], HANGFIRE_IS),
+    page(HANGFIRE, HIGH, Fine, &["Hangfire Dashboard</title>", "hangfireConfig"], HANGFIRE_IS),
+    page(HANGFIRE, HIGH, Fine, &["Hangfire Dashboard</title>", "pollInterval"], HANGFIRE_IS),
+    page(
+        "Sidekiq dashboard exposed",
+        HIGH,
+        Always,
+        &["Sidekiq</title>", "<body class=\"admin\""],
+        "The page lists the jobs of the server with their arguments, and can delete them or run them again.",
+    ),
+    page(
+        "Celery dashboard exposed",
+        HIGH,
+        Always,
+        &["<title>Flower</title>", "id=\"workers-table\""],
+        "Flower lists the tasks of the server with their arguments, and can stop its workers.",
+    ),
+    page(
+        "Database console exposed",
+        LOW,
+        Always,
+        &[" - Adminer</title>", "auth[driver]"],
+        "Adminer signs in to any database that the server reaches, with a name and a password.",
+    ),
+    page(
+        "Laravel Horizon exposed",
+        MEDIUM,
+        Always,
+        &["window.Horizon = {"],
+        "Horizon lists the jobs of the server with what each was given, and can start them again.",
+    ),
+    page(
+        "Druid monitor exposed",
+        MEDIUM,
+        Always,
+        &["<title>Druid Stat Index</title>"],
+        "The page has the queries of the app, the addresses that it answered, and the sessions of its visitors.",
+    ),
+    page(
+        "JavaMelody monitor exposed",
+        MEDIUM,
+        Always,
+        &["?resource=monitoring.css"],
+        "The page has the requests and the queries of the app, its sessions and its threads.",
+    ),
+    page(
+        "Go request trace exposed",
+        MEDIUM,
+        Always,
+        &["<h1>/debug/requests</h1>"],
+        "The page has the last requests of every client, with their arguments and what the server did for them.",
+    ),
+    page(
+        "Go request trace exposed",
+        MEDIUM,
+        Always,
+        &["<h1>/debug/events</h1>"],
+        "The page has the last events of the server, with its connections and the addresses behind it.",
+    ),
+    page(
+        "HAProxy statistics exposed",
+        LOW,
+        Always,
+        &["<title>Statistics Report for HAProxy</title>"],
+        "The page names the servers behind the proxy, and which of them are up.",
     ),
     // The page of an error, with the source.
     page(
@@ -278,6 +381,13 @@ static PAGES: &[Page] = &[
     page("Rails debug page in response", MEDIUM, Failed, &["<p><code>Rails.root: /"], RAILS),
     page("Rails debug page in response", MEDIUM, Always, &["<table id='route_table'"], ROUTES),
     page(
+        "Rails debug page in response",
+        MEDIUM,
+        Always,
+        &["<td class=\"name\">Rails version</td>"],
+        "The server runs in debug mode, and this page lists its versions, its middleware and its folder. `/rails/info/routes` lists every route.",
+    ),
+    page(
         "Sinatra debug page in response",
         MEDIUM,
         Failed,
@@ -326,6 +436,22 @@ static PAGES: &[Page] = &[
         &["<b> Parser Error Message: </b>"],
         ASPNET_DETAILS,
     ),
+    // Whatever the language of the server: a frame of the trace, and the line
+    // of the source that failed.
+    page(
+        "ASP.NET debug page in response",
+        MEDIUM,
+        Failed,
+        &["<h2> <i>", " size=1 color=silver></H1>", ") +"],
+        ASPNET_DETAILS,
+    ),
+    page(
+        "ASP.NET debug page in response",
+        MEDIUM,
+        Failed,
+        &["<h2> <i>", " size=1 color=silver></H1>", "<font color=red>"],
+        ASPNET_DETAILS,
+    ),
     page(
         "ASP.NET Core debug page in response",
         MEDIUM,
@@ -347,6 +473,13 @@ static PAGES: &[Page] = &[
         Failed,
         &["<body id=\"play-error-page\">", "data-file=\""],
         SOURCE,
+    ),
+    page(
+        "Play debug page in response",
+        MEDIUM,
+        Failed,
+        &["<p id=\"detail\"", "These routes have been tried, in this order:"],
+        "The app runs in development mode, and the page lists its routes with the code behind each.",
     ),
     page(
         "JSF debug page in response",
@@ -417,7 +550,7 @@ static PAGES: &[Page] = &[
         "Django debug toolbar in response",
         MEDIUM,
         Always,
-        &["data-render-panel-url=\""],
+        &["id=\"djDebug\""],
         TOOLBAR,
     ),
     page(
@@ -427,7 +560,22 @@ static PAGES: &[Page] = &[
         &["<div id=\"yii-debug-toolbar\""],
         TOOLBAR,
     ),
+    page("Flask debug toolbar in response", MEDIUM, Always, &["id=\"flDebug\""], TOOLBAR),
+    page(
+        "MiniProfiler toolbar in response",
+        LOW,
+        Always,
+        &["id=\"mini-profiler\""],
+        "The page shows how long it took, step by step, and links to the queries that it made.",
+    ),
     // One error in a page.
+    page(
+        TEMPLATE,
+        MEDIUM,
+        Always,
+        &["<!-- FREEMARKER ERROR MESSAGE STARTS HERE -->"],
+        "FreeMarker could not fill in a template, and the page has its error, with the name of the template and its line. Input that becomes a part of a template can run code on the server.",
+    ),
     page(
         DATABASE,
         MEDIUM,
@@ -489,13 +637,64 @@ static PAGES: &[Page] = &[
     page(NEXT, MEDIUM, Failed, &["\"webpack-internal:///(rsc)/"], DEV_SERVER),
     page(NEXT, MEDIUM, Failed, &["\\\"webpack-internal:///(rsc)/"], DEV_SERVER),
     page(WEBPACK, MEDIUM, Always, &["<h1>Assets Report:</h1>"], DEV_SERVER),
+    // A report of tests, with the source that they ran.
+    page(
+        COVERAGE,
+        MEDIUM,
+        Fine,
+        &[": Go Coverage Report</title>"],
+        COVERAGE_IS,
+    ),
+    page(
+        COVERAGE,
+        MEDIUM,
+        Fine,
+        &["<title>Code coverage report for "],
+        COVERAGE_IS,
+    ),
+    page(
+        COVERAGE,
+        MEDIUM,
+        Fine,
+        &["<title>LCOV - "],
+        COVERAGE_IS,
+    ),
+    page(
+        COVERAGE,
+        MEDIUM,
+        Fine,
+        &["<title>Coverage for "],
+        COVERAGE_IS,
+    ),
+    page(
+        COVERAGE,
+        MEDIUM,
+        Fine,
+        &["<title>Code Coverage for /"],
+        COVERAGE_IS,
+    ),
+    page(
+        COVERAGE,
+        MEDIUM,
+        Fine,
+        &["jacoco-resources/"],
+        COVERAGE_IS,
+    ),
 ];
+
+/// The first mark of each page that an answer can be that succeeded. Nearly every
+/// one has none of them.
+pub(super) fn of_a_fine_page() -> impl Iterator<Item = &'static str> {
+    let fine = PAGES.iter().filter(|page| page.when != Failed);
+    fine.map(|page| page.marks[0])
+}
 
 /// The gravest page that the answer is, and its mark there.
 pub(super) fn find(
     record: &TransactionRecord,
     response: &MessageRecord,
     answer: &Answer,
+    words: &FirstWords,
 ) -> Option<(&'static Page, Range<usize>)> {
     let body = &response.body_preview;
     if !is_html_page_response(response) {
@@ -509,17 +708,8 @@ pub(super) fn find(
         let all = AhoCorasick::new(&marks).expect("valid marks of debug pages");
         (marks, all)
     });
-    // Nearly every page is one that succeeded and has none of its marks. This
-    // search skips through it.
-    static MAY_BE: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        let fine = PAGES.iter().filter(|page| page.when != Failed);
-        AhoCorasick::builder()
-            .match_kind(MatchKind::LeftmostFirst)
-            .build(fine.map(|page| page.marks[0]))
-            .expect("valid marks of debug pages")
-    });
     let failed = record.status.unwrap_or(0) >= 400;
-    if !failed && !MAY_BE.is_match(body) {
+    if !failed && !words.has(Of::DebugPages) {
         return None;
     }
     let mut places: Vec<Option<usize>> = vec![None; MARKS.0.len()];
@@ -574,13 +764,19 @@ pub(super) const DEVELOPMENT: &str = DEV_SERVER;
 pub(super) fn is_of_the_host(title: &str) -> bool {
     [
         "debug page in response",
-        "debug toolbar in response",
+        "toolbar in response",
         "development mode in response",
         "console exposed",
         "development server exposed",
         "profiler exposed",
+        "dashboard exposed",
+        "monitor exposed",
+        "statistics exposed",
+        "Horizon exposed",
+        "Telescope exposed",
         "trace exposed",
         "error log exposed",
+        "code coverage exposed",
     ]
     .iter()
     .any(|end| title.ends_with(end))
@@ -591,6 +787,15 @@ mod tests {
     use super::*;
     use crate::scanner::failures::tests::{listed, with_letters, HTML};
 
+    // Each page of a tool would add one, and each page that has a toolbar.
+    #[test]
+    fn a_tool_is_one_finding_of_its_host() {
+        let is_a_tool = |title: &str| title.ends_with(" exposed") || title.contains(" toolbar ");
+        for page in PAGES.iter().filter(|it| is_a_tool(it.title)) {
+            assert!(is_of_the_host(page.title), "{}", page.title);
+        }
+    }
+
     /// A short page of each rule.
     const SHOWN: &[(u16, &str, &str, Severity)] = &[
         (500, "<title>KeyError: 'id' // Werkzeug Debugger</title><script>var CONSOLE_MODE = false, EVALEX = true,", "Werkzeug console exposed", HIGH),
@@ -600,6 +805,14 @@ mod tests {
         (500, "<p>The debugger caught an exception in your WSGI application.", "Werkzeug debug page in response", MEDIUM),
         (500, "<div id=console data-mount-point='/__web_console' data-session-id='1'>", "Rails console exposed", HIGH),
         (500, "<!-- generated by Better Errors in 0.1s --><title>NoMethodError at /orders/2</title>", "Better Errors console exposed", HIGH),
+        (200, "<title>Jenkins</title><p>Type in an arbitrary <a href=\"x\">Groovy script</a> and execute it on the server.<textarea id=\"script\" name=\"script\">", "Jenkins script console exposed", HIGH),
+        (200, "<TITLE>sw1 /level/15/exec/-/show/running-config/CR</TITLE><PRE><HR>hostname sw1</PRE><HR>command completed.", "Cisco console exposed", HIGH),
+        (200, "<title>auth: Go Coverage Report</title><pre class=\"file\">package auth", "Report of code coverage exposed", MEDIUM),
+        (200, "<title>Code coverage report for src/pay.js</title>", "Report of code coverage exposed", MEDIUM),
+        (200, "<title>LCOV - shop.info - src/pay.c</title>", "Report of code coverage exposed", MEDIUM),
+        (200, "<title>Coverage for shop/pay.py: 81%</title>", "Report of code coverage exposed", MEDIUM),
+        (200, "<title>Code Coverage for /srv/shop/src</title>", "Report of code coverage exposed", MEDIUM),
+        (200, "<link href=\"../jacoco-resources/report.css\"><pre class=\"source lang-java linenums\">package shop;", "Report of code coverage exposed", MEDIUM),
         (500, "<title>Struts Problem Report</title><p>You are seeing this page because development mode is enabled.", "Struts debug page in response", HIGH),
         (200, "<h1>Application Trace</h1>[ <a href=\"Trace.axd?clear=1\" class=\"link\">clear current trace</a> ]", "ASP.NET trace exposed", HIGH),
         (200, "<h1>Error Log for <span id=\"ApplicationName\" title=\"/\">Shop</span></h1>", "ELMAH error log exposed", HIGH),
@@ -625,6 +838,7 @@ mod tests {
         (500, "<title>Action Controller: Exception caught</title>", "Rails debug page in response", MEDIUM),
         (500, "<p><code>Rails.root: /srv/shop</code></p>", "Rails debug page in response", MEDIUM),
         (200, "<table id='route_table' class='route_table'>", "Rails debug page in response", MEDIUM),
+        (200, "<title>Properties</title><table><tr><td class=\"name\">Rails version</td><td class=\"value\">7.1.3</td></tr>", "Rails debug page in response", MEDIUM),
         (500, "<img src=\"/__sinatra__/500.png\"><h1><strong>KeyError</strong>", "Sinatra debug page in response", MEDIUM),
         (404, "<h2>Sinatra doesn&rsquo;t know this ditty.</h2><img src='/__sinatra__/404.png'>", "Sinatra development mode in response", LOW),
         (500, "<h1>KeyError at /orders</h1><h2>Traceback <span>(innermost first)</span></h2>", "Rack debug page in response", MEDIUM),
@@ -632,9 +846,13 @@ mod tests {
         (500, "<b> Exception Details: </b>System.NullReferenceException: x<br>", "ASP.NET debug page in response", MEDIUM),
         (500, "<b> Compiler Error Message: </b>CS0103: The name 'x' does not exist", "ASP.NET debug page in response", MEDIUM),
         (500, "<b> Parser Error Message: </b>Could not load type 'Shop.Global'.", "ASP.NET debug page in response", MEDIUM),
+        // In the language of the server.
+        (500, "<span><H1>Erreur du serveur dans l'application '/'.<hr width=100% size=1 color=silver></H1><h2> <i>La r\u{e9}f\u{e9}rence est vide.</i> </h2></span>[NullReferenceException: x]\n   Shop.Pay(Object sender, EventArgs e) +52", "ASP.NET debug page in response", MEDIUM),
+        (500, "<span><H1>Errore del server.<hr width=100% size=1 color=silver></H1><h2> <i>Errore di compilazione</i> </h2></span><pre>Riga 13:\n<font color=red>Riga 14: Dim x As Integr</font>", "ASP.NET debug page in response", MEDIUM),
         (500, "<h1>An unhandled exception occurred while processing the request.</h1>", "ASP.NET Core debug page in response", MEDIUM),
         (404, "<body onload=\"showDefaultStackTraceOrder();\">", "Quarkus debug page in response", MEDIUM),
         (500, "<body id=\"play-error-page\"><div id=\"source-code\" data-file=\"/srv/shop/Order.scala\">", "Play debug page in response", MEDIUM),
+        (404, "<p id=\"detail\">For request 'GET /x'</p><h2>These routes have been tried, in this order:</h2>", "Play debug page in response", MEDIUM),
         (500, "<div class=\"grayBox\">Dec 29, 2026 - Generated by Mojarra/Facelets</div>", "JSF debug page in response", MEDIUM),
         (500, "<ul class=\"details\" role=\"stack-trace-details\">", "Phoenix debug page in response", MEDIUM),
         (500, "<div id=\"source\" class=\"block\"><h2>In app/controllers/app.go", "Revel debug page in response", MEDIUM),
@@ -646,7 +864,25 @@ mod tests {
         (200, "<script>phpdebugbar.addDataSet({\"__meta\":{\"id\":\"X1\"}}, \"X1\");</script>", "Laravel debug toolbar in response", MEDIUM),
         (200, "<div id=\"sfwdt1a2b3c\" class=\"sf-toolbar sf-display-none\"></div>", "Symfony debug toolbar in response", MEDIUM),
         (200, "<div id=\"djDebug\" data-render-panel-url=\"/__debug__/render_panel/\">", "Django debug toolbar in response", MEDIUM),
+        (200, "<div id=\"djDebug\" class=\"djdt-hidden\" data-store-id=\"a\">", "Django debug toolbar in response", MEDIUM),
+        (200, "<span class=\"tracecontent\"><b><h1>Application Trace</h1></b>", "ASP.NET trace exposed", HIGH),
+        (200, "<title>[PRODUCTION] Sidekiq</title></head><body class=\"admin\" data-poll-path=\"\">", "Sidekiq dashboard exposed", HIGH),
+        (200, "<title>Flower</title><table id=\"workers-table\">", "Celery dashboard exposed", HIGH),
+        (200, "<title>Login - Adminer</title><select name='auth[driver]'>", "Database console exposed", LOW),
         (200, "<div id=\"yii-debug-toolbar\" data-url=\"/debug/default/toolbar?tag=1\">", "Yii debug toolbar in response", MEDIUM),
+        (200, "<script async id=\"mini-profiler\" src=\"/mini-profiler-resources/includes.min.js\" data-ids=\"7\"></script>", "MiniProfiler toolbar in response", LOW),
+        (200, "<div id=\"flDebug\" style=\"display:none;\">", "Flask debug toolbar in response", MEDIUM),
+        (200, "<h1>/debug/requests</h1><table id=\"tr-status\">", "Go request trace exposed", MEDIUM),
+        (200, "<h1>/debug/events</h1><table id=\"req-status\">", "Go request trace exposed", MEDIUM),
+        (200, "<title>Telescope - Shop</title><script>window.Telescope = {\"path\":\"telescope\"}</script>", "Laravel Telescope exposed", HIGH),
+        (200, "<title>Horizon - Shop</title><script>window.Horizon = {\"path\":\"horizon\"}</script>", "Laravel Horizon exposed", MEDIUM),
+        (200, "<title>Overview \u{2013} Hangfire Dashboard</title><a href=\"/hangfire/recurring\">Recurring Jobs</a>", "Hangfire dashboard exposed", HIGH),
+            (200, "<title>Overview \u{2013} Hangfire Dashboard</title><div id=\"hangfireConfig\" data-pollinterval=\"2000\">", "Hangfire dashboard exposed", HIGH),
+        (200, "<title>Jobs \u{2013} Hangfire Dashboard</title><script>hangfire.config = { pollInterval: 2000 };</script>", "Hangfire dashboard exposed", HIGH),
+        (200, "<title>Druid Stat Index</title>", "Druid monitor exposed", MEDIUM),
+        (200, "<link rel=\"stylesheet\" href=\"?resource=monitoring.css\"/><title>Moniteur sur /shop</title>", "JavaMelody monitor exposed", MEDIUM),
+        (200, "<title>Statistics Report for HAProxy</title>", "HAProxy statistics exposed", LOW),
+        (200, "<p>Hello <!-- FREEMARKER ERROR MESSAGE STARTS HERE --><div><b>FreeMarker template error (HTML_DEBUG mode)</b>", TEMPLATE, MEDIUM),
         (200, "<div id=\"error\"><p class=\"wpdberror\"><strong>WordPress database error:</strong> [Table 'shop.x' doesn't exist]", DATABASE, MEDIUM),
         (500, "<h1>A Database Error Occurred</h1><p>Error Number: 1064</p>", DATABASE, MEDIUM),
         (200, "<ul><li>template: order.html:3:6: executing \"order.html\" at <.Total>: can't evaluate field Total in type main.Order", TEMPLATE, MEDIUM),
@@ -697,6 +933,10 @@ mod tests {
     #[test]
     fn a_page_that_only_looks_like_one_is_none() {
         for (status, body) in [
+            // An article about the dashboard, and one that asks who it is.
+            (200, "<title>How to secure the Hangfire Dashboard</title><h1>Jobs</h1>"),
+            (401, "<title>Hangfire Dashboard</title><a href=\"/hangfire/recurring\">"),
+            (200, "<title>Plugins - Adminer</title><h1>Plugins</h1>"),
             // The names, in words.
             (500, "<h1>Symfony Exception handling</h1>"),
             (404, "<title>Whoops</title><p>Whoops! There was an error."),
@@ -706,6 +946,10 @@ mod tests {
             ),
             (500, "<p>Set <code>DEBUG = False</code>."),
             (500, "<b> Source File: </b> not shown"),
+            // The same page where the site keeps the details for itself.
+            (500, "<span><H1>Serverfehler in der Anwendung /.<hr width=100% size=1 color=silver></H1><h2> <i>Laufzeitfehler</i> </h2></span><table width=100% bgcolor=\"#ffffcc\"><pre>&lt;!-- Web.Config --&gt;"),
+            (200, "<h1>Properties</h1><table><tr><td class=\"name\">Rooms</td><td>3</td></tr></table>"),
+            (200, "<h1>Telescope</h1><script>window.Shop = {\"item\":\"Telescope\"}</script>"),
             // The pages of the same frameworks for everybody.
             (500, "<body id=\"play-error-page\"><p>We are sorry."),
             (
@@ -775,7 +1019,13 @@ mod tests {
         local.host = "localhost:5173".into();
         let response = local.response.clone().unwrap();
         let answer = Answer::new(&local, &response);
-        assert!(find(&local, &response, &answer).is_none());
+        assert!(find(
+            &local,
+            &response,
+            &answer,
+            &FirstWords::new(&response.body_preview)
+        )
+        .is_none());
     }
 
     #[test]

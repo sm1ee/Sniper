@@ -5,9 +5,10 @@
 //! request itself or as a text that means nothing. In doubt nothing is written.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 use axum::{
@@ -25,14 +26,17 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    ended_early, is_conditional, named, number_of,
+    ended_early, has_random_name, is_conditional, named, number_of,
     params::without_sent,
     random_name, session_load_error,
-    verdict::{in_body, is_time_spent, SIGNED_OUT},
+    verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
     wait_for, with_why, Sender, STOPPED,
 };
 use crate::{
-    agent::acts::{is_as_allowed, Allowed},
+    agent::{
+        acts::{is_as_allowed, Allowed},
+        hidden::tells,
+    },
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
     event_log::count_of,
@@ -40,29 +44,58 @@ use crate::{
         percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
     },
     recheck::{self, FindingCheck, Shows},
-    response_changes::{compare, members, text, Change, Stopped},
+    response_changes::{compare, is_random, members, text, Change, Stopped},
     scanner::{
-        percent_decode, returned_input, ScannerFinding, Severity, AGENT_RULE_PREFIX, INPUTS,
+        is_proved_by_inputs, percent_decode, returned_input, ScannerFinding, Severity,
+        AGENT_RULE_PREFIX, INPUTS,
     },
     scope::is_host_in_scope,
     service_map::path_group,
     service_map_auth::names_a_session,
     session::SessionContext,
-    sign_ins::{self, is_against_forgery, looks_signed_out, place_of},
+    sign_ins::{self, is_against_forgery, looks_signed_out, place_of, signs_in_on},
     state::AppState,
 };
 
+mod accounts;
 mod addresses;
+mod moves;
+mod operators;
+mod reaches;
+
+use accounts::{came_again, refuses, text_without, Accounts};
+pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
+pub(crate) use accounts::{
+    hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
+};
+use moves::Moves;
+use operators::{MOST_FOR_AN_OPERATOR, WRONG};
+use reaches::Reach;
+pub(crate) use reaches::{leads_to_made_up_site, site_led_to};
 
 const MOST_VALUES: usize = 10;
-/// The most requests for the signs in one value.
-const MOST_FOR_A_VALUE: usize = 16;
+/// The most requests for the signs in one value, with the one of `IN_A_ROW`.
+const MOST_FOR_A_VALUE: usize = 18;
 /// The request as it is, twice first and once last.
 const AS_IT_IS: usize = 3;
+/// And so often more where these show that the page changes by itself.
+const IF_IT_MOVES: usize = 3;
+/// How long the second of them waits for: a page that shows its time in whole seconds
+/// has another one by then, and what differs between these two changes by itself.
+const A_SECOND: Duration = Duration::from_millis(1_100);
 /// How often a sign has to be answered in the same way.
 const ROUNDS: usize = 3;
 /// The requests in a row without an answer that end a check.
 const SILENT: usize = 3;
+/// So many in a row with the same answer, which is not the one of the request as it is,
+/// and that one goes out in between, once for a value: the server can have enough.
+const IN_A_ROW: usize = 3;
+/// So many changed ones in a row where a request can change data, names a user, or has a
+/// password, a code or a key. Then the request as it is has to get its own answer, which
+/// sets back what a server counts: many lock an account at three.
+const WRONG_IN_A_ROW: usize = 2;
+/// Of the answers to a value that a limit can have given, so many are asked for again.
+const MOST_AGAIN: usize = 3;
 /// How often the request as it is goes out at the end, when a value reacted and
 /// so many of the requests that were counted are left.
 const TURNS: usize = 8;
@@ -92,6 +125,9 @@ pub struct CheckInputs {
     /// change data.
     #[serde(default)]
     pub can_change: bool,
+    /// And that each has a password, a PIN or a code, by which an account can lock.
+    #[serde(default)]
+    pub can_lock: bool,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -105,6 +141,9 @@ enum Part {
     Query,
     Form,
     Json,
+    /// A number of JSON, and a text of XML, of a form in parts or of GraphQL: it is read
+    /// for what signs in, and nothing is tried in it.
+    Raw,
 }
 
 /// A value of the request, and where it stands.
@@ -122,14 +161,29 @@ impl Input {
         !self.value.is_empty() && self.value.bytes().all(|it| it.is_ascii_digit())
     }
 
+    /// Those of its name: `imageUrl` has two.
+    fn words(&self) -> impl Iterator<Item = String> {
+        words(self.name.rsplit('.').next().unwrap_or_default()).into_iter()
+    }
+
     fn is_id(&self) -> bool {
-        path_group(&self.value).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
+        is_an_id(&self.value)
     }
 
     /// The request with these texts before and after the value, which stays as
     /// it is written.
     fn put(&self, request: &AtOnceRequest, before: &str, after: &str) -> AtOnceRequest {
-        let written = |text: &str| match self.part {
+        let mut asks = request.clone();
+        let text = self.text(&mut asks.request);
+        text.insert_str(self.at.end, &self.written(after));
+        text.insert_str(self.at.start, &self.written(before));
+        asks.request.normalize_content_length();
+        asks
+    }
+
+    fn written(&self, text: &str) -> String {
+        match self.part {
+            Part::Raw => text.to_string(),
             Part::Json => {
                 let text = Value::from(text).to_string();
                 text[1..text.len() - 1].to_string()
@@ -137,27 +191,35 @@ impl Input {
             _ => percent_encode(text, |it| {
                 it.is_ascii_alphanumeric() || b"-._~".contains(&it)
             }),
-        };
-        let mut asks = request.clone();
-        let text = self.text(&mut asks);
-        text.insert_str(self.at.end, &written(after));
-        text.insert_str(self.at.start, &written(before));
-        asks.request.normalize_content_length();
-        asks
+        }
+    }
+
+    /// The text that it stands in, with this in place of the value.
+    fn within(&self, text: &str, value: &str) -> String {
+        let (before, after) = (&text[..self.at.start], &text[self.at.end..]);
+        format!("{before}{}{after}", self.written(value))
     }
 
     /// The request with this in place of the value.
-    fn only(&self, request: &AtOnceRequest, value: &str) -> AtOnceRequest {
-        let (mut bare, start) = (request.clone(), self.at.start);
-        self.text(&mut bare).replace_range(self.at.clone(), "");
-        let at = start..start;
-        Self { at, ..self.clone() }.put(&bare, "", value)
+    fn instead(&self, request: &EditableRequest, value: &str) -> EditableRequest {
+        let mut request = request.clone();
+        let text = self.text(&mut request);
+        *text = self.within(text, value);
+        request.normalize_content_length();
+        request
     }
 
-    fn text<'a>(&self, asks: &'a mut AtOnceRequest) -> &'a mut String {
+    fn only(&self, request: &AtOnceRequest, value: &str) -> AtOnceRequest {
+        AtOnceRequest {
+            request: self.instead(&request.request, value),
+            ..request.clone()
+        }
+    }
+
+    fn text<'a>(&self, request: &'a mut EditableRequest) -> &'a mut String {
         match self.part {
-            Part::Path | Part::Query => &mut asks.request.path,
-            Part::Form | Part::Json => &mut asks.request.body,
+            Part::Path | Part::Query => &mut request.path,
+            Part::Form | Part::Json | Part::Raw => &mut request.body,
         }
     }
 
@@ -168,14 +230,56 @@ impl Input {
     }
 }
 
-/// The values that are worth a check, each name once.
-fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
+pub(super) fn is_an_id(text: &str) -> bool {
+    path_group(text).is_some_and(|it| it.starts_with('{') && it.ends_with('}'))
+}
+
+/// A text cut at its signs, its digits and its humps: `userPW` and `OTPCode` are two
+/// words each.
+fn words(text: &str) -> Vec<String> {
+    static HUMPS: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+        ["([a-z0-9])([A-Z])", "([A-Z])([A-Z][a-z])"].map(|it| Regex::new(it).expect("valid"))
+    });
+    let mut text = text.to_string();
+    for hump in HUMPS.iter() {
+        text = hump.replace_all(&text, "$1 $2").into_owned();
+    }
+    let words = text.split(|it: char| !it.is_ascii_alphabetic());
+    let words = words.filter(|it| !it.is_empty());
+    words.map(str::to_ascii_lowercase).collect()
+}
+
+/// What a request has for a check.
+struct Values {
+    /// Those that are worth one, each name once.
+    inputs: Vec<Input>,
+    /// The names of those that are left out.
+    left_out: Vec<String>,
+    /// And of those that get no sign as they stand where none is put.
+    as_they_are: Vec<String>,
+    /// What a server counts the wrong ones of.
+    secrets: Vec<Secret>,
+    signs_in: bool,
+    /// Whether a few changed ones in a row can do harm.
+    is_guarded: bool,
+}
+
+fn is_a_file(part: &str) -> bool {
+    part.rsplit('.').next().is_some_and(|it| it.len() <= 5)
+}
+
+/// `fields` are those for a password in the page that it came from.
+fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>) -> Values {
     let mut found = Vec::new();
     let whole = request.path.split('#').next().unwrap_or_default();
     let (path, query) = whole.split_at(whole.find('?').unwrap_or(whole.len()));
-    let grouped = path_group(path).unwrap_or_default();
+    let grouped = path_group(path).unwrap_or_else(|| path.to_string());
     let (mut at, mut before) = (0, "");
-    for (part, kind) in path.split('/').zip(grouped.split('/')) {
+    for (part, mut kind) in path.split('/').zip(grouped.split('/')) {
+        // `/reset/MQ/c4x1ab-2c358e…/`, but not `/reset/page-4ed993c7….js`.
+        if part == kind && is_random(part) && !is_a_file(part) && is_about_a_code(&path[..at]) {
+            kind = "{token}";
+        }
         if part != kind {
             found.push(Input {
                 name: format!("{before}/{kind}").trim_matches('/').to_string(),
@@ -190,43 +294,281 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
         pairs(&query[1..], path.len() + 1, Part::Query, &mut found);
     }
     let body = &request.body;
-    if request.body_encoding != BodyEncoding::Utf8 || body.len() > LONGEST_BODY {
-    } else if request.has_form_body() {
-        pairs(body, 0, Part::Form, &mut found);
+    let is_text = request.body_encoding == BodyEncoding::Utf8 && body.len() <= LONGEST_BODY;
     // Into a `Value`: that parse ends at 128 levels, and `strings` calls itself
     // for each of them.
-    } else if request.has_json_body() && from_str::<Value>(body).is_ok() {
+    let is_json = is_text && from_str::<Value>(body).is_ok();
+    if !is_text {
+    } else if request.has_form_body() {
+        pairs(body, 0, Part::Form, &mut found);
+    } else if request.has_json_body() && is_json {
         strings(body, "", body.trim(), &mut found);
+    } else {
+        let raw = |it| Input {
+            part: Part::Raw,
+            ..it
+        };
+        found.extend(read(body, true).into_iter().map(raw));
     }
-    let mut seen = HashSet::new();
-    found.retain(|it| {
+    let writes = !matches!(&*request.method, "GET" | "HEAD");
+    let is_a_user = |it: &Input| {
         let name = it.name.to_ascii_lowercase();
+        // `login_username` too.
+        matches!(&*name, "u" | "user") || name.ends_with("username")
+    };
+    let has_user = found.iter().any(is_a_user);
+    let accounts = Accounts {
+        path,
+        writes,
+        has_user,
+        is_graphql,
+        fields,
+    };
+    let is_left_out = |it: &Input| {
+        let is_of_a_code =
+            is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name);
+        // As the report writes it: in JSON `key` and `code` are names of much else.
+        let is_typed = matches!(it.part, Part::Query | Part::Form);
+        !accounts.held(it, accounts::DEEP).is_empty()
+            || accounts.has_digits(it)
+            || it.part != Part::Path && (is_of_a_code || tells(&it.name, &it.value, is_typed))
+            || is_secret(&it.name, &it.value)
+    };
+    // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in
+    // on is none. `{"method":"auth.login"}` is one at any address.
+    let says_so =
+        |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
+    let signs_in = (signs_in_on(path) || found.iter().any(says_so))
+        && (writes || found.iter().any(is_left_out));
+    let secrets = accounts.secrets(&request.headers, &found, signs_in);
+    found.retain(|it| {
         // The text of an operation is no value of it.
+        let name = it.name.to_ascii_lowercase();
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
-        !name.is_empty()
-            && !is_secret(&name, &it.value)
-            && !is_an_operation
-            && seen.insert(it.name.clone())
+        !name.is_empty() && !is_an_operation
     });
-    for input in &mut found {
-        input.name = input.name.chars().take(LONGEST_NAME).collect();
+    let is_known = |it: &Input| it.part != Part::Raw || is_left_out(it);
+    let (mut found, mut raw): (Vec<_>, Vec<_>) = found.into_iter().partition(is_known);
+    let mut seen = HashSet::new();
+    let mut is_new = |it: &Input| seen.insert(it.name.clone());
+    found.retain(&mut is_new);
+    // What stands in an element or in a part of a form: `encoding="UTF-8"` does not.
+    let is_a_value = |it: &Input| is_json || body[..it.at.start].ends_with(['>', '\n']);
+    raw.retain(|it| is_a_value(it) && is_new(it));
+    let (found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
+        !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
+    });
+    let shown = |it: Input| Input {
+        name: it.name.chars().take(LONGEST_NAME).collect(),
+        ..it
+    };
+    Values {
+        is_guarded: writes || has_user || !secrets.is_empty(),
+        inputs: found.into_iter().map(shown).collect(),
+        left_out: left_out.into_iter().map(|it| shown(it).name).collect(),
+        as_they_are: raw.into_iter().map(|it| shown(it).name).collect(),
+        secrets,
+        signs_in,
     }
-    found
 }
 
 /// Whether it signs in or is against forgery: a wrong password sixteen times
 /// locks an account.
 pub(super) fn is_secret(name: &str, value: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    names_a_session(&name, value)
-        || is_against_forgery(&name)
-        || name.contains("passw")
-        || name.contains("pwd")
+    // Under this name it is one by its form alone, which is that of a JWT.
+    names_a_session("x", value)
+        || holds_a_session(name)
+        || is_against_forgery(name)
+        || is_a_password(name)
 }
 
+/// Whether a value of this name holds a session: `sid`, `authToken`, `JSESSIONID`. Not
+/// `login`, which is whose it is, nor `session_type`. The rule for cookies takes these
+/// too, since no cookie has a user name that somebody typed.
+fn holds_a_session(name: &str) -> bool {
+    const SAY_NO_MORE: [&str; 18] = [
+        "count", "date", "email", "kind", "lang", "language", "locale", "login", "mail", "method",
+        "mode", "name", "provider", "status", "time", "type", "user", "username",
+    ];
+    let words = words(name);
+    let is_it = |it: &String| {
+        matches!(&**it, "auth" | "jwt" | "sid" | "sso" | "token") || it.starts_with("sess")
+    };
+    let plain = name.to_ascii_lowercase();
+    ["sessid", "sessionid", "wordpress_logged_in"]
+        .iter()
+        .any(|it| plain.contains(it))
+        || words.iter().any(is_it) && !words.last().is_some_and(|it| SAY_NO_MORE.contains(&&**it))
+}
+
+fn is_a_password(name: &str) -> bool {
+    static NAME: LazyLock<Regex> = LazyLock::new(|| {
+        let text = "(?i)passw|passphrase|passhash|passord|pwd|pss?wd|contrase|mot_?de_?passe|kennwort|\
+                    wachtwoord|mat_?khau|kata_?sandi|l[oö]senord|adgangskode|salasana|jelsz[oó]|\
+                    geheimwort|has[lł]o$|[sş]ifre|пароль|비밀번호|비번|암호|패스워드|パスワード|暗証番号|密码|密碼|口令";
+        Regex::new(text).expect("valid")
+    });
+    const NONE: [&str; 8] = [
+        "bypass",
+        "compass",
+        "encompass",
+        "overpass",
+        "pwa",
+        "surpass",
+        "trespass",
+        "underpass",
+    ];
+    let is_it = |it: &String| {
+        // `mbpw`, `pwcheck` and `userpass`: no other word begins or ends so.
+        let has_one = it.starts_with("pw") || it.ends_with("pw") || it.ends_with("pass");
+        has_one && !NONE.contains(&&**it)
+            || matches!(
+                &**it,
+                "clave"
+                    | "geslo"
+                    | "heslo"
+                    | "lozinka"
+                    | "mdp"
+                    | "parola"
+                    | "passe"
+                    | "passkey"
+                    | "psw"
+                    | "sandi"
+                    | "senha"
+            )
+    };
+    // The object with this name has the user too.
+    let last = name.rsplit(['.', '[']).next().unwrap_or_default();
+    let is_last = |it: &String| matches!(&**it, "credential" | "credentials" | "pword");
+    words(name).iter().any(is_it) || words(last).iter().any(is_last) || NAME.is_match(name)
+}
+
+/// The words for a code for one time, a PIN or a key.
+const CODES: [&str; 17] = [
+    "csc", "cvc", "cvn", "cvv", "mfa", "mnemonic", "mpin", "mtan", "passcode", "pin", "secret",
+    "tan", "tancode", "tfa", "token", "tpin", "yzm",
+];
+
+/// `smsotp` and `otpvalue` are two too.
+fn is_a_code(word: &str) -> bool {
+    CODES.contains(&word) || word.starts_with("otp") || word.ends_with("otp")
+}
+
+/// Whether it names one of these: a few wrong ones use the code up or lock the account.
+/// Not `code`, which is a country or a coupon as well. For Guess parameters such a name
+/// is one to guess: no request had it.
+fn is_a_code_or_key(name: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        let of = "verif[a-z]*|security|sms|login|auth(?:entication|orization)?|reset|recovery|\
+                  backup|confirm[a-z]*|activation|(?:one|1)time|otp|[mt]fa|(?:^|[^n])cert[a-z]*";
+        // `checkNo` is one of a bank.
+        let of_a_code = "access|card|valid[a-z]*|unlock|check|mail|mobile|phone|pin|^v|^ver";
+        let key = "access|activation|api|app|auth|encryption|licen[cs]e|login|master|priv|private|\
+                   secret|service|signing|ssh|subscription|wallet";
+        Regex::new(&format!(
+            "(?:{of})(?:code|no|num|number|password)$|(?:{of_a_code})code$|(?:{key})key|\
+             ^pin(?:no|num|number)$|^cv(?:code|no|num)$|(?:challenge|secret|security)answer|\
+             (?:backup|recovery|secret|seed)phrase|2fa|twofactor|last(?:4|four)$|onaykodu|\
+             認証番号|验证码|驗證碼|인증번호|인증코드|인증키|핀번호|보안코드|보안번호|확인코드"
+        ))
+        .expect("valid")
+    });
+    // `otp.code` is one, whatever part of the name says it.
+    let plain: String = name.chars().filter(|it| it.is_alphanumeric()).collect();
+    words(name).iter().any(|it| is_a_code(it)) || CODE.is_match(&plain.to_lowercase())
+}
+
+/// Whether a path is of such a code: `/otp/verify` with a `code`, `/verify-code/483920`,
+/// `/security-question` with an `answer`.
+fn is_about_a_code(path: &str) -> bool {
+    let is_it = |it: &String| {
+        let begins = ["activat", "reset", "securi", "verif"];
+        is_a_code(it) || it == "cert" || begins.iter().any(|its| it.starts_with(its))
+    };
+    words(path).iter().any(is_it) || path.contains("2fa")
+}
+
+fn can_be_a_code(name: &str) -> bool {
+    let last = words(name).pop().unwrap_or_default();
+    matches!(
+        &*last,
+        "answer" | "code" | "key" | "no" | "num" | "number" | "value"
+    )
+}
+
+/// Whether it is the name of whoever signs in: `userId`, `user[email]`, `mb_id`.
+fn names_the_user(name: &str) -> bool {
+    const WORDS: [&str; 32] = [
+        "account",
+        "acct",
+        "address",
+        "customer",
+        "email",
+        "handle",
+        "id",
+        "identifier",
+        "identity",
+        "j",
+        "log",
+        "login",
+        "loginid",
+        "logon",
+        "mail",
+        "mb",
+        "mem",
+        "member",
+        "memberid",
+        "mobile",
+        "name",
+        "nick",
+        "nickname",
+        "nm",
+        "no",
+        "number",
+        "phone",
+        "uid",
+        "user",
+        "userid",
+        "username",
+        "usr",
+    ];
+    let its = words(name.rsplit(['.', '[', '$', ':']).next().unwrap_or_default());
+    !its.is_empty() && its.iter().all(|it| WORDS.contains(&&**it))
+        || ["아이디", "이메일"].iter().any(|it| name.contains(it))
+}
+
+/// What a text has under names of its own: JSON in a form, a form in JSON, and with
+/// `any` whatever else it is.
+fn read(text: &str, any: bool) -> Vec<Input> {
+    static NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        let text = r#"<(?:[\w-]+:)?([\w.-]+)(?:\s[^<>]*)?>([^<>]*[^<>\s][^<>]*)<|\bname="([^"]+)"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n([^\r\n]+)|([\w.-]+)["']?\s*[:=]\s*(?:"([^"]*)"|'([^']*)'|([\w.-]+))"#;
+        Regex::new(text).expect("valid")
+    });
+    let mut found = Vec::new();
+    let is_a_pair = |it: &str| it.contains('=') && !it.contains(char::is_whitespace);
+    if text.starts_with(['{', '[']) && from_str::<Value>(text).is_ok() {
+        strings(text, "", text.trim(), &mut found);
+    } else if text.split('&').all(is_a_pair) {
+        pairs(text, 0, Part::Form, &mut found);
+    } else if any || text.starts_with('<') {
+        found.extend(NAMED.captures_iter(text).filter_map(|it| {
+            let mut its = it.iter().skip(1).flatten();
+            let (name, value) = (its.next()?.as_str(), its.next()?);
+            Some(Input {
+                name: name.to_string(),
+                part: Part::Raw,
+                at: value.range(),
+                value: value.as_str().to_string(),
+            })
+        }));
+    }
+    found
+}
+
+/// The pairs of a form. `f[1][value]` has the name that `f[1][name]` gives it.
 fn pairs(text: &str, from: usize, part: Part, found: &mut Vec<Input>) {
     let decoded = |text: &str| percent_decode(&text.replace('+', " "));
-    let mut at = from;
+    let (mut at, first) = (from, found.len());
     for pair in text.split('&') {
         if let Some((name, value)) = pair.split_once('=') {
             let start = at + name.len() + 1;
@@ -239,12 +581,29 @@ fn pairs(text: &str, from: usize, part: Part, found: &mut Vec<Input>) {
         }
         at += pair.len() + 1;
     }
+    for at in first..found.len() {
+        let Some(of) = found[at].name.strip_suffix("[value]") else {
+            continue;
+        };
+        let (its, near) = (format!("{of}[name]"), at.saturating_sub(4).max(first));
+        if let Some(it) = found[near..].iter().take(9).find(|it| it.name == its) {
+            found[at].name = format!("{of}[{}]", it.value);
+        }
+    }
 }
 
-/// The texts of a JSON body, which has parsed. Those of a list have its name.
+/// The texts and the numbers of a JSON body, which has parsed. Those of a list have its
+/// name, and the value of `{"name":"pin","value":"4711"}` has the one beside it.
 fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
     if value.starts_with(['{', '[']) {
-        for ((key, _), inner) in members(value) {
+        let members = members(value);
+        let its_name = members.iter().find(|((key, _), _)| key == "name");
+        let its_name = its_name.and_then(|(_, it)| from_str::<String>(it).ok());
+        for ((key, _), inner) in members {
+            let key = match &its_name {
+                Some(name) if key == "value" => name.clone(),
+                _ => key,
+            };
             let name = match (name, &*key) {
                 (_, "") => name.to_string(),
                 ("", _) => key,
@@ -260,6 +619,14 @@ fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
             at: start + 1..start + value.len() - 1,
             value: from_str(value).unwrap_or_default(),
         });
+    } else if value.starts_with(|it: char| it == '-' || it.is_ascii_digit()) {
+        let start = value.as_ptr() as usize - body.as_ptr() as usize;
+        found.push(Input {
+            name: name.to_string(),
+            part: Part::Raw,
+            at: start..start + value.len(),
+            value: value.to_string(),
+        });
     }
 }
 
@@ -271,6 +638,17 @@ pub(crate) struct Plan {
     /// The saved sign-in that it carries.
     sign_in: Option<String>,
     inputs: Vec<Input>,
+    /// The names of the values that a wrong one can sign out by or lock an account, and of
+    /// those that stand where no sign is put.
+    not_tried: Vec<String>,
+    secrets: Vec<Secret>,
+    signs_in: bool,
+    is_guarded: bool,
+    captured: Option<Answer>,
+    /// What else is tried in each of them.
+    reaches: Vec<Vec<Reach>>,
+    /// Whether an operator of a database is tried in them.
+    operators: bool,
     /// How many values are more than one check takes.
     left_out: usize,
     /// The captured answer was one to somebody signed out.
@@ -315,6 +693,15 @@ pub(super) async fn to_send_again(
     Ok((captured, place, sign_in, request))
 }
 
+fn listed(names: &[String]) -> String {
+    let more = if names.len() > MOST_VALUES {
+        ", …"
+    } else {
+        ""
+    };
+    names[..names.len().min(MOST_VALUES)].join(", ") + more
+}
+
 impl CheckInputs {
     /// The error is a sentence for whoever asked.
     pub(crate) async fn plan(
@@ -324,10 +711,37 @@ impl CheckInputs {
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
             to_send_again(session, state, &self.request).await?;
-        let mut inputs = inputs(&request.request, captured.graphql.is_some());
+        let is_graphql = captured.graphql.is_some();
+        let fields = password_fields(session, &captured).await;
+        let Values {
+            mut inputs,
+            left_out: mut not_tried,
+            as_they_are,
+            secrets,
+            signs_in,
+            is_guarded,
+        } = inputs(&request.request, is_graphql, &fields);
         if inputs.is_empty() {
-            return Err("This request has no value to check.".to_string());
+            let why = [
+                (
+                    &not_tried,
+                    "left out, as a wrong one can sign out or lock an account",
+                ),
+                (&as_they_are, "not tried"),
+            ];
+            let whys = why.into_iter().filter(|(names, _)| !names.is_empty());
+            let whys = whys.map(|(names, why)| {
+                let are = if names.len() == 1 { "is" } else { "are" };
+                format!("{} {are} {why}", listed(names))
+            });
+            let whys = whys.collect::<Vec<_>>().join(", and ");
+            let colon = if whys.is_empty() { "" } else { ": " };
+            return Err(format!("This request has no value to check{colon}{whys}."));
         }
+        not_tried.extend(as_they_are);
+        refuses(&secrets, &captured)?;
+        // The types of GraphQL let no object stand for a text.
+        let operators = !is_graphql && Self::takes_operators(&request.request);
         let left_out = inputs.len().saturating_sub(MOST_VALUES);
         inputs.truncate(MOST_VALUES);
         Ok(Plan {
@@ -335,7 +749,14 @@ impl CheckInputs {
             request,
             number: captured.sequence,
             sign_in,
+            reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
             inputs,
+            not_tried,
+            secrets,
+            signs_in,
+            is_guarded,
+            captured: measure(&captured),
+            operators,
             left_out,
             is_signed_out: looks_signed_out(&captured),
             oast: session.oast.payload_domain().await,
@@ -360,32 +781,107 @@ impl Plan {
         self.inputs.iter().map(|it| &*it.name).collect()
     }
 
+    fn not_tried(&self) -> Option<String> {
+        let is_any = !self.not_tried.is_empty();
+        is_any.then(|| format!("Not tried: {}", listed(&self.not_tried)))
+    }
+
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
-        AS_IT_IS + MOST_FOR_A_VALUE * self.inputs.len() + self.address_sends()
+        let changed = self.changed();
+        AS_IT_IS + IF_IT_MOVES + self.and_between(changed)
+    }
+
+    fn changed(&self) -> usize {
+        let signs = MOST_FOR_A_VALUE * self.inputs.len();
+        let signs = signs + MOST_FOR_AN_OPERATOR * self.operators();
+        signs + self.reach_sends() + self.address_sends()
+    }
+
+    /// What the person has to know of the password in it: at the end the request as it is
+    /// goes out so often, and once more for a value that is refused in another way.
+    pub(crate) fn warns(&self) -> Option<String> {
+        let between = self.and_between(self.changed()) - self.changed();
+        let as_it_is = AS_IT_IS + IF_IT_MOVES + between + TURNS - 1 + self.inputs.len();
+        let as_it_is = as_it_is.min(self.sends());
+        let says = warns(&self.secrets, self.sends(), Some(as_it_is))?;
+        Some(match self.signs_in {
+            true => {
+                says + " The others are failed sign-ins: a server that counts them for your \
+                        address can lock that out, even with the right password."
+            }
+            false => says,
+        })
+    }
+
+    /// So many changed requests, with those as it is between them.
+    fn and_between(&self, changed: usize) -> usize {
+        match self.is_guarded {
+            true => changed + changed / WRONG_IN_A_ROW,
+            false => changed,
+        }
+    }
+
+    /// How many values get an operator.
+    fn operators(&self) -> usize {
+        let is_one = |it: &&Input| self.operators && it.part != Part::Path;
+        self.inputs.iter().filter(is_one).count()
     }
 
     /// How many go out where nothing reacts.
     fn usual(&self) -> usize {
-        let signs = self.inputs.iter().map(Input::usual).sum::<usize>();
-        AS_IT_IS + signs + self.address_sends()
+        // An operator has a wrong value beside it.
+        let signs = self.inputs.iter().map(Input::usual).sum::<usize>() + 2 * self.operators();
+        let changed = signs + self.usual_reach_sends() + self.address_sends();
+        AS_IT_IS + self.and_between(changed)
     }
 
     /// Why it does not go out: the agent sends nothing that can change data, and
-    /// the person when they have said so.
-    pub(crate) fn refuses(&self, by_agent: bool, said_so: bool) -> Option<String> {
+    /// the person when they have said so. That is a yes to the password in it too, for
+    /// which the agent asks by its card.
+    pub(crate) fn refuses(&self, by_agent: bool, asked: &CheckInputs) -> Option<String> {
         let method = &self.request.request.method;
-        let rest = match by_agent {
-            true => ", so only the person checks its values.",
-            false if said_so => return None,
-            false => ". Confirm that it goes out again and again.",
+        let why = match (self.can_change(), by_agent) {
+            (true, true) => {
+                let why = "can change data each time it is sent, so only the person checks its";
+                return Some(format!("{method} {why} values."));
+            }
+            _ if asked.can_change => return None,
+            (true, false) => {
+                let why = format!("{method} can change data each time it is sent.");
+                let more = self.warns().map(|it| format!(" {it}"));
+                why + &more.unwrap_or_default()
+            }
+            (false, false) if !asked.can_lock => self.warns()?,
+            _ => return None,
         };
-        let can_change = self.can_change();
-        can_change.then(|| format!("{method} can change data each time it is sent{rest}"))
+        Some(format!("{why} Confirm that it goes out again and again."))
     }
 }
 
 // ── Two answers ──
+
+/// What of an answer says nothing after an hour: a page counts what is in stock. A number
+/// alone, and one in JSON, can be all that it says.
+fn counted(captured: &TransactionRecord) -> &'static Regex {
+    static NUMBERS: LazyLock<Regex> = LazyLock::new(|| Regex::new("[0-9]+").expect("valid"));
+    let body = text(captured.response.as_ref()).unwrap_or_default();
+    let seen = visible(&body);
+    let has_words = seen.trim().contains(' ') && seen.contains(char::is_alphabetic);
+    match has_words && from_str::<Value>(&body).is_err() {
+        true => &NUMBERS,
+        false => &NOTHING,
+    }
+}
+
+/// Whether the two sides of a change are the same but for these numbers. They go out of the
+/// change and not out of the page: `compare` knows no token without its digits.
+fn is_a_count(change: &Change, counts: &Regex) -> bool {
+    match (&change.old, &change.new) {
+        (Some(old), Some(new)) => without_sent(old, counts) == without_sent(new, counts),
+        _ => false,
+    }
+}
 
 /// What was sent, in each form that a page can write it in. It stands in the
 /// answer to it alone, and says nothing.
@@ -450,15 +946,19 @@ fn is_like(
         None | Some(Stopped::ManyChanges) => {}
         Some(_) => return None,
     }
+    let says_nothing = |it: &Change| it.noise || is_time_spent(&it.at) || is_length(it, lengths);
+    let is_like = in_body(&found).all(says_nothing);
+    Some(is_like)
+}
+
+/// Whether a page shows how long each value is. Both have to be the length of their
+/// own: `5 results` are none.
+fn is_length(change: &Change, [was, is]: &[Vec<usize>; 2]) -> bool {
     let shows = |text: &Option<String>, of: &[usize]| {
         let number = text.as_ref().and_then(|it| it.parse().ok());
         number.is_some_and(|it| of.contains(&it))
     };
-    // Both have to be the length of their own value: `5 results` are none.
-    let [was, is] = lengths;
-    let is_length = |it: &Change| shows(&it.old, was) && shows(&it.new, is);
-    let is_like = in_body(&found).all(|it| it.noise || is_time_spent(&it.at) || is_length(it));
-    Some(is_like)
+    shows(&change.old, was) && shows(&change.new, is)
 }
 
 /// A number as an answer has it, however its digits are grouped.
@@ -520,10 +1020,14 @@ struct Found {
     shown_by: Answer,
     /// The answer beside it that does not show it, and what does.
     control: Option<(Uuid, Shows)>,
+    /// The host that a browser is sent to, where that is the bug.
+    leads_to: Option<String>,
 }
 
 enum Judged {
     Reacts(Box<Found>),
+    /// It is worth to know, and no fault by itself: the words, and the answer.
+    Told(String, Answer),
     Unclear(String),
 }
 
@@ -547,10 +1051,30 @@ struct Asked {
 
 pub(super) const DIFFER: &str = "its answers do not agree";
 pub(super) const MOVES: &str = "the page changes by itself";
+const ANOTHER: &str = "the request as it is gets another answer now";
+pub(super) const IT_ANSWERS: &str = "the request as it is answers";
 const NOT_SURE: &str = "the check ended before it was sure";
+/// Then the value of a sign-in gets no other sign: the server has counted enough of them.
+const REFUSED: &str = "the server refuses it in another way by now";
 
 fn short() -> String {
     random_name()[..5].to_string()
+}
+
+async fn a_second() {
+    // Hundreds of checks in the tests have a page that shows no time.
+    #[cfg(test)]
+    let waits = tests::WAITS.get();
+    #[cfg(not(test))]
+    let waits = true;
+    if waits {
+        tokio::time::sleep(A_SECOND).await;
+    }
+}
+
+/// Whether a filter in front can have stopped a request, so that the app did not see it.
+fn is_a_filter(answer: &Answer, own: &Answer) -> bool {
+    matches!(answer.status, Some(403 | 406)) && answer.status != own.status
 }
 
 /// Sends the requests of a check, counts them, and compares the answers.
@@ -564,16 +1088,49 @@ pub(super) struct Asker {
     /// signed out.
     pub(super) request: AtOnceRequest,
     is_signed_out: bool,
+    /// The captured answer, and whether an account can lock by what it has.
+    pub(super) captured: Option<Answer>,
+    pub(super) can_lock: bool,
+    /// Whether it has to come again then, and not its status alone.
+    pub(super) has_to_come_again: bool,
+    /// How many changed ones went out in a row, where `WRONG_IN_A_ROW` is the most.
+    in_a_row: Option<usize>,
+    /// Whether it signs in, and with which status a value of it was refused last.
+    signs_in: bool,
+    refused: Option<u16>,
     /// The most that go out.
     most: usize,
     pub(super) sent: usize,
     pub(super) silent: usize,
     /// The row of the last one, which it has without an answer too.
     last: Option<Uuid>,
+    /// With which statuses the server answered.
+    statuses: HashSet<Option<u16>>,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
+    /// The same for the request as it is, whatever is asked for between two of them.
+    settled: Option<&'static str>,
+    /// What can be compared of a page that changes by itself.
+    moves: Option<Arc<Moves>>,
     /// Why nothing can be said of what is asked for now.
     pub(super) doubt: Option<String>,
+    /// The answer to the request as it is, while a server is watched that can block or
+    /// sign out the check: whatever came after that says nothing of a value.
+    own: Option<Answer>,
+    /// The last answer that is another one, and how often it came in a row.
+    news: Option<(Answer, usize)>,
+    /// The first answer of each such row, and what a limit can have answered in the place
+    /// of the app: a refusal, or a row that came before.
+    rows: Vec<Answer>,
+    by_a_limit: Vec<(AtOnceRequest, Answer)>,
+    /// Whether the request as it is went out for this value.
+    looked: bool,
+    /// How many results there are, and how many of them the server gave before it last
+    /// answered the request as it is as ever.
+    results: usize,
+    sure: usize,
+    /// Whether it answers that in another way by now.
+    is_lost: bool,
     /// Answers in the place of a server: a test over many runs would take every
     /// port of the machine.
     #[cfg(test)]
@@ -601,12 +1158,29 @@ impl Asker {
             place: place.to_string(),
             request: request.clone(),
             is_signed_out,
+            captured: None,
+            can_lock: false,
+            has_to_come_again: false,
+            in_a_row: None,
+            signs_in: false,
+            refused: None,
             most,
             sent: 0,
             silent: 0,
             last: None,
+            statuses: HashSet::new(),
             by_status: None,
+            settled: None,
+            moves: None,
             doubt: None,
+            own: None,
+            news: None,
+            rows: Vec::new(),
+            by_a_limit: Vec::new(),
+            looked: false,
+            results: 0,
+            sure: 0,
+            is_lost: false,
             #[cfg(test)]
             stands_in: None,
         }
@@ -615,6 +1189,161 @@ impl Asker {
     /// Sends one request, once. It is an end when no more may go out, and None
     /// when it got no answer that counts.
     pub(super) async fn send(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
+        let Some(own) = self.own.clone() else {
+            return self.send_once(asks).await;
+        };
+        self.is_one_more().await?;
+        let answer = self.send_once(asks).await?;
+        if let Some(answer) = &answer {
+            let status = answer.status.filter(|it| matches!(it, 401 | 403 | 423));
+            if self.signs_in && status.is_some() {
+                let last = std::mem::replace(&mut self.refused, status);
+                if last.is_some_and(|it| Some(it) != status) {
+                    return Err(REFUSED.to_string());
+                }
+            }
+            self.watch(&own, asks, answer).await?;
+        }
+        Ok(answer)
+    }
+
+    /// The right one comes in time where a server can count the wrong ones.
+    async fn is_one_more(&mut self) -> Result<(), Ended> {
+        if self.in_a_row == Some(WRONG_IN_A_ROW) {
+            self.look_between().await?;
+        }
+        self.in_a_row = self.in_a_row.map(|it| it + 1);
+        Ok(())
+    }
+
+    /// Asks for the request as it is where the server can have enough of the check.
+    async fn watch(
+        &mut self,
+        own: &Answer,
+        asks: &AtOnceRequest,
+        answer: &Answer,
+    ) -> Result<(), Ended> {
+        if self.is_same(own, answer, own).await {
+            self.news = None;
+            return Ok(());
+        }
+        let is_on = match self.news.clone() {
+            Some((last, _)) => self.is_same(&last, answer, own).await,
+            None => false,
+        };
+        if self.by_a_limit.len() < MOST_AGAIN {
+            let mut is_one = is_a_filter(answer, own);
+            if !is_one && !is_on {
+                for row in self.rows.clone() {
+                    is_one = is_one || self.is_same(&row, answer, own).await;
+                }
+                if !is_one && self.rows.len() < MOST_AGAIN {
+                    self.rows.push(Arc::clone(answer));
+                }
+            }
+            if is_one {
+                self.by_a_limit.push((asks.clone(), Arc::clone(answer)));
+            }
+        }
+        let times = match self.news.take() {
+            Some((_, times)) if is_on => times + 1,
+            _ => 1,
+        };
+        self.news = Some((Arc::clone(answer), times));
+        if times < IN_A_ROW || self.looked {
+            return Ok(());
+        }
+        self.look_between().await
+    }
+
+    /// Why nothing can be said of a value where no answer shows anything: a limit that
+    /// lets some requests pass answers one of them in another way by now, and a filter
+    /// does not.
+    async fn is_limited(&mut self) -> Result<Option<String>, Ended> {
+        let again = std::mem::take(&mut self.by_a_limit);
+        let Some(own) = self.own.clone().filter(|_| !again.is_empty()) else {
+            return Ok(None);
+        };
+        a_second().await;
+        for (asks, was) in again {
+            self.is_one_more().await?;
+            let Some(answer) = self.send_once(&asks).await? else {
+                return Ok(Some(self.unclear()));
+            };
+            if !self.is_same(&was, &answer, &own).await {
+                return Ok(Some(match was.status.unwrap_or_default() {
+                    status @ 400.. => format!("the server answers {status} now and then"),
+                    _ => DIFFER.to_string(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn look_between(&mut self) -> Result<(), Ended> {
+        self.looked = true;
+        let looked = self.look().await;
+        (self.news, self.in_a_row) = (None, self.in_a_row.map(|_| 0));
+        match looked {
+            // It says nothing of the server, and the end of the check asks again.
+            Err(why) if why == MOVES => {
+                self.is_lost = false;
+                Ok(())
+            }
+            looked => looked,
+        }
+    }
+
+    /// Whether two answers are one, of which nobody has to know why. An error has its
+    /// number and its time, so its status is enough.
+    async fn is_same(&mut self, one: &Answer, other: &Answer, own: &Answer) -> bool {
+        let kept = (self.by_status, self.doubt.take());
+        if one.status != own.status {
+            self.by_status = Some(MOVES);
+        }
+        let is_same = self.alike(one, other, &NOTHING).await == Some(true);
+        (self.by_status, self.doubt) = kept;
+        is_same
+    }
+
+    /// The request as it is once more: whether it still gets its own answer.
+    async fn look(&mut self) -> Result<(), Ended> {
+        let kept = std::mem::replace(&mut self.by_status, self.settled);
+        let looked = self.look_once().await;
+        self.by_status = kept;
+        match &looked {
+            Ok(()) => self.sure = self.results,
+            Err(why) => self.is_lost = why != STOPPED,
+        }
+        looked
+    }
+
+    async fn look_once(&mut self) -> Result<(), Ended> {
+        let asks = self.request.clone();
+        let answer = self.send_once(&asks).await?;
+        let (Some(answer), Some(own)) = (answer, self.own.clone()) else {
+            return Err(self.unclear());
+        };
+        let is_its_own = self.alike(&own, &answer, &NOTHING).await;
+        match answer.status.unwrap_or_default() {
+            _ if is_its_own == Some(true) => Ok(()),
+            _ if looks_signed_out(&answer) && !self.is_signed_out => Err(SIGNED_OUT.to_string()),
+            status if answer.status != own.status => Err(format!("{IT_ANSWERS} {status} now")),
+            _ if is_its_own.is_none() => Err(self.unclear()),
+            _ => {
+                let is_news = match self.news.clone() {
+                    Some((last, _)) => self.is_same(&last, &answer, &own).await,
+                    None => false,
+                };
+                Err(match is_news || self.moves.is_none() {
+                    true => ANOTHER.to_string(),
+                    false => MOVES.to_string(),
+                })
+            }
+        }
+    }
+
+    async fn send_once(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
         // Whatever is wrong here, the person said yes to so many.
         if self.sent == self.most {
             return Err("all that was counted went out".to_string());
@@ -652,6 +1381,7 @@ impl Asker {
         asks: &AtOnceRequest,
         record: TransactionRecord,
     ) -> Result<Option<Answer>, Ended> {
+        self.statuses.insert(record.status);
         if let Some(status @ (429 | 503)) = record.status {
             return Err(format!("the server answers {status}"));
         }
@@ -663,6 +1393,17 @@ impl Asker {
             return Ok(None);
         }
         Ok(Some(Arc::new(record)))
+    }
+
+    /// What is to say where nothing came of a request whose own answer is `base`: a server
+    /// that refuses it has not read its values.
+    pub(super) fn refusal(&self, base: &Answer) -> Option<String> {
+        let is_one = |it: &u16| *it >= 400 || looks_signed_out(base);
+        let status = base.status.filter(is_one)?;
+        Some(match self.statuses.len() {
+            1 => format!("Each request got {status}, so nothing can be said"),
+            _ => format!("The request as it is gets {status}, so nothing can be said"),
+        })
     }
 
     /// Whether two answers are alike. None when nobody can tell, so ask for the
@@ -686,11 +1427,22 @@ impl Asker {
     ) -> Option<bool> {
         let (one, other, echo) = (Arc::clone(one), Arc::clone(other), echo.clone());
         let by_status = self.by_status.is_some();
+        let moves = self.moves.clone();
+        let doubt = match &moves {
+            Some(_) => MOVES,
+            None => "its answers cannot be compared",
+        };
         // A long body takes a while to read.
-        let like = move || is_like(&one, &other, &echo, &lengths, by_status);
+        let like = move || match moves {
+            Some(moves) if by_status => {
+                Some(one.status == other.status && moves.lead_alike(&one, &other, &echo))
+            }
+            Some(moves) => moves.are_alike(&one, &other, &echo, &lengths),
+            None => is_like(&one, &other, &echo, &lengths, by_status),
+        };
         let like = tokio::task::spawn_blocking(like).await.ok().flatten();
         if like.is_none() {
-            self.doubt = Some("its answers cannot be compared".to_string());
+            self.doubt = Some(doubt.to_string());
         }
         like
     }
@@ -707,11 +1459,22 @@ impl Asker {
         let base = base.ok_or_else(|| self.unclear())?;
         let status = base.status.unwrap_or_default();
         if status >= 500 {
-            return Err(format!("the request as it is answers {status}"));
+            return Err(format!("{IT_ANSWERS} {status}"));
         }
         if looks_signed_out(&base) && !self.is_signed_out {
             return Err(SIGNED_OUT.to_string());
         }
+        if let Some(captured) = self.captured.clone() {
+            if captured.status != base.status {
+                return Err(format!("{IT_ANSWERS} {status} now"));
+            }
+            let answer = Arc::clone(&base);
+            let look = move || came_again(&captured, &answer);
+            if self.has_to_come_again && !tokio::task::spawn_blocking(look).await.unwrap_or(false) {
+                return Err(ANOTHER.to_string());
+            }
+        }
+        a_second().await;
         let again = self.send(&asks).await?;
         let again = again.ok_or_else(|| self.unclear())?;
         if base.status != again.status {
@@ -724,6 +1487,48 @@ impl Asker {
         };
         Ok([base, again])
     }
+
+    /// The same for Check inputs. More answers show what of a page that changes by
+    /// itself holds still.
+    async fn settle(&mut self) -> Result<Answer, Ended> {
+        let mut answers = self.first().await?.to_vec();
+        let base = Arc::clone(&answers[0]);
+        let captured = self.captured.clone().filter(|_| !self.can_lock);
+        let mut moves = self.by_status == Some(MOVES);
+        if self.by_status.is_none() {
+            let [one, other] = [&answers[0], &answers[1]].map(Arc::clone);
+            let look = move || in_body(&compare((&*one).into(), (&*other).into())).count() > 0;
+            // A short token looks random in these two and not in each, and an advertisement
+            // out of four is the same one in both now and then.
+            moves = tokio::task::spawn_blocking(look).await.unwrap_or(false);
+            if let Some(captured) = &captured {
+                moves |= self.alike(captured, &base, &NOTHING).await == Some(false);
+            }
+        }
+        if moves {
+            let asks = self.request.clone();
+            for _ in 0..IF_IT_MOVES {
+                let more = self.send(&asks).await?;
+                let Some(more) = more.filter(|it| it.status == base.status) else {
+                    self.by_status = Some(MOVES);
+                    return Ok(base);
+                };
+                answers.push(more);
+            }
+            let learned = tokio::task::spawn_blocking(move || Moves::of(&answers));
+            self.moves = learned.await.ok().flatten().map(Arc::new);
+            self.by_status = self.moves.is_none().then_some(MOVES);
+        }
+        // It is the measure of what is accepted.
+        if let (Some(captured), None) = (captured, self.by_status) {
+            if self.alike(&captured, &base, &NOTHING).await == Some(false)
+                && self.alike(&captured, &base, counted(&captured)).await == Some(false)
+            {
+                return Err(ANOTHER.to_string());
+            }
+        }
+        Ok(base)
+    }
 }
 
 struct Run {
@@ -733,8 +1538,8 @@ struct Run {
 
 impl Run {
     async fn go(mut self) -> Result<Outcome, String> {
-        let base = match self.asker.first().await {
-            Ok([base, _]) => base,
+        let base = match self.asker.settle().await {
+            Ok(base) => base,
             Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
@@ -745,10 +1550,17 @@ impl Run {
                 })
             }
         };
+        (self.asker.own, self.asker.settled) = (Some(Arc::clone(&base)), self.asker.by_status);
         let (mut values, mut stopped) = (Vec::new(), None);
-        for input in self.plan.inputs.clone() {
+        // What is proven by itself: no page has to keep still for it.
+        let (mut proven, mut checked) = (Vec::new(), 0);
+        let inputs = self.plan.inputs.clone().into_iter();
+        for (input, reaches) in inputs.zip(self.plan.reaches.clone()) {
             self.asker.doubt = None;
+            (self.asker.looked, self.asker.results) = (false, values.len());
+            (self.asker.rows, self.asker.by_a_limit) = Default::default();
             let name = input.name.clone();
+            self.asker.refused = None;
             let (base, word) = (Arc::clone(&base), short());
             let plain = None;
             let mut asked = Asked {
@@ -757,42 +1569,84 @@ impl Run {
                 word,
                 plain,
             };
-            match self.check(&mut asked).await {
-                Ok(Some(judged)) => values.push((name, Some(judged))),
-                Ok(None) => {
+            let mut reached = Vec::new();
+            let mut went = match self.check(&mut asked).await {
+                Ok(judged) => {
                     let why = self.asker.by_status.map(str::to_string);
-                    values.push((name, self.asker.doubt.take().or(why).map(Judged::Unclear)));
+                    let doubt = || self.asker.doubt.take().or(why).map(Judged::Unclear);
+                    let judged = judged.or_else(doubt);
+                    values.push((name.clone(), judged));
+                    self.reaches(&asked, &reaches, &mut reached).await
                 }
                 Err(why) => {
-                    stopped = Some(why);
-                    break;
+                    if self.asker.is_lost {
+                        values.push((name.clone(), None));
+                    }
+                    Err(why)
+                }
+            };
+            if went.as_ref().is_err_and(|why| why == REFUSED) {
+                // The right one again, as many servers count the wrong ones in a row.
+                went = self.asker.look_between().await;
+                let judged = Judged::Unclear(REFUSED.to_string());
+                values.push((name.clone(), Some(judged)));
+            }
+            for judged in reached {
+                match judged {
+                    Judged::Reacts(_) => proven.push((name.clone(), Some(judged))),
+                    _ => values.push((name.clone(), Some(judged))),
                 }
             }
+            let is_told = |(it, judged): &(String, Option<Judged>)| *it == name && judged.is_some();
+            if went.is_ok() && !values.iter().chain(&proven).any(is_told) {
+                went = self.asker.is_limited().await.map(|why| {
+                    let judged = why.map(Judged::Unclear);
+                    values.extend(judged.map(|it| (name.clone(), Some(it))));
+                });
+            }
+            if let Err(why) = went {
+                // Nothing came of it by then, which is not all that can.
+                let is_lost = self.asker.is_lost;
+                values.retain(|(it, judged)| *it != name || judged.is_some() || is_lost);
+                stopped = Some(why);
+                break;
+            }
+            checked += 1;
         }
-        let is_one = |(_, judged): &(_, _)| matches!(judged, Some(Judged::Reacts(_)));
+        let is_one =
+            |(_, judged): &(_, _)| matches!(judged, Some(Judged::Reacts(_) | Judged::Told(..)));
         let reacts = values.iter().any(is_one);
-        let mut last = match stopped {
+        self.asker.results = values.len();
+        let mut last = match &stopped {
+            Some(why) if self.asker.is_lost => Err(why.clone()),
             Some(_) => Err(NOT_SURE.to_string()),
-            None => self.last(&base, reacts).await,
+            None => self.last(reacts).await,
         };
+        self.asker.looked = true;
+        if !self.plan.is_guarded {
+            self.asker.own = None;
+        }
+        if let (Err(why), true) = (&last, self.asker.is_lost) {
+            let sure = values.iter().take(self.asker.sure).map(|(name, _)| name);
+            checked = sure.collect::<HashSet<_>>().len();
+            for (_, judged) in values.iter_mut().skip(self.asker.sure) {
+                judged.get_or_insert_with(|| Judged::Unclear(why.clone()));
+            }
+        }
         // Then it was not sure of the page yet.
         if last.as_ref().is_err_and(|why| why == STOPPED) {
             stopped = last.err();
             last = Err(NOT_SURE.to_string());
         }
-        let checked = values.len();
-        let mut called = Vec::new();
         if stopped.is_none() {
             let (found, went) = self.addresses().await;
-            (called, stopped) = (found, went.err());
+            proven.extend(found.into_iter().map(|(name, it)| (name, Some(it))));
+            stopped = went.err();
         }
         let mut told: Vec<Checked> = Vec::new();
-        // The proof of a call is the call: no page has to keep still for it.
-        let called = called
-            .into_iter()
-            .map(|(name, it)| (name, Some(it), &Ok(())));
+        let proven = proven.into_iter().map(|(name, it)| (name, it, &Ok(())));
         let values = values.into_iter().map(|(name, it)| (name, it, &last));
-        for (name, judged, last) in values.chain(called) {
+        for (name, judged, last) in values.chain(proven) {
             let mut value = Checked {
                 name,
                 came: Came::Nothing,
@@ -809,7 +1663,12 @@ impl Run {
                     (value.came, value.says) = (Came::Reacts, Some(found.says));
                     value.request = id;
                 }
-                (Some(Judged::Reacts(_)), Err(why)) => {
+                (Some(Judged::Told(says, shown_by)), Ok(())) => {
+                    value.request = Some(shown_by.id);
+                    value.number = number_of(&self.asker.sender.session, value.request).await;
+                    (value.came, value.says) = (Came::Reacts, Some(says));
+                }
+                (Some(Judged::Reacts(_) | Judged::Told(..)), Err(why)) => {
                     (value.came, value.says) = (Came::Unclear, Some(why.clone()));
                 }
                 (Some(Judged::Unclear(why)), _) => {
@@ -824,12 +1683,23 @@ impl Run {
                 _ => told.push(value),
             }
         }
+        let refusal = self.asker.refusal(&base);
+        let refusal = refusal.filter(|_| told.iter().all(|it| it.came != Came::Reacts));
+        for value in told.iter_mut().filter(|it| it.came == Came::Nothing) {
+            if let Some(why) = &refusal {
+                (value.came, value.says) = (Came::Unclear, Some(why.clone()));
+            }
+        }
         told.sort_by_key(|it| it.came);
         let of = count_of(self.plan.inputs.len(), "value");
         let done = format!("{checked} of {of}");
         let stopped = stopped.map(|why| ended_early(&done, &why, self.asker.sent));
+        let mut says = in_words(self.plan.inputs.len(), &told, stopped, refusal);
+        if let Some(it) = self.plan.not_tried() {
+            says += &format!(" {it}.");
+        }
         Ok(Outcome {
-            says: in_words(self.plan.inputs.len(), &told, stopped),
+            says,
             checked,
             sent: self.asker.sent,
             values: told,
@@ -838,16 +1708,12 @@ impl Run {
 
     /// The request as it is once more. One server of several can fail, and its
     /// turn comes, or the page is another one by now.
-    async fn last(&mut self, base: &Answer, reacts: bool) -> Result<(), String> {
-        let asks = self.plan.request.clone();
+    async fn last(&mut self, reacts: bool) -> Result<(), String> {
         let times = if reacts { TURNS } else { 1 };
-        let left = self.plan.sends() - self.plan.address_sends() - self.asker.sent;
+        let addresses = self.plan.and_between(self.plan.address_sends());
+        let left = self.plan.sends() - addresses - self.asker.sent;
         for _ in 0..times.min(left) {
-            let answer = self.asker.send(&asks).await?;
-            let answer = answer.ok_or_else(|| self.asker.unclear())?;
-            if self.asker.alike(base, &answer, &NOTHING).await != Some(true) {
-                return Err(MOVES.to_string());
-            }
+            self.asker.look().await?;
         }
         Ok(())
     }
@@ -918,6 +1784,11 @@ impl Run {
         if let Some(judged) = self.templates(asked).await? {
             return Ok(Some(judged));
         }
+        if self.plan.operators && input.part != Part::Path {
+            if let Some(judged) = self.operator(asked).await? {
+                return Ok(Some(judged));
+            }
+        }
         match input.part {
             // The rule that judges a page knows no value of a path.
             Part::Path => Ok(None),
@@ -935,6 +1806,20 @@ impl Run {
         echo: &Regex,
         plain: bool,
     ) -> Result<Pair, Ended> {
+        let by_status = self.asker.by_status;
+        let pair = self.rounds(asked, pairs, echo, plain).await;
+        self.asker.by_status = by_status;
+        pair
+    }
+
+    async fn rounds(
+        &mut self,
+        asked: &mut Asked,
+        pairs: [(String, String); ROUNDS],
+        echo: &Regex,
+        plain: bool,
+    ) -> Result<Pair, Ended> {
+        let mut opened = Vec::new();
         let mut shown: Option<(Answer, Answer)> = None;
         for (round, (one, two)) in pairs.into_iter().enumerate() {
             let mut answers = [None, None];
@@ -952,6 +1837,9 @@ impl Run {
                         }
                         _ => self.is_closed(asked, &answer, text, echo, plain).await,
                     };
+                    if at == 0 {
+                        opened.push(Arc::clone(&answer));
+                    }
                     answers[at] = Some(answer);
                 }
                 match round {
@@ -962,6 +1850,13 @@ impl Run {
             }
             if let ([Some(one), Some(two)], None) = (answers, &shown) {
                 shown = Some((one, two));
+            }
+        }
+        if let (Some(moves), None) = (self.asker.moves.clone(), self.asker.by_status) {
+            let echo = echo.clone();
+            let share = move || moves.share(&opened, &echo);
+            if tokio::task::spawn_blocking(share).await.ok() != Some(true) {
+                return Ok(Pair::Unclear(MOVES.to_string()));
             }
         }
         Ok(shown.map_or(Pair::Nothing, |(one, two)| Pair::Differ(one, two)))
@@ -976,12 +1871,14 @@ impl Run {
         echo: &Regex,
         plain: bool,
     ) -> Result<bool, Ended> {
-        // A filter in front stops the sign, and the app does not see it.
-        let is_filter = matches!(answer.status, Some(403 | 406));
         let beside = |other: &str| [other, text].map(|it| lengths(&asked.input.value, it));
         let (as_it_is, with_word) = (beside(""), beside(&asked.word));
         let base = &asked.base;
-        if is_filter && answer.status != base.status
+        // Another status tells enough, whatever else changes in the page.
+        if self.asker.moves.is_some() && answer.status != base.status {
+            self.asker.by_status = Some(MOVES);
+        }
+        if is_a_filter(answer, base)
             || self.asker.alike_but(base, answer, echo, as_it_is).await != Some(false)
         {
             return Ok(false);
@@ -989,17 +1886,27 @@ impl Run {
         if !plain {
             return Ok(true);
         }
-        if asked.plain.is_none() {
-            let asks = asked.input.put(&self.plan.request, "", &asked.word);
-            asked.plain = self.asker.send(&asks).await?;
-        }
-        Ok(match &asked.plain {
+        Ok(match self.plain(asked).await? {
             Some(plain) => {
-                let like = self.asker.alike_but(plain, answer, echo, with_word);
+                // Nobody asked twice for the page that letters get, so it can change by
+                // itself although that of the request does not.
+                if answer.status != asked.base.status && answer.status != plain.status {
+                    self.asker.by_status = Some(MOVES);
+                }
+                let like = self.asker.alike_but(&plain, answer, echo, with_word);
                 like.await == Some(false)
             }
             None => false,
         })
+    }
+
+    /// The answer to the value with letters behind it.
+    async fn plain(&mut self, asked: &mut Asked) -> Result<Option<Answer>, Ended> {
+        if asked.plain.is_none() {
+            let asks = asked.input.put(&self.plan.request, "", &asked.word);
+            asked.plain = self.asker.send(&asks).await?;
+        }
+        Ok(asked.plain.clone())
     }
 
     async fn is_closed(
@@ -1062,14 +1969,17 @@ impl Run {
 
     /// Whether the server works out what a template would.
     async fn templates(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
-        // Those that no engine reads as a mistake of its own beside each other.
+        // Those that no engine reads as a mistake of its own beside each other. MySQL
+        // takes `#` for a comment up to the end of the line: without a line break behind
+        // it, the statement loses its WHERE and changes each row.
         for marks in [[("{{", "}}"), ("${", "}")], [("#{", "}"), ("<%=", "%>")]] {
             let mut shown = None;
             for round in 0..2 {
                 let number = || rand::thread_rng().gen_range(1_001..10_000_u64);
                 let (one, two) = (number(), number());
                 let text = marks.map(|(open, close)| format!("{open}{one}*{two}{close}"));
-                let asks = asked.input.put(&self.plan.request, "", &text.concat());
+                let text = text.concat() + "\n";
+                let asks = asked.input.put(&self.plan.request, "", &text);
                 let mut product = None;
                 if let Some(answer) = self.asker.send(&asks).await? {
                     let (base, its) = (Arc::clone(&asked.base), Arc::clone(&answer));
@@ -1096,6 +2006,7 @@ impl Run {
                     says,
                     shown_by: answer,
                     control: Some((asked.base.id, Shows::Text(product))),
+                    leads_to: None,
                 }))));
             }
         }
@@ -1105,25 +2016,49 @@ impl Run {
     /// Whether a sign comes back in a page as it was sent, by the rule of the
     /// scanner. That one can have listed the value a moment ago.
     async fn page(&mut self, asked: &Asked) -> Result<Option<Judged>, Ended> {
-        let (word, input) = (&asked.word, &asked.input);
-        // Often one of them is escaped and another is not, so the rule gets each
-        // as if it had been sent alone.
-        let signs = [
-            format!("{word}<{word}>"),
-            format!("{word}\""),
-            format!("{word}'"),
+        let word = &asked.word;
+        let markup = format!("{word}<{word}>");
+        // Often one of them is escaped and another is not. A quote needs more behind it, or
+        // the rule takes it for one of the page.
+        let signs = vec![
+            markup.clone(),
+            format!("{word}\"{word}"),
+            format!("{word}'{word}"),
         ];
+        let (found, answer) = self.comes_back(asked, signs).await?;
+        let Some(answer) = answer.filter(|_| found.is_none()) else {
+            return Ok(found);
+        };
+        let look = move || returned_input::is_in_a_script(&answer, &markup);
+        if !tokio::task::spawn_blocking(look).await.unwrap_or_default() {
+            return Ok(None);
+        }
+        // The word behind it keeps the script from ending here.
+        let ends = vec![format!("{word}</script{word}")];
+        Ok(self.comes_back(asked, ends).await?.0)
+    }
+
+    /// What the rule finds of each of these, as if it had been sent alone, and the answer
+    /// to them all.
+    async fn comes_back(
+        &mut self,
+        asked: &Asked,
+        signs: Vec<String>,
+    ) -> Result<(Option<Judged>, Option<Answer>), Ended> {
+        let input = &asked.input;
         let asks = input.put(&self.plan.request, "", &signs.concat());
         let Some(answer) = self.asker.send(&asks).await? else {
-            return Ok(None);
+            return Ok((None, None));
         };
-        let alone = signs.map(|sign| {
+        let alone = signs.into_iter().map(|sign| {
             let (mut record, asks) = ((*answer).clone(), input.only(&self.plan.request, &sign));
             record.path = asks.request.path;
             record.request.body_preview = asks.request.body;
             record
         });
-        let (store, word) = (Arc::clone(&self.asker.sender.session.store), word.clone());
+        let alone: Vec<_> = alone.collect();
+        let store = Arc::clone(&self.asker.sender.session.store);
+        let word = asked.word.clone();
         let look = move || {
             let found = |it| returned_input::findings(&store, it, |_| false);
             // Another value of the request can come back too.
@@ -1131,15 +2066,17 @@ impl Run {
             found.find(|it| it.evidence.contains(&word))
         };
         let found = tokio::task::spawn_blocking(look).await.ok().flatten();
-        Ok(found.map(|mut finding| {
+        let found = found.map(|mut finding| {
             finding.path = answer.path.clone();
             Judged::Reacts(Box::new(Found {
                 says: finding.title.clone(),
                 finding,
-                shown_by: answer,
+                shown_by: Arc::clone(&answer),
                 control: None,
+                leads_to: None,
             }))
-        }))
+        });
+        Ok((found, Some(answer)))
     }
 
     /// What an answer shows beside another one, each with what was sent for it.
@@ -1155,24 +2092,29 @@ impl Run {
         let (its, other) = (status(&answer), status(&control));
         let says = match its == other {
             true => format!("{title}: {sent} gives another answer than {harmless}"),
+            false if harmless == WRONG => {
+                format!("{title}: {sent} gives {its}, {harmless} {other}")
+            }
             false => format!("{title}: {sent} gives {its}, {harmless} gives {other}"),
         };
         let (one, two) = (Arc::clone(&control), Arc::clone(&answer));
+        let moves = self.asker.moves.clone();
+        let echo = echo(&[sent, harmless]);
         let evidence = tokio::task::spawn_blocking(move || {
             let found = compare((&*one).into(), (&*two).into());
-            let new = in_body(&found)
-                .filter(|it| !it.noise)
-                .find_map(|it| it.new.clone());
-            new.unwrap_or_default()
-                .chars()
-                .take(MOST_EVIDENCE)
-                .collect::<String>()
+            match moves {
+                Some(moves) => moves.first_new(&one, &two, &echo),
+                None => in_body(&found)
+                    .filter(|it| !it.noise)
+                    .find_map(|it| it.new.clone()),
+            }
         });
-        let evidence = evidence.await.unwrap_or_default();
+        let evidence = evidence.await.ok().flatten().unwrap_or_default();
         Judged::Reacts(Box::new(Found {
             finding: self.finding(title, severity, &says, why, &evidence, &answer),
             says,
             control: (its != other).then_some((control.id, Shows::Status(its))),
+            leads_to: None,
             shown_by: answer,
         }))
     }
@@ -1195,15 +2137,20 @@ impl Run {
             category: INPUTS.to_string(),
             title,
             detail: format!("{says}. It did so each time. {why}"),
-            evidence: evidence.to_string(),
+            // Before the cut, or half a password stays.
+            evidence: text_without(evidence, &self.plan.secrets)
+                .chars()
+                .take(MOST_EVIDENCE)
+                .collect(),
             scheme: shown_by.scheme.clone(),
             host: shown_by.host.clone(),
             // Without the sign, so that a second check finds it listed.
-            path: self.plan.request.request.path.clone(),
+            path: without(&self.plan.request.request.path, &self.plan.secrets),
             location: None,
             check: None,
             hidden: false,
             also_at: Vec::new(),
+            digest: String::new(),
         }
     }
 
@@ -1216,6 +2163,10 @@ impl Run {
             let check =
                 FindingCheck::new(state, session, shown_by, Some(control), Some(vec![shows]));
             finding.check = check.await.ok().flatten();
+            if let Some(check) = &mut finding.check {
+                check.control = without(&check.control, &self.plan.secrets);
+                check.leads_to = found.leads_to.clone();
+            }
         }
         let generation = session.scanner.clear_generation();
         let mut id = session.list_finding(finding.clone(), generation).await;
@@ -1237,8 +2188,49 @@ impl Run {
     }
 }
 
-fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String {
-    let whys: Vec<_> = told.iter().filter(|it| it.came == Came::Unclear).collect();
+/// The requests that the findings of this check are of. A Retest sends one again
+/// as the person or the agent, so its row has no note of this check, and the
+/// passive scan would say of it what the finding says.
+pub(crate) struct Retested(HashSet<[String; 5]>);
+
+impl Retested {
+    pub(crate) async fn of(session: &SessionContext) -> Self {
+        let mut asked = HashSet::new();
+        for id in session.scanner.requests_of_inputs().await {
+            let record = session.store.get(id).await;
+            asked.extend(record.as_ref().map(Self::asked));
+        }
+        Self(asked)
+    }
+
+    fn asked(record: &TransactionRecord) -> [String; 5] {
+        let body = &record.request.body_preview;
+        [
+            &record.method,
+            &record.scheme,
+            &record.host,
+            &record.path,
+            body,
+        ]
+        .map(String::clone)
+    }
+
+    pub(crate) fn leave_out(&self, record: &TransactionRecord, found: &mut Vec<ScannerFinding>) {
+        let is_its_own = |it: &ScannerFinding| is_proved_by_inputs(it, record);
+        if found.iter().any(is_its_own) && self.0.contains(&Self::asked(record)) {
+            found.retain(|it| !is_its_own(it));
+        }
+    }
+}
+
+fn in_words(
+    values: usize,
+    told: &[Checked],
+    stopped: Option<String>,
+    refusal: Option<String>,
+) -> String {
+    let is_unclear = |it: &&Checked| it.came == Came::Unclear && it.says != refusal;
+    let whys: Vec<_> = told.iter().filter(is_unclear).collect();
     let reacted = told.iter().filter(|it| it.came == Came::Reacts);
     let reacted = reacted.map(|it| &it.name).collect::<HashSet<_>>().len();
     let of = count_of(values, "value");
@@ -1246,7 +2238,13 @@ fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String 
     match (stopped, reacted) {
         (Some(stopped), _) => says.push(stopped),
         (None, 0) if whys.len() == values => {}
-        (None, 0) => says.push("Nothing reacted".to_string()),
+        (None, 0) => {
+            says.push(
+                refusal
+                    .clone()
+                    .unwrap_or_else(|| "Nothing reacted".to_string()),
+            );
+        }
         (None, _) => says.push(format!("{reacted} of {of} reacted")),
     }
     if let Some(first) = whys.first() {
@@ -1254,7 +2252,9 @@ fn in_words(values: usize, told: &[Checked], stopped: Option<String>) -> String 
         let one = first
             .says
             .as_ref()
-            .filter(|_| whys.iter().all(|it| it.says == first.says));
+            .filter(|_| whys.iter().all(|it| it.says == first.says))
+            // It stands there already, as why the check ended.
+            .filter(|why| !says.iter().any(|it| it.ends_with(&***why)));
         says.push(match one {
             Some(why) => format!("{unclear}: {why}"),
             None => unclear,
@@ -1297,16 +2297,21 @@ async fn checked(
     if let Some(says) = plan.addresses() {
         answer["addresses"] = says.into();
     }
+    let tries = plan.tries();
+    if !tries.is_empty() {
+        answer["tries"] = tries.into();
+    }
     if asked.preview {
         answer["preview"] = true.into();
         answer["values"] = plan.names().into();
         answer["left_out"] = plan.left_out.into();
         answer["can_change"] = plan.can_change().into();
+        answer["can_lock"] = can_lock(&plan.secrets).into();
         answer["usual"] = plan.usual().into();
         answer["planned"] = plan.sends().into();
         return Ok(answer);
     }
-    if let Some(why) = plan.refuses(agent_token(headers).is_some(), asked.can_change) {
+    if let Some(why) = plan.refuses(agent_token(headers).is_some(), &asked) {
         return Err(refused(why));
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
@@ -1314,7 +2319,10 @@ async fn checked(
     wait_for(state, session, headers, INPUTS_NOTE, |sender| async move {
         let (sign_in, place) = (&plan.sign_in, &plan.place);
         let (request, is_signed_out) = (&plan.request, plan.is_signed_out);
-        let asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        let mut asker = Asker::new(sender, sign_in, place, request, is_signed_out, plan.sends());
+        (asker.captured, asker.can_lock) = (plan.captured.clone(), can_lock(&plan.secrets));
+        asker.has_to_come_again = has_to_come_again(&plan.secrets);
+        (asker.signs_in, asker.in_a_row) = (plan.signs_in, plan.is_guarded.then_some(0));
         let run = Run { asker, plan };
         let outcome = serde_json::json!(run.go().await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {

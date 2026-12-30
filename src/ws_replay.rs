@@ -42,6 +42,10 @@ pub struct WsReplayFrame {
     pub body_size: usize,
     #[serde(default)]
     pub preview_truncated: bool,
+    /// When the connection opened, in its first frame. Only the page sets it,
+    /// which keeps the frames of the connections before in the same tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<String>,
 }
 
 /// Status of a WS replay connection.
@@ -237,6 +241,7 @@ impl WsReplayConnection {
             body_encoding: encoding,
             body_size: size,
             preview_truncated,
+            connected_at: None,
         };
         self.frame_counter += 1;
         self.frames.push(frame);
@@ -995,6 +1000,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             body_size: 0,
             preview_truncated: false,
+            connected_at: None,
         }
     }
 

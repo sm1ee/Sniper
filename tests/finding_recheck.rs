@@ -265,16 +265,23 @@ impl Fixture {
         }
     }
 
-    /// The error that `sniper-cli findings retest` gives.
-    async fn retest_by_cli(&self, id: Uuid) -> Value {
+    /// What `sniper-cli findings` prints to an agent that drives it.
+    async fn cli(&self, args: &[&str]) -> Value {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
             .env("SNIPER_DATA_DIR", &self.dir)
+            .env("SNIPER_ACTOR", "Codex")
             .args(["--output", "compact", "--api", &self.api])
-            .args(["findings", "retest", "--yes", "--id", &id.to_string()])
+            .args(["findings", "--yes"])
+            .args(args)
             .output()
             .await
             .unwrap();
-        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    /// The error that `sniper-cli findings retest` gives.
+    async fn retest_by_cli(&self, id: Uuid) -> Value {
+        let answer = self.cli(&["retest", "--id", &id.to_string()]).await;
         answer["error"].clone()
     }
 
@@ -329,6 +336,11 @@ impl Fixture {
     }
 }
 
+/// The same for a value that is hidden from the agent, or it could try letters until
+/// one is right.
+const NOT_IN_IT: &str = "The response of the request does not show this. A value that signs in, \
+     such as a token, counts as not there.";
+
 // The control says that the condition tells the bug from what is normal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
@@ -348,16 +360,8 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
             attack,
             "The control request gives the same.",
         ),
-        (
-            json!([{ "text": "\"owner\":\"eve\"" }]),
-            control,
-            "The response of the request does not show this.",
-        ),
-        (
-            json!([bob.clone(), { "status": 500 }]),
-            control,
-            "The response of the request does not show this.",
-        ),
+        (json!([{ "text": "\"owner\":\"eve\"" }]), control, NOT_IN_IT),
+        (json!([bob.clone(), { "status": 500 }]), control, NOT_IN_IT),
         (
             json!([]),
             control,
@@ -403,6 +407,76 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
             .await;
         assert_eq!(fixture.says(added.unwrap()).await, "Not checked");
     }
+}
+
+// Who drives Sniper from outside has no tool for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_is_added_from_the_command_line_and_checked_again() {
+    let fixture = Fixture::start().await;
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let control = fixture.capture("GET", 1001, ALICE).await;
+    let store = &fixture.state.session().await.store;
+    let number = store.get(attack).await.unwrap().sequence.to_string();
+    let sent = fixture.seen().len();
+    let add = |record: &str, shows: &str| {
+        let line =
+            format!("add --severity high --record {record} --control {control} --shows {shows}");
+        let mut args: Vec<_> = line.split(' ').map(str::to_string).collect();
+        args.extend(["--title", "Any order can be read"].map(str::to_string));
+        args.extend(["--detail", "No owner check."].map(str::to_string));
+        let fixture = &fixture;
+        async move {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            fixture.cli(&args).await
+        }
+    };
+    let bob = r#"{"text":"\"owner\":\"bob\""}"#;
+    // The sentence of the server, and none of its own.
+    let same = add(&number, r#"{"status":200}"#).await;
+    let message = same["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("The control request gives the same."),
+        "{same}"
+    );
+    let unknown = add("999", bob).await;
+    let message = unknown["error"]["message"].as_str().unwrap();
+    assert!(message.contains("HTTP has no request #999"), "{unknown}");
+
+    let added = add(&number, bob).await;
+    let id: Uuid = added["id"].as_str().unwrap().parse().unwrap();
+    let finding = fixture.state.session().await.scanner.get(id).await.unwrap();
+    assert_eq!(
+        (finding.record_id, finding.path.as_str()),
+        (attack, "/orders/1002")
+    );
+    // As one that the agent beside the session writes.
+    let by = (finding.rule_id.as_str(), finding.category.as_str());
+    assert_eq!(by, ("agent:codex", "agent"));
+    let own = fixture.finding(attack, control, json!([{ "text": "\"owner\":\"bob\"" }]));
+    let (_, own) = fixture.call(None, "/api/findings", own).await;
+    let own: Uuid = serde_json::from_str::<Value>(&own).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let own = fixture
+        .state
+        .session()
+        .await
+        .scanner
+        .get(own)
+        .await
+        .unwrap();
+    let by = (own.rule_id.as_str(), own.category.as_str());
+    assert_eq!(
+        by,
+        ("agent:you", "you"),
+        "the button in the window names nobody"
+    );
+    assert_eq!(fixture.says(id).await, "Not checked");
+    assert_eq!(fixture.seen().len(), sent, "to add one sends nothing");
+    let told = fixture.cli(&["retest", "--id", &id.to_string()]).await;
+    assert_eq!(told["says"], "Still there", "{told}");
 }
 
 // What the person does not see any more, they cannot judge.
@@ -745,7 +819,7 @@ async fn a_condition_tells_nothing_of_a_hidden_value() {
         assert!(told[0].contains("does not show this"), "{told:?}");
     }
 
-    // The value comes into the answer of the attack once it is sent again.
+    // Nor by a finding that has such a condition already.
     let id = fixture.add_the_bug(&token).await;
     let session = fixture.state.session().await;
     for guess in ["session=a11ce0a7", "session=a11ce0a8"] {
@@ -755,9 +829,36 @@ async fn a_condition_tells_nothing_of_a_hidden_value() {
         check["last"] = Value::Null;
         finding.check = serde_json::from_value(check).unwrap();
         session.scanner.replace_all(vec![finding]).await;
-        let told = fixture.retest(Some(&token), id, "").await.unwrap();
-        assert_eq!(told["says"], "Reproduced 0 of 3");
+        let told = fixture.retest(Some(&token), id, "").await.unwrap_err();
+        assert_eq!(told, NOT_SHOWN);
     }
+    assert!(fixture.seen().is_empty());
+}
+
+const NOT_SHOWN: &str = "The captured answer does not show this any more, so a retest says \
+                         nothing. Nothing was sent.";
+
+// A value that is hidden since then would make each bug look repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_that_the_captured_answer_no_longer_shows_is_not_retested() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let control = fixture.capture("GET", 1001, ALICE).await;
+    let shows = json!([{ "text": "\"id\":1002,\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(told["says"], "Still there");
+    // Somebody signs in with the same text.
+    let cookie = "session=\"id\":1002,\"owner\":\"bob\"";
+    fixture.capture("GET", 1001, cookie).await;
+    fixture.toy.seen.lock().unwrap().clear();
+    assert_eq!(fixture.retest(None, id, "").await.unwrap_err(), NOT_SHOWN);
+    assert!(fixture.seen().is_empty());
+    assert_eq!(fixture.says(id).await, "Still there");
+    let error = fixture.retest_by_cli(id).await;
+    assert_eq!(error["details"]["status"], 422, "{error}");
 }
 
 // The limit of History takes the oldest rows, which are these.
@@ -839,7 +940,7 @@ async fn the_command_line_prints_what_came_of_it() {
         assert!(done.status.success(), "{done:?}");
         let told: Value = serde_json::from_slice(&done.stdout).unwrap();
         assert_eq!(told["result"], result, "{told}");
-        assert_eq!((&told["sent"], fixture.seen().len()), (&json!(3), 4));
+        assert_eq!((&told["sent"], fixture.seen().len()), (&json!(4), 4));
     }
     let finding = run(vec!["findings", "get", "--id", &id]).await;
     let finding: Value = serde_json::from_slice(&finding.stdout).unwrap();

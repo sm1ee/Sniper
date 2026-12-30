@@ -23,7 +23,7 @@ const token = (alg, key, claims = '{"sub":"7","role":"user"}') => {
 
 test("a token is signed by the algorithm its header names", () => {
   for (const alg of ["HS256", "HS384", "HS512"]) {
-    for (const key of ["secret", "", "비밀 key", "k".repeat(200)]) {
+    for (const key of ["secret", "비밀 key", "k".repeat(200)]) {
       const old = token(alg, "another key");
       assert.equal(customjwt.sign(old, key), token(alg, key), `${alg} ${key}`);
       assert.equal(customjwt.sign(old.replace(/[^.]*$/, ""), key), token(alg, key), "it had no signature");
@@ -47,6 +47,12 @@ test("what no key can sign gives nothing", () => {
     assert.equal(customjwt.sign(`${b64(`{"alg":"${alg}"}`)}.${b64("{}")}.c2ln`, "secret"), "", alg);
   }
   for (const value of ["", "plain text", "a.b.c", "{}"]) assert.equal(customjwt.sign(value, "secret"), "", value);
+});
+
+// The example in the field read as the key, so that a token signed with none was
+// taken for one signed with the example.
+test("there is nothing to sign with while the key is empty", () => {
+  assert.equal(customjwt.sign(token("HS256", "x"), ""), "");
 });
 
 test("the key has a field of its own beside the JWT tools", () => {

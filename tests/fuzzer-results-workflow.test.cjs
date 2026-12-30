@@ -627,7 +627,7 @@ for (const boundary of ['request-bytes', 'payload-text-bytes', 'payload-count'])
   const f = fixture(), before = draft(f.state), saved = run('run-b');
   if (boundary === 'request-bytes') saved.template.body = 'a'.repeat(2 * 1024 * 1024);
   else if (boundary === 'payload-text-bytes') saved.results = Array.from({ length: 64 }, () => ({ payload: 'a'.repeat(65536) }));
-  else saved.results = Array.from({ length: 5001 }, () => ({ payload: '' }));
+  else saved.results = Array.from({ length: 10001 }, () => ({ payload: '' }));
   f.pick('run-b'); const read = f.reuse(); f.requests.at(-1).resolve(response(saved)); await read;
   assert.equal(f.confirmations.length, 0);
   assert.equal(draft(f.state), before);

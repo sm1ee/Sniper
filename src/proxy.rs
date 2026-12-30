@@ -1059,11 +1059,11 @@ pub(crate) async fn send_replay_at_once(
     // The beginning of a map is of no use: webpack puts the sources at its end.
     if let (SentFrom::SourceMap, Ok(response)) = (sent_from, &exchange.response) {
         if (record.response.as_ref()).is_some_and(|it| it.preview_truncated) {
-            record.response = Some(MessageRecord::from_headers_and_body(
-                &response.headers,
-                &response.body,
-                MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES,
-            ));
+            let most = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
+            let (body, whole) = (&response.body, !response.cut_off);
+            let (all, _) =
+                MessageRecord::from_answer(&response.headers, body, body.len(), most, whole);
+            record.response = Some(all);
         }
     }
     if let Some(sent_to) = sent_to {
@@ -2238,9 +2238,9 @@ fn error_chain(error: &reqwest::Error) -> String {
 
 /// What the alert means with which a server ended TLS for want of a client
 /// certificate: its own name is all that the error has. And why its own
-/// certificate was refused, which the second try, over the platform's TLS,
-/// does not say on macOS.
-fn certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
+/// certificate was refused, or that it answered without TLS, which the second
+/// try, over the platform's TLS, does not say on macOS.
+fn tls_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
     use rustls::AlertDescription::{BadCertificate, CertificateRequired, HandshakeFailure};
     use rustls::CertificateError::*;
     let mut source = Some(error);
@@ -2251,6 +2251,9 @@ fn certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
             }
             Some(rustls::Error::AlertReceived(HandshakeFailure)) => {
                 return ". The server may want a client certificate, and Sniper has none. Under TLS passthrough the client can show its own.";
+            }
+            Some(rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType)) => {
+                return ". The server did not answer in TLS. It may speak plain HTTP.";
             }
             Some(rustls::Error::InvalidCertificate(why)) => {
                 return match why {
@@ -2370,7 +2373,7 @@ async fn log_unanswered(
             .map_or("", |authority| authority.as_str())
     );
     let url = crate::model::url_as_written(&server, path);
-    let hint = match certificate_hint(&error) {
+    let hint = match tls_hint(&error) {
         "" if error.is_connect() => first_hint,
         hint => hint,
     };
@@ -3417,9 +3420,11 @@ struct LiveBody {
 
 type Heard = Arc<Mutex<HeardBody>>;
 
+#[derive(Default)]
 struct HeardBody {
-    /// The first bytes, as many as a row keeps.
-    first: Vec<u8>,
+    /// The first bytes, as many as a row keeps. Whoever looks at them holds
+    /// their `Arc`, and the body goes on meanwhile.
+    first: Arc<Vec<u8>>,
     size: usize,
     /// The size that its `Content-Length` gives.
     promised: Option<usize>,
@@ -3436,7 +3441,7 @@ impl LiveBody {
         append_body_preview(&mut first, &read, max_preview);
         let rest_size = hyper::body::Body::size_hint(&rest).exact();
         let heard = Arc::new(Mutex::new(HeardBody {
-            first,
+            first: Arc::new(first),
             size: read.len(),
             promised: rest_size.map(|rest| read.len() + rest as usize),
             broke_off: false,
@@ -3509,7 +3514,7 @@ impl hyper::body::Body for ReadOn {
             Some(Ok(frame)) => {
                 if let Some(data) = frame.data_ref() {
                     heard.size = heard.size.saturating_add(data.len());
-                    append_body_preview(&mut heard.first, data, self.max_preview);
+                    append_body_preview(Arc::make_mut(&mut heard.first), data, self.max_preview);
                 }
             }
             Some(Err(_)) => heard.broke_off = true,
@@ -6496,7 +6501,7 @@ async fn pass_on_whole_answer(
                 state,
                 session.clone(),
                 &record,
-                response.status,
+                (response.status, response.reason.as_ref()),
                 &response.headers,
                 &response.body,
             )
@@ -6530,10 +6535,14 @@ async fn pass_on_whole_answer(
                             body.as_ref(),
                             state.config.body_preview_bytes,
                         ));
+                        let reason = match edited.reason {
+                            Some(words) => ReasonPhrase::try_from(words).ok(),
+                            // The server's belong to the status they came with.
+                            None => response.reason.filter(|_| status == response.status),
+                        };
                         with_reason(
                             rebuild_response(headers, status, body, response_method),
-                            // The words belong to the status they came with.
-                            response.reason.filter(|_| status == response.status),
+                            reason,
                         )
                     }
                 }
@@ -6928,13 +6937,16 @@ async fn forward_websocket_request(
                     )
                     .await;
             };
+            let (response_capture, flaw) = MessageRecord::from_answer(
+                &headers,
+                &body,
+                body.len(),
+                state.config.body_preview_bytes,
+                cut.is_none(),
+            );
             let mut notes = vec![format!("Upstream WebSocket handshake returned HTTP {line}")];
             notes.extend(cut.map(|cut| format!("The response body is incomplete: {cut:#}")));
-            let response_capture = MessageRecord::from_headers_and_body(
-                &headers,
-                body.as_ref(),
-                state.config.body_preview_bytes,
-            );
+            notes.extend(flaw);
             let record = ws_meta.into_record(
                 status,
                 Some(response_capture),
@@ -7058,6 +7070,7 @@ async fn forward_websocket_request(
     } else {
         ("history", http_record.id)
     };
+    let row = http_record.id;
     insert_and_persist_quiet(
         &state,
         &session,
@@ -7065,6 +7078,10 @@ async fn forward_websocket_request(
         "websocket upgrade transaction",
     )
     .await;
+    // Not by `store_record_and_scan`: it tells the auto scan, which sends.
+    if let Some(record) = session.store.shared(row).await {
+        scan_record_for_session(&state, &session, record);
+    }
     session
         .event_log
         .push_about(
@@ -7332,7 +7349,7 @@ async fn maybe_intercept_response(
     state: &Arc<AppState>,
     session: Arc<SessionContext>,
     record: &TransactionRecord,
-    status: StatusCode,
+    (status, reason): (StatusCode, Option<&ReasonPhrase>),
     headers: &HeaderMap,
     body: &Bytes,
 ) -> std::result::Result<ResponseInterceptResolution, futures_util::future::Aborted> {
@@ -7373,7 +7390,8 @@ async fn maybe_intercept_response(
         )
         .await;
 
-    let editable = editable_response_from_parts(status, headers, body);
+    let mut editable = editable_response_from_parts(status, headers, body);
+    editable.reason = reason.map(|reason| String::from_utf8_lossy(reason.as_bytes()).into_owned());
     // Held from here until the operator decides, which can be longer than the
     // client waits.
     let mut kept = KeepsHeldAnswerRecord {
@@ -7822,7 +7840,12 @@ fn scan_record_for_session(
             return;
         }
         let config = scanner.get_config().await;
-        let mut findings = crate::scanner::scan_transaction(&record, &config);
+        let mut findings = crate::scanner::scan_for_session(scan_session.id(), &record, &config);
+        let is_of_inputs = |it| crate::scanner::is_proved_by_inputs(it, &record);
+        if findings.iter().any(is_of_inputs) {
+            let retested = crate::access::inputs::Retested::of(&scan_session).await;
+            retested.leave_out(&record, &mut findings);
+        }
         if config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
             findings.extend(known_vulnerability_findings(&vulndata, &record).await);
         }
@@ -7833,12 +7856,16 @@ fn scan_record_for_session(
             let sent = crate::scanner::sent_links::finding(&record, &include, &exclude);
             findings.extend(sent);
         }
-        if config.is_rule_enabled(crate::scanner::returned_input::CATEGORY) {
-            findings.extend(returned_input_findings(&scan_session, &record).await);
+        if crate::scanner::asks_history(&record, &config) {
+            let scope = (include, exclude);
+            let more = findings_in_history(&scan_session, &record, config.clone(), scope).await;
+            crate::scanner::add_from_history(&mut findings, more);
         }
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
         }
+        crate::access::other_site::without_its_own(&scan_session, &mut findings).await;
+        crate::access::token::without_its_own(&scan_session, &mut findings).await;
         let mut accepted_findings = false;
         for finding in findings {
             accepted_findings |= scan_session
@@ -7902,21 +7929,20 @@ async fn known_jwt_secret_findings(
     .unwrap_or_default()
 }
 
-/// The parameters whose value comes back in the page unescaped, on the
-/// blocking pool too: earlier pages of the endpoint are read for them.
-async fn returned_input_findings(
+/// What the rows before a record tell of it, on the blocking pool too: they are
+/// read from the disk.
+async fn findings_in_history(
     session: &Arc<SessionContext>,
     record: &Arc<TransactionRecord>,
+    config: crate::scanner::ScannerConfig,
+    (include, exclude): (Vec<String>, Vec<String>),
 ) -> Vec<crate::scanner::ScannerFinding> {
-    use crate::scanner::returned_input::{findings, may_come_back, permit};
-    if !may_come_back(record) {
-        return Vec::new();
-    }
-    let permit = permit().await;
+    let permit = crate::scanner::returned_input::permit().await;
     let (session, record) = (Arc::clone(session), Arc::clone(record));
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        findings(&session.store, &record, |finding| {
+        let scope = (&include[..], &exclude[..]);
+        crate::scanner::find_in_history(&session.store, &record, &config, scope, |finding| {
             session.scanner.is_listed(finding, &session.store)
         })
     })
@@ -8535,11 +8561,12 @@ async fn execute_streaming_http_exchange(
                 });
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
-                first_hint = certificate_hint(error);
+                first_hint = tls_hint(error);
                 send_result = retried;
             }
         }
     }
+    keep_how_it_began(&mut send_result, as_written.as_ref());
     let holds = should_buffer_for_response_intercept(&session, &request).await;
     // Before the guard gives the row's parts back: a client can leave while
     // the body is read, too.
@@ -8625,6 +8652,7 @@ async fn execute_streaming_http_exchange(
             let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let response_version = response.version();
             let response_headers = response.headers().clone();
+            notes.extend(interim_notes(&response, &request_capture));
             remember_connection_sign_in(session.id(), &request.host, &response_headers);
             let method_text = method.to_string();
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
@@ -8640,6 +8668,7 @@ async fn execute_streaming_http_exchange(
                         ("history", record_id),
                     )
                     .await;
+                let came = what_was_refused(response, ahead).await;
                 let (response, response_capture) = synthetic_error_response_for_method(
                     StatusCode::BAD_GATEWAY,
                     &message,
@@ -8666,6 +8695,7 @@ async fn execute_streaming_http_exchange(
                 )
                 .with_observed_socket_peer(observed_socket_peer);
                 record.id = record_id;
+                add_what_came(&mut record, came);
                 store_record_and_scan(
                     &state,
                     &session,
@@ -8736,7 +8766,7 @@ async fn execute_streaming_http_exchange(
             };
 
             if response_must_not_include_body(status, &method_text) {
-                context.store(Vec::new(), 0).await;
+                context.store(&[], 0).await;
                 return with_reason(
                     rebuild_streaming_response(
                         response_headers,
@@ -8852,7 +8882,7 @@ async fn stream_upstream_response_body(
         }
     }
     if ended {
-        context.store(Vec::new(), 0).await;
+        context.store(&[], 0).await;
         return Body::empty();
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel::<
@@ -8883,12 +8913,16 @@ async fn stream_upstream_response_body(
         }
         let mut upstream = futures_util::stream::iter(here).chain(upstream);
         let told = length.map_or(0, |length| length.min(context.max_preview as u64)) as usize;
-        let mut preview = Vec::with_capacity(told.min(64 * 1024));
+        let heard = Arc::new(Mutex::new(HeardBody {
+            first: Arc::new(Vec::with_capacity(told.min(64 * 1024))),
+            ..Default::default()
+        }));
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
         if !whole {
             context.insert_provisional_record().await;
+            context.show_so_far(&heard);
             drop(listed);
         }
         let mut notes = std::mem::take(&mut context.notes);
@@ -8926,7 +8960,16 @@ async fn stream_upstream_response_body(
                     match frame {
                         Some(Ok(frame)) => {
                             if let Some(bytes) = frame.data_ref() {
+                                // The one that ends an HTTP/2 answer would go on without
+                                // its end, and Node drops a connection after 1,000 such.
+                                if bytes.is_empty() {
+                                    continue;
+                                }
                                 body_size = body_size.saturating_add(bytes.len());
+                                let mut heard =
+                                    heard.lock().unwrap_or_else(|error| error.into_inner());
+                                heard.size = body_size;
+                                let preview = Arc::make_mut(&mut heard.first);
                                 // By doubling, a body asks for four times its bytes;
                                 // at once, a server gets the memory for a length alone.
                                 let needed = preview.len() + bytes.len();
@@ -8934,7 +8977,7 @@ async fn stream_upstream_response_body(
                                     let room = (8 * preview.capacity()).clamp(needed, told);
                                     preview.reserve_exact(room - preview.len());
                                 }
-                                append_body_preview(&mut preview, bytes, context.max_preview);
+                                append_body_preview(preview, bytes, context.max_preview);
                             } else if let Some(trailers) = frame.trailers_ref() {
                                 context.response_trailers.extend(trailers.clone());
                             }
@@ -8993,8 +9036,12 @@ async fn stream_upstream_response_body(
             }
         }
 
+        // Left where it is: who opens the row before it is filled in needs it.
+        let preview = (heard.lock().unwrap_or_else(|error| error.into_inner()))
+            .first
+            .clone();
         context
-            .store_with_notes(preview, body_size, notes, complete)
+            .store_with_notes(&preview, body_size, notes, complete)
             .await;
         forget_streamed_response_pump(pump_id);
     });
@@ -9178,7 +9225,7 @@ fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &Transac
     }
 }
 
-/// A message whose body passed as it came: `preview` is how it began.
+/// A request whose body passed as it came: `preview` is how it began.
 fn capture_streamed(
     headers: &HeaderMap,
     preview: &[u8],
@@ -9243,7 +9290,8 @@ impl StreamedRecordContext {
         }
         let mut notes = self.notes.clone();
         notes.push(crate::session::STREAMING_NOTE.to_string());
-        let record = self.build_record(Vec::new(), 0, notes);
+        // A search says that it did not read all of it.
+        let record = self.build_record(&[], 0, notes, false);
         self.record_id = Some(record.id);
         let (insert_outcome, protection) = self
             .session
@@ -9254,14 +9302,44 @@ impl StreamedRecordContext {
         persist_transaction_insert_outcome(&self.state, &self.session, insert_outcome).await;
     }
 
-    async fn store(self, preview: Vec<u8>, body_size: usize) {
+    /// Lets who opens the row while the answer still comes see what has come of
+    /// it. Nothing is saved for that: the row itself is filled in at the end.
+    fn show_so_far(&self, heard: &Heard) {
+        let Some(protection) = &self._record_protection else {
+            return;
+        };
+        let (heard, started, max_preview) = (heard.clone(), self.started, self.max_preview);
+        let headers = self.response_headers.clone();
+        let original_headers = self.original_response_headers.clone();
+        let live_request = self.live_request.clone();
+        protection.show_so_far(move |row| {
+            let (first, size) = {
+                let heard = heard.lock().unwrap_or_else(|error| error.into_inner());
+                (heard.first.clone(), heard.size)
+            };
+            let capture = |headers: &HeaderMap| {
+                MessageRecord::from_answer(headers, &first, size, max_preview, false).0
+            };
+            row.duration_ms = started.elapsed().as_millis() as u64;
+            row.response = Some(capture(&headers));
+            row.original_response = original_headers.as_ref().map(capture);
+            if let Some((headers, heard)) = &live_request {
+                row.request = capture_heard(&row.request, headers, heard, max_preview);
+                if let Some(original) = &mut row.original_request {
+                    has_body_of(original, &row.request);
+                }
+            }
+        });
+    }
+
+    async fn store(self, preview: &[u8], body_size: usize) {
         let notes = self.notes.clone();
         self.store_with_notes(preview, body_size, notes, true).await;
     }
 
     async fn store_with_notes(
         self,
-        preview: Vec<u8>,
+        preview: &[u8],
         body_size: usize,
         mut notes: Vec<String>,
         complete: bool,
@@ -9271,21 +9349,15 @@ impl StreamedRecordContext {
             self.original_response_headers
                 .as_ref()
                 .unwrap_or(&self.response_headers),
-            &preview,
+            preview,
             complete,
             body_size,
             self.max_preview,
             response_must_not_include_body(self.status, &self.method),
         );
         notes.extend(annotations.notes);
-        let mut record = self.build_record(preview, body_size, notes);
+        let mut record = self.build_record(preview, body_size, notes, complete);
         record.color_tag = annotations.color.or(record.color_tag);
-        for response in [&mut record.response, &mut record.original_response]
-            .into_iter()
-            .flatten()
-        {
-            response.preview_truncated |= !complete;
-        }
         if let Some(record_id) = self.record_id {
             if update_transaction_record_quiet(
                 &self.state,
@@ -9321,12 +9393,19 @@ impl StreamedRecordContext {
 
     fn build_record(
         &self,
-        preview: Vec<u8>,
+        preview: &[u8],
         body_size: usize,
-        notes: Vec<String>,
+        mut notes: Vec<String>,
+        complete: bool,
     ) -> TransactionRecord {
-        let capture =
-            |headers: &HeaderMap| capture_streamed(headers, &preview, body_size, self.max_preview);
+        let whole = complete && body_size <= preview.len();
+        let capture = |headers: &HeaderMap| {
+            MessageRecord::from_answer(headers, preview, body_size, self.max_preview, whole)
+        };
+        let (response, flaw) = capture(&self.response_headers);
+        let original = self.original_response_headers.as_ref().map(capture);
+        // A rule can have taken away the header that says how it is compressed.
+        notes.extend(original.as_ref().map_or(flaw, |(_, flaw)| flaw.clone()));
         let request_capture = match &self.live_request {
             Some((headers, heard)) => {
                 capture_heard(&self.request_capture, headers, heard, self.max_preview)
@@ -9351,10 +9430,10 @@ impl StreamedRecordContext {
                     Some(self.status.as_u16()),
                     self.started.elapsed().as_millis() as u64,
                     request_capture,
-                    Some(capture(&self.response_headers)),
+                    Some(response),
                     notes,
                     original_request,
-                    self.original_response_headers.as_ref().map(capture),
+                    original.map(|(original, _)| original),
                 ),
                 self.request_version,
                 Some(self.response_version),
@@ -9734,7 +9813,7 @@ async fn execute_http_exchange_with_rules(
                             .to_string(),
                     );
                 }
-                first_hint = certificate_hint(error);
+                first_hint = tls_hint(error);
                 send_result = retried;
             }
         }
@@ -9748,6 +9827,7 @@ async fn execute_http_exchange_with_rules(
         request_capture.headers = over_http2;
         note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
     }
+    keep_how_it_began(&mut send_result, as_written.as_ref());
     let row_host = sent_to.unwrap_or(&request.host);
     notes.extend(led_note(client, &absolute_uri, row_host, &send_result));
     let came = what_came(&send_result, as_written.as_ref());
@@ -9823,6 +9903,7 @@ async fn finish_buffered_http_exchange(
             let reason = response.extensions().get::<ReasonPhrase>().cloned();
             let resp_version = response.version();
             let response_headers = response.headers().clone();
+            notes.extend(interim_notes(&response, &meta.request_capture));
             remember_connection_sign_in(session.id(), &meta.host, &response_headers);
             if let Err(error) = validate_supported_transfer_encoding(&response_headers) {
                 let message = format!("Unsupported upstream response transfer encoding: {error}");
@@ -9837,13 +9918,17 @@ async fn finish_buffered_http_exchange(
                         ("history", meta.id),
                     )
                     .await;
-                return meta.into_error_exchange(
+                let read = read.map(|(body, _)| body).unwrap_or_default();
+                let came = what_was_refused(response, read).await;
+                let mut exchange = meta.into_error_exchange(
                     &state,
                     StatusCode::BAD_GATEWAY,
                     message,
                     notes,
                     observed_socket_peer,
                 );
+                add_what_came(&mut exchange.record, came);
+                return exchange;
             }
             let (response_bytes, ended) = match read {
                 Some(read) => read,
@@ -9871,13 +9956,13 @@ async fn finish_buffered_http_exchange(
                     )
                     .await;
             }
-            let mut original_response_capture = MessageRecord::from_headers_and_body(
-                &response_headers,
-                response_bytes.as_ref(),
-                state.config.body_preview_bytes,
-            );
             // A part is no whole body for what compares, searches or scans it.
-            original_response_capture.preview_truncated |= cut.is_some();
+            let capture = |headers: &HeaderMap, body: &[u8]| {
+                let most = state.config.body_preview_bytes;
+                MessageRecord::from_answer(headers, body, body.len(), most, cut.is_none())
+            };
+            let (original_response_capture, flaw) = capture(&response_headers, &response_bytes);
+            notes.extend(flaw);
             let applied_response = match_replace::apply_response_rules_with_bodyless(
                 response_headers,
                 response_bytes,
@@ -9901,12 +9986,7 @@ async fn finish_buffered_http_exchange(
             }
             notes.extend(applied_response.notes.clone());
             notes.extend(applied_response.annotations.notes.clone());
-            let mut response_capture = MessageRecord::from_headers_and_body(
-                &applied_response.headers,
-                applied_response.body.as_ref(),
-                state.config.body_preview_bytes,
-            );
-            response_capture.preview_truncated |= cut.is_some();
+            let (response_capture, _) = capture(&applied_response.headers, &applied_response.body);
             ExecutedExchange {
                 record: with_auto_color(
                     meta.into_record(
@@ -10763,25 +10843,132 @@ fn synthetic_error_response_for_method(
 /// server sent. What stands before it is Sniper's own.
 pub(crate) const WHAT_CAME: &str = "\n\nThe server sent:\n\n";
 
+/// What a server sent, and whether that is all of it.
+type Came = (Vec<u8>, bool);
+
 /// What a server sent, where no answer could be made of it.
 fn what_came(
     sent: &std::result::Result<reqwest::Response, reqwest::Error>,
     as_written: Option<&AsWritten>,
-) -> Option<Vec<u8>> {
+) -> Option<Came> {
     let error = sent.as_ref().err()?;
-    match as_written {
+    let came = match as_written {
         Some(as_written) => as_written.answer_began(),
         None => error.answer_began(),
+    };
+    Some((came?, false))
+}
+
+/// How an answer began, as it came: the 1xx before it, its head, and what came
+/// with that.
+#[derive(Clone)]
+struct Began(Vec<u8>);
+
+/// Kept with the answer before its body is read: its connection goes to another
+/// request after that.
+fn keep_how_it_began(
+    sent: &mut std::result::Result<reqwest::Response, reqwest::Error>,
+    as_written: Option<&AsWritten>,
+) {
+    let Ok(response) = sent else { return };
+    let began = match as_written {
+        Some(as_written) => as_written.answer_began(),
+        None => response.answer_began(),
+    };
+    if let Some(began) = began {
+        response.extensions_mut().insert(Began(began));
     }
+}
+
+/// The heads of the 1xx before an answer, and where the head of the answer ends.
+fn interim_heads(began: &[u8]) -> (Vec<&[u8]>, usize) {
+    let (mut heads, mut at) = (Vec::new(), 0);
+    loop {
+        let rest = &began[at..];
+        // Line feeds alone end one too.
+        let blank = |at: usize| {
+            let ends = [&b"\n\n"[..], b"\n\r\n"];
+            let end = ends.iter().find(|end| rest[at..].starts_with(end))?;
+            Some(at + end.len())
+        };
+        let head = &rest[..(0..rest.len()).find_map(blank).unwrap_or(rest.len())];
+        at += head.len();
+        // A 101 is an answer.
+        let code = head.get(9..12).unwrap_or_default();
+        if !head.starts_with(b"HTTP/1.") || !code.starts_with(b"1") || code == b"101" {
+            return (heads, at);
+        }
+        heads.push(head);
+    }
+}
+
+/// Says that a 1xx came, which goes no further than Sniper. The links of a 103
+/// are what a page loads next.
+fn interim_notes(response: &reqwest::Response, request: &MessageRecord) -> Vec<String> {
+    let Some(Began(began)) = response.extensions().get() else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for head in interim_heads(began).0 {
+        let head = String::from_utf8_lossy(head);
+        let mut lines = head.lines();
+        let status = lines.next().and_then(|line| line.split_once(' '));
+        let status = status.map_or("", |(_, status)| status.trim());
+        // Who asks for it gets one from Sniper.
+        if status.starts_with("100") && request.header_value("expect").is_some() {
+            continue;
+        }
+        let links: Vec<&str> = lines
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+            .map(|(_, link)| link.trim())
+            .collect();
+        let mut note = format!("{status} came before the answer, and Sniper did not pass it on.");
+        if !links.is_empty() {
+            note += &format!(" Link: {}", links.join(", "));
+        }
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+    notes
+}
+
+/// What the server sent of an answer that Sniper refuses: its head, and of its
+/// body what comes within a moment. `read` was read before.
+async fn what_was_refused(mut response: reqwest::Response, read: Bytes) -> Option<Came> {
+    let Began(mut came) = response.extensions_mut().remove()?;
+    let head = interim_heads(&came).1;
+    came.truncate(head);
+    came.extend(read);
+    // hyper goes by the coding, and takes no notice of the length.
+    let length = response.headers().get(CONTENT_LENGTH);
+    let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
+    let end = head + length.unwrap_or(usize::MAX).min(16 * 1024);
+    let mut ended = false;
+    let rest = async {
+        while came.len() < end {
+            let part = response.chunk().await;
+            ended = matches!(part, Ok(None));
+            let Ok(Some(part)) = part else { break };
+            came.extend(part);
+        }
+    };
+    // The client waits for its 502, and the body may have no end.
+    let _ = tokio::time::timeout(Duration::from_millis(500), rest).await;
+    let whole = ended || length.is_some_and(|length| came.len() - head >= length);
+    came.truncate(end);
+    Some((came, whole))
 }
 
 /// Puts what the server sent under Sniper's own answer, in the row alone. The
 /// client does not get it: a page could read a cookie there that is kept from
 /// scripts.
-fn add_what_came(record: &mut TransactionRecord, came: Option<Vec<u8>>) {
-    if let (Some(response), Some(came)) = (&mut record.response, came) {
+fn add_what_came(record: &mut TransactionRecord, came: Option<Came>) {
+    if let (Some(response), Some((came, whole))) = (&mut record.response, came) {
         response.body_preview += &[WHAT_CAME, &String::from_utf8_lossy(&came)].concat();
         response.body_size = response.body_preview.len();
+        response.preview_truncated |= !whole;
     }
 }
 
@@ -10917,9 +11104,230 @@ fn header_values_contain_token(headers: &HeaderMap, name: HeaderName, token: &st
         })
 }
 
-fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
+pub(crate) fn is_websocket_upgrade_editable(request: &EditableRequest) -> bool {
     let headers = header_map_from_records(&request.headers);
     is_websocket_upgrade_headers(&headers)
+}
+
+/// How long a server gets to speak behind its 101. Many look at the cookie and
+/// at the origin only there, some after a first message, and hang up on who may not.
+const LISTENS_FOR: Duration = Duration::from_secs(1);
+/// The most that is kept of its messages. All handshakes keep as much, or the beginnings
+/// of one message would be different texts.
+const MOST_HEARD: usize = 1 << 20;
+/// Stands between two of them. JSON has no such sign in a text.
+pub(crate) const NEXT_MESSAGE: &str = "\n\u{1e}";
+/// How the note of a row begins whose WebSocket the server hung up on. The code
+/// and the reason of a close frame stand behind it.
+pub(crate) const HUNG_UP: &str = "The server closed the WebSocket at once";
+
+/// What a server says by itself behind its 101.
+#[derive(Default)]
+struct Spoken {
+    /// Its messages, whether the first has ended, and whether some of that was not kept.
+    kept: Vec<u8>,
+    is_over: bool,
+    is_cut: bool,
+    /// Where the last whole one ends, and whether there was room for all so far.
+    whole: usize,
+    is_full: bool,
+    hung_up: Option<String>,
+    /// What is still to come of a frame of data, and whether it ends a message.
+    left: usize,
+    is_last: bool,
+}
+
+impl Spoken {
+    fn keep(&mut self, came: &[u8]) {
+        let room = MOST_HEARD - self.kept.len();
+        self.kept.extend_from_slice(&came[..came.len().min(room)]);
+        self.is_full |= came.len() > room;
+    }
+
+    /// The first message, as much of it as there is, and the whole ones behind it.
+    fn messages(&self) -> &[u8] {
+        match self.is_over && !self.is_cut {
+            true => &self.kept[..self.whole],
+            false => &self.kept,
+        }
+    }
+
+    /// Takes the frames that have come out of `read`.
+    fn hear(&mut self, read: &mut Vec<u8>) {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Control, OpCode},
+            FrameHeader,
+        };
+        while self.hung_up.is_none() {
+            let came = read.len().min(self.left);
+            self.keep(&read[..came]);
+            read.drain(..came);
+            self.left -= came;
+            if self.left > 0 {
+                return;
+            }
+            if self.is_last {
+                if !self.is_over {
+                    (self.is_over, self.is_cut) = (true, self.is_full);
+                }
+                if !self.is_full {
+                    self.whole = self.kept.len();
+                }
+            }
+            let mut rest = std::io::Cursor::new(&*read);
+            let Ok(Some((head, length))) = FrameHeader::parse(&mut rest) else {
+                return;
+            };
+            let from = rest.position() as usize;
+            let length = usize::try_from(length).unwrap_or(usize::MAX);
+            if let OpCode::Data(_) = head.opcode {
+                read.drain(..from);
+                if self.is_last {
+                    self.keep(NEXT_MESSAGE.as_bytes());
+                }
+                (self.left, self.is_last) = (length, head.is_final);
+                continue;
+            }
+            let end = from.saturating_add(length);
+            let Some(payload) = read.get(from..end) else {
+                return;
+            };
+            if head.opcode == OpCode::Control(Control::Close) {
+                let code = payload.first_chunk().map(|code| u16::from_be_bytes(*code));
+                let why = String::from_utf8_lossy(payload.get(2..).unwrap_or_default());
+                let said = code.map_or(String::new(), |code| format!(": {code} {why}"));
+                self.hung_up = Some(said.trim_end().to_string());
+            }
+            read.drain(..end);
+        }
+    }
+}
+
+/// Listens to a WebSocket that has just opened. Nothing is written, no answer to
+/// a ping either.
+async fn listen(mut opened: ConnectedWebSocket) -> Spoken {
+    use tokio::{io::AsyncReadExt as _, time::Instant};
+    let until = Instant::now() + LISTENS_FOR;
+    let mut heard = Spoken::default();
+    loop {
+        heard.hear(&mut opened.read);
+        if heard.hung_up.is_some() || Instant::now() >= until {
+            return heard;
+        }
+        let more = opened.stream.read_buf(&mut opened.read);
+        match tokio::time::timeout_at(until, more).await {
+            Err(_) => return heard,
+            Ok(Ok(0) | Err(_)) => {
+                heard.hung_up = Some(String::new());
+                return heard;
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+}
+
+/// Sends the handshake of a WebSocket as Replay sends a request, with the same
+/// guards, and no frame. Its row has what the server answered, and what it said
+/// by itself then.
+pub(crate) async fn send_handshake(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    request: EditableRequest,
+    sent_from: SentFrom,
+    note: &str,
+) -> std::result::Result<TransactionRecord, ReplaySendError> {
+    let refused = ReplaySendError::without_record;
+    let (started_at, started) = (Utc::now(), Instant::now());
+    let preview = state.config.body_preview_bytes;
+    let asked = destination(&request);
+    let (request, mut notes, original, color) =
+        apply_request_match_replace(session, request, None, preview).await;
+    if destination(&request) != asked {
+        return Err(refused(anyhow!(NAMED_BY_A_RULE)));
+    }
+    let mut by = WrittenBy::Person;
+    if sent_from.is_bound() {
+        by = WrittenBy::Agent;
+        let going = (&request, None);
+        let checked = check_agent_target(state, session, true, going, &request).await;
+        checked.map_err(refused)?;
+    }
+    let proxy = session.runtime.upstream_proxy().await;
+    let host = crate::scope::host_without_port(&request.host);
+    check_scope(&proxy, host, None, &request).map_err(|refusal| refused(refusal.into()))?;
+    let read = check_read_one_way(&proxy, &request, None, by, true).await;
+    read.map_err(refused)?;
+    let url = websocket_url(&request).and_then(|url| Ok(url.parse::<Uri>()?));
+    let url = url.map_err(refused)?;
+
+    notes.push(note.to_string());
+    let mut handshake = request.headers.clone();
+    // A key is for one connection.
+    handshake.retain(|it| !(it.name.trim()).eq_ignore_ascii_case("sec-websocket-key"));
+    notes.extend(as_written::settle_upgrade(&mut handshake, &request.host));
+    let sent = header_map_from_records(&handshake);
+    let mut sent = MessageRecord::from_headers_and_body(&sent, &[], preview);
+    sent.headers.clone_from(&handshake);
+    let path = normalize_request_path(&request.path);
+    let version = Some(Version::HTTP_11);
+    let mut meta =
+        ExchangeMeta::from_request(&request, path, started_at, started, sent, original, version);
+    let opened = open_upstream_websocket(
+        &url,
+        (&handshake, &[]),
+        &HeaderMap::new(),
+        session.runtime.upstream_insecure().await,
+        &proxy,
+        websocket_name_at_address(&url, &handshake).as_deref(),
+    )
+    .await;
+    if !matches!(opened, Err(UpstreamWebSocketConnectError::Other(_))) {
+        notes.extend(led_tunnel_note(session, &request.scheme, &request.host).await);
+    }
+    let (status, headers, body, is_whole) = match opened {
+        Ok(it) => {
+            let headers = it.upstream_headers.clone();
+            let from = Instant::now();
+            let heard = listen(it).await;
+            // The row has the time of the answer.
+            meta.started += from.elapsed();
+            let said = Bytes::copy_from_slice(heard.messages());
+            if !said.is_empty() {
+                let next = NEXT_MESSAGE.as_bytes();
+                let more = said.windows(next.len()).filter(|it| *it == next).count();
+                notes.push(match more {
+                    0 => "The body is the first message of the server.".to_string(),
+                    _ => format!("The body is the first {} messages of the server.", more + 1),
+                });
+            }
+            notes.extend(heard.hung_up.map(|why| format!("{HUNG_UP}{why}.")));
+            let is_whole = heard.is_over && !heard.is_cut || said.is_empty();
+            let status = StatusCode::SWITCHING_PROTOCOLS;
+            (status, headers, said, is_whole)
+        }
+        Err(UpstreamWebSocketConnectError::Http {
+            status,
+            headers,
+            body,
+            cut,
+            ..
+        }) => (status, headers, body, cut.is_none()),
+        Err(error) => {
+            let why = format!("WebSocket connect failed: {}", error.why(true));
+            notes.push(why.clone());
+            let status = StatusCode::BAD_GATEWAY;
+            let (_, mut record, _, _) =
+                meta.into_synthetic_error(state, status, why.clone(), notes, None, None);
+            store_sent_record(state, session, &mut record).await;
+            return Err(ReplaySendError::with_record(why, record));
+        }
+    };
+    let (answer, flaw) = MessageRecord::from_answer(&headers, &body, body.len(), preview, is_whole);
+    notes.extend(flaw);
+    let record = meta.into_record(status, Some(answer), notes, None, Version::HTTP_11, None);
+    let mut record = with_auto_color(record, color);
+    store_sent_record(state, session, &mut record).await;
+    Ok(record)
 }
 
 fn websocket_upgrade_transaction_note(capture_enabled: bool) -> &'static str {
@@ -10973,7 +11381,7 @@ impl UpstreamWebSocketConnectError {
                 format!("{error:#}. The server answered {line:?}")
             }
             Self::Unreadable(error, _) | Self::Other(error) => {
-                format!("{error:#}{}", certificate_hint(error.as_ref()))
+                format!("{error:#}{}", tls_hint(error.as_ref()))
             }
         }
     }
@@ -13652,7 +14060,7 @@ mod tests {
             })
             .await
             .unwrap();
-        context.store(b"synthetic".to_vec(), 9).await;
+        context.store(b"synthetic", 9).await;
         let rows = session
             .store
             .list(&crate::store::ListFilters::default())
@@ -13722,6 +14130,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // Whoever tests a chat or a feed saw an empty body for as long as it was open.
+    #[tokio::test]
+    async fn the_row_of_an_open_answer_has_what_has_come_so_far() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-open-answer");
+        let session = state.session().await;
+        let peer_capture = SocketPeerCapture::Disabled.freeze(&session).await;
+        let (send, frames) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Bytes>>();
+        let frames = futures_util::stream::unfold(frames, |mut frames| async {
+            Some((frames.recv().await?, frames))
+        });
+        let answer = synthetic_peer_response(200, reqwest::Body::wrap_stream(frames));
+        let mut context =
+            synthetic_stream_context(state.clone(), session.clone(), &answer, &peer_capture);
+        context.request_capture =
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), b"question", 1024);
+        let body = stream_upstream_response_body(answer, Bytes::new(), context).await;
+        let mut body = body.into_data_stream();
+        let id = session.store.snapshot(None).await[0].id;
+        let shown = || async {
+            let row = session.store.get(id).await.unwrap();
+            let open = (row.notes.iter()).any(|note| note == crate::session::STREAMING_NOTE);
+            let answer = row.response.unwrap();
+            assert!(answer.body_size == 0 || answer.preview_truncated == open);
+            assert_eq!(row.request.body_preview, "question");
+            (answer.body_preview, answer.body_size, open)
+        };
+        let kept = || async {
+            let row = session.store.snapshot(None).await[0].clone();
+            (row.response.unwrap().body_preview, row.duration_ms)
+        };
+        let journal = session.storage_dir().join("transactions.journal");
+        let written = || std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(shown().await, (String::new(), 0, true));
+        let (at_first, saved_at_first) = (kept().await, written());
+
+        // The second event ends in the middle of its last character.
+        let events = ["data: one\n\n", "data: caf\u{e9}"].map(str::as_bytes);
+        let (last, second) = events[1].split_last().unwrap();
+        for (event, text) in [
+            (events[0], "data: one\n\n"),
+            (second, "data: one\n\ndata: caf"),
+            (&[*last][..], "data: one\n\ndata: caf\u{e9}"),
+        ] {
+            send.send(Ok(Bytes::copy_from_slice(event))).unwrap();
+            body.next().await.unwrap().unwrap();
+            let size = shown().await.1;
+            assert_eq!(shown().await, (text.to_string(), size, true));
+        }
+        assert_eq!(shown().await.1, 22);
+        // The text is on screen, and a search of the bodies does not read it.
+        let search = crate::store::BodySearchRequest {
+            value: "data: one".into(),
+            sides: Default::default(),
+            case_sensitive: false,
+            max_matches: 50,
+            byte_budget: 10_000_000,
+            context_bytes: 48,
+        };
+        let filters = Default::default();
+        let found = session.store.search_bodies(&filters, &search).await;
+        assert_eq!((found.partly_searched, found.complete), (1, false));
+        // Nothing is written or kept for an event: it is all said at the end.
+        assert_eq!((kept().await, written()), (at_first, saved_at_first));
+
+        // A save in the middle leaves the request on disk alone.
+        state.persist_active_session().await.unwrap();
+        assert_eq!(
+            shown().await,
+            ("data: one\n\ndata: caf\u{e9}".into(), 22, true)
+        );
+
+        drop(send);
+        assert!(body.next().await.is_none());
+        drain_proxy_connections(Duration::from_secs(30)).await;
+        assert_eq!(
+            shown().await,
+            ("data: one\n\ndata: caf\u{e9}".into(), 22, false)
+        );
+        let found = session.store.search_bodies(&filters, &search).await;
+        assert_eq!((found.match_count, found.complete), (1, true));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn a_row_cleared_while_its_response_runs_does_not_come_back() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
@@ -13738,7 +14230,7 @@ mod tests {
             .await
             .is_some());
         session.store.delete_all().await.unwrap();
-        context.store(b"synthetic".to_vec(), 9).await;
+        context.store(b"synthetic", 9).await;
         let rows = session
             .store
             .list(&crate::store::ListFilters::default())
@@ -14662,6 +15154,7 @@ mod tests {
     /// A WebSocket through the whole proxy to a server that echoes text.
     async fn relayed_websocket(
         state: &Arc<AppState>,
+        headers: &[(&'static str, &'static str)],
     ) -> (
         WebSocketStream<tokio::net::TcpStream>,
         tokio::task::JoinHandle<()>,
@@ -14693,10 +15186,74 @@ mod tests {
         while !head.ends_with(b"\r\n\r\n") {
             head.push(tunnel.read_u8().await.unwrap());
         }
-        let (socket, _) = tokio_tungstenite::client_async(format!("ws://{target}/live"), tunnel)
-            .await
-            .unwrap();
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let mut asks = format!("ws://{target}/live").into_client_request().unwrap();
+        for (name, value) in headers {
+            asks.headers_mut()
+                .insert(*name, HeaderValue::from_static(value));
+        }
+        let (socket, _) = tokio_tungstenite::client_async(asks, tunnel).await.unwrap();
         (socket, proxy)
+    }
+
+    // The row of the handshake was stored and never scanned, so only a Rescan
+    // listed what it shows.
+    #[tokio::test]
+    async fn the_handshake_of_a_websocket_is_scanned_as_it_comes() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-ws-scan");
+        let session = state.session().await;
+        let headers = [
+            ("origin", "https://widget.example.net"),
+            ("cookie", "session=8f3b1c9d2e7a4f60"),
+        ];
+        let (mut socket, proxy) = relayed_websocket(&state, &headers).await;
+        let mut found = Vec::new();
+        for _ in 0..1200 {
+            found = session.scanner.list(None).await;
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let titles: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+        assert_eq!(titles, ["WebSocket opens for another site"]);
+        let row = session.store.get(found[0].record_id).await.unwrap();
+        assert_eq!(row.status, Some(101));
+        socket.close(None).await.unwrap();
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Whether a server took a token that nobody signed is told by the rows before.
+    #[tokio::test]
+    async fn a_row_is_compared_with_those_before_it_as_it_comes() {
+        let (state, data_dir) = test_proxy_state("sniper-proxy-scan-history");
+        let session = state.session().await;
+        let claims = "eyJzdWIiOiIxMDQyIiwiZXhwIjo0MTAyNDQ0ODAwfQ";
+        let signed = format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.Zm9vYmFyYmF6cXV4");
+        let unsigned = format!("Bearer eyJhbGciOiJub25lIn0.{claims}.");
+        for (token, status) in [("", 401), (&*signed, 200), (&*unsigned, 200)] {
+            let mut record = captured_transaction("sniper");
+            record.status = Some(status);
+            record.request.headers = vec![HeaderRecord {
+                name: "Authorization".to_string(),
+                value: token.to_string(),
+            }];
+            store_record_and_scan(&state, &session, record).await;
+        }
+        let mut titles = Vec::new();
+        for _ in 0..1200 {
+            let found = session.scanner.list(None).await.into_iter();
+            let found = found.filter(|it| it.category == "jwt");
+            titles = found.map(|it| it.title).collect::<Vec<_>>();
+            if !titles.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(titles, ["JWT accepted without a signature"]);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     async fn closed_websocket(session: &SessionContext) -> WebSocketSessionRecord {
@@ -14722,7 +15279,7 @@ mod tests {
         let saving = session.owned_persist_guard().await;
 
         let within = Duration::from_secs(30);
-        let (mut socket, proxy) = tokio::time::timeout(within, relayed_websocket(&state))
+        let (mut socket, proxy) = tokio::time::timeout(within, relayed_websocket(&state, &[]))
             .await
             .expect("a WebSocket opens while the session is saved");
         for index in 0..20 {
@@ -15162,7 +15719,7 @@ mod tests {
             max_preview: 1024,
         };
 
-        context.store(b"ok".to_vec(), 2).await;
+        context.store(b"ok", 2).await;
         drain_proxy_connections(Duration::from_secs(1)).await;
 
         assert!(pending_session_context(session_id).is_none());
@@ -15291,7 +15848,7 @@ mod tests {
             }
             // A changed live configuration must not alter the frozen response snapshot.
             session.match_replace.replace_all(Vec::new()).await;
-            context.store(b"flag".to_vec(), 4).await;
+            context.store(b"flag", 4).await;
             let record = session.store.get(id).await.unwrap();
             let color = match action {
                 "untouched" => Some("yellow"),
@@ -15537,7 +16094,7 @@ mod tests {
             .expect("annotation should update");
 
         context
-            .store_with_notes(b"complete".to_vec(), 8, vec!["done".to_string()], true)
+            .store_with_notes(b"complete", 8, vec!["done".to_string()], true)
             .await;
 
         let listed = session
@@ -16068,7 +16625,7 @@ mod tests {
     async fn a_move_to_a_taken_port_closes_no_websocket() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-proxy-move-to-taken");
-        let (mut socket, proxy) = relayed_websocket(&state).await;
+        let (mut socket, proxy) = relayed_websocket(&state, &[]).await;
         let main = socket.get_ref().peer_addr().unwrap();
         state.set_active_proxy_addr(main).await;
         state.mark_proxy_listener_online();
@@ -16556,7 +17113,7 @@ mod tests {
                     } else {
                         let record = captured_transaction(what);
                         let (headers, body) = (HeaderMap::new(), Bytes::from_static(b"ok"));
-                        let ok = StatusCode::OK;
+                        let ok = (StatusCode::OK, None);
                         maybe_intercept_response(&state, session, &record, ok, &headers, &body)
                             .await
                             .is_err()
@@ -16669,7 +17226,7 @@ mod tests {
                             &state,
                             session,
                             &record,
-                            StatusCode::OK,
+                            (StatusCode::OK, None),
                             &HeaderMap::new(),
                             &Bytes::new(),
                         )
@@ -17411,6 +17968,7 @@ mod tests {
             let _cut = cut;
             std::future::pending::<()>().await;
         });
+        let began = Instant::now();
         let (stored, is_stored) = tokio::sync::oneshot::channel();
         spawn_tracked_proxy_task(original, PROXY_WORK_CAPTURE_TASK, async move {
             let _ = is_cut.await;
@@ -17423,7 +17981,12 @@ mod tests {
             .await
             .unwrap();
 
-        is_stored.await.expect("what stores the row was cut");
+        // On a machine that is too busy it was at it for as long as it may be.
+        let took = began.elapsed();
+        assert!(
+            is_stored.await.is_ok() || took >= crate::state::SESSION_SWITCH_CAPTURE_LIMIT,
+            "what stores the row was cut after {took:?}"
+        );
         assert_eq!(state.session().await.id(), target);
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -18297,6 +18860,74 @@ mod tests {
         );
         assert_eq!(websocket.next().await.unwrap().unwrap().len(), 17 << 20);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn what_a_server_says_behind_its_101() {
+        fn heard(read: &[u8], size: usize) -> Spoken {
+            let (mut said, mut came) = (Spoken::default(), Vec::new());
+            for part in read.chunks(size) {
+                came.extend_from_slice(part);
+                said.hear(&mut came);
+            }
+            said
+        }
+        // The frames, the messages, whether the first is whole, and the close.
+        let table: [(&[u8], &str, bool, Option<&str>); 13] = [
+            (b"", "", false, None),
+            (b"\x81\x05hello", "hello", true, None),
+            (b"\x81\x05hel", "hel", false, None),
+            (b"\x81", "", false, None),
+            (b"\x81\x02hi\x81\x02ho", "hi\n\x1eho", true, None),
+            // One that the second cut is none.
+            (b"\x81\x02hi\x81\x02ho\x81\x02h", "hi\n\x1eho", true, None),
+            (b"\x81\x02hi\x01\x02ho", "hi", true, None),
+            (
+                b"\x81\x02hi\x89\x00\x01\x01h\x89\x00\x80\x01o\x88\x00",
+                "hi\n\x1eho",
+                true,
+                Some(""),
+            ),
+            // In two parts, with a ping between them.
+            (b"\x01\x02he\x89\x01x\x80\x03llo", "hello", true, None),
+            (b"\x88\x06\x11\x31wait", "", false, Some(": 4401 wait")),
+            (b"\x88\x00", "", false, Some("")),
+            (b"\x81\x02no\x88\x02\x03\xf0", "no", true, Some(": 1008")),
+            // A length that no memory has.
+            (
+                b"\x82\x7f\xff\xff\xff\xff\xff\xff\xff\xffab",
+                "ab",
+                false,
+                None,
+            ),
+        ];
+        for (read, message, is_whole, hung_up) in table {
+            // At once, and byte by byte.
+            for size in [read.len().max(1), 1] {
+                let said = heard(read, size);
+                assert_eq!(said.messages(), message.as_bytes(), "{read:x?}");
+                assert_eq!(said.is_over && !said.is_cut, is_whole, "{read:x?}");
+                assert_eq!(said.hung_up.as_deref(), hung_up, "{read:x?}");
+            }
+        }
+        // As much of a long one is kept, however the network parts it, and what comes
+        // behind it is heard.
+        let long = vec![b'x'; 3 * MOST_HEARD];
+        let length = (long.len() as u64).to_be_bytes();
+        let read = [&b"\x81\x7f"[..], &length, &long, b"\x88\x02\x11\x33"].concat();
+        for size in [70_001, 1_000_003, read.len()] {
+            let said = heard(&read, size);
+            assert_eq!(said.messages().len(), MOST_HEARD, "{size}");
+            assert!(said.is_over && said.is_cut, "{size}");
+            assert_eq!(said.hung_up.as_deref(), Some(": 4403"), "{size}");
+            // Behind a short one it is left out, and so is all that follows.
+            let said = heard(&[b"\x81\x02hi", &*read, b"\x81\x02ho"].concat(), size);
+            assert_eq!(
+                (said.messages(), said.is_cut),
+                (&b"hi"[..], false),
+                "{size}"
+            );
+        }
     }
 
     #[test]

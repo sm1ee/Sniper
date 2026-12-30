@@ -92,20 +92,42 @@ works.
   at one that the owner never asked for.
 - `src/access/change.rs`, `web/check-change.js`: Replay's Check change. Two looks
   as the owner, one write as another account, and a look: what the owner is given
-  tells whether the write took effect, not what the write answered.
+  tells whether the write took effect, not what the write answered. With
+  `src/access/change/also.rs` the write also has fields that the look shows and it
+  lacks, such as a role, and the verdict is about those. With
+  `src/access/change/forged.rs` it goes out as a page of another site can have a
+  browser send it. Then there is no verdict: it says what the write was answered, what
+  changed, and what such a page has to know.
 - `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
   with its path written in other ways, and so does a path that does not exist: only
   where the two get something else is it a way through.
+- `src/access/other_site.rs`, `web/other-site.js`: Try as another site. A signed-in
+  request goes out as the page of another site would send it. The origin that the answer
+  allows, the `Set-Cookie` of the cookie and the answer signed out tell together
+  whether such a page gets the data.
+- `src/access/token.rs`, `web/check-token.js`: Check token. A GET that a JWT signs in
+  goes out with tokens that nobody signed. One that is taken counts only where the
+  answer is not given without the token, and a broken one or none is refused.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
-  text answers the first in another way than the second. With OAST on, a value that can
-  be an address goes out with one at the OAST server, and a callback shows the call.
+  text answers the first in another way than the second. A password or a code in it goes
+  out as it was captured, after a yes, and the check ends where the request as it is gets
+  another answer than the captured one. Where a value is read as a
+  path, `/etc/passwd` is asked for, and the file in the answer is the proof: in what
+  can change data `/proc/version`, which nothing can change. In a
+  sign-in, an operator such as `{"$eq":"bob"}` counts beside one that no database
+  knows. Where the
+  answer leads to a value, the proof is that a browser would go to another host, and
+  where a header has it, that a line break makes a new header. With OAST on, a value
+  that can be an address goes out with one at the OAST server, and a callback shows
+  the call.
 - `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
   go out in one request, and a group that is answered in another way is halved until
   one is left. A made-up name beside it shows that any name does not do the same.
 - `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
   out as Replay sends it, and a hook in the vendored reqwest keeps its end back
-  until the others are there.
+  until the others are there. `src/access/change/at_once.rs` looks at a page
+  before and after them, and says what changed there.
 - `src/report.rs`: a finding as Markdown, for the menu in Findings, `sniper-cli` and
   the agent.
 - `src/response_changes.rs`, `web/replay-changes.js`: what differs between two

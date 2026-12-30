@@ -606,7 +606,14 @@ test("the search of HTTP comes first, and what is told beside it cannot move it"
   assert.ok(order[0] > 0);
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-  assert.match(css, /^\.filter-facts \{[^}]*flex: 0 1 clamp\(200px, 26cqi, 360px\);[^}]*min-width: 0;/m);
+  const [, least, share] = css.match(/^\.filter-facts \{[^}]*flex: 0 1 clamp\((\d+)px, (\d+)cqi, 360px\);[^}]*min-width: 0;/m).map(Number);
+
+  // One line in a window 1000 wide with the session list, which leaves 792px.
+  // The buttons take 252px there, measured in the app.
+  const basis = (rule) => Number(css.match(new RegExp(`^${rule} \\{\\n  flex: 1 1 (\\d+)px;`, "m"))[1]);
+  const centre = 792, gap = 8, padding = 10;
+  const line = basis("#filterBar > \\.search-box") + basis("\\.filter-bar > \\.select-box") + Math.max(least, centre * share / 100) + 252 + 3 * gap;
+  assert.ok(line <= centre - 2 * padding, `${line}px`);
 });
 
 test("the bar has a dot for a chosen color alone, and marking findings is in the ⋯", () => {

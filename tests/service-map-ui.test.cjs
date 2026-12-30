@@ -284,12 +284,27 @@ test('network errors keep prior map explicitly labelled; no payload text leaks',
   assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 of 4 requests read/);
   assert.doesNotMatch(f.els.status.textContent, /secret/); assert.equal(f.els.refresh.disabled, false);
 });
+test('what the map left out is said in words, once each', async () => {
+  const f = fixture(), said = async (stopped_by, limits) => {
+    await f.load(snapshot([origin('https://shop.example.com')], 'session-one', { complete: false, stopped_by, ...(limits && { limits }) }));
+    return f.els.status.textContent.match(/Incomplete: ([^·]*[^· ])/)[1];
+  };
+  assert.equal(await said(['endpoints_limit'], { endpoints: 2000, endpoints_per_origin: 500 }), 'some paths left out (at most 500 a site, 2,000 in all)');
+  assert.equal(await said(['endpoints_limit']), 'some paths left out');
+  assert.equal(await said(['redirects_limit', 'statuses_limit', 'technology_clues_limit', 'technology_observations_limit']),
+    'some redirects left out, some statuses left out, some products left out');
+  // A newer server can have one that this window does not know.
+  assert.equal(await said(['some_new_limit']), 'some new limit');
+  const known = require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/service_map.rs'), 'utf8').split('mod tests')[0]
+    .match(/"[a-z_]+_limit"/g).map(reason => reason.slice(1, -1));
+  assert.ok(known.length > 15);
+  for (const reason of known) assert.notEqual(await said([reason]), reason.replaceAll('_', ' '), reason);
+});
 test('incomplete bounds and latest window are visible, graph capped independently of snapshot', async () => {
   const f = fixture(); const origins = Array.from({ length: 80 }, (_, i) => origin(`https://node${i}.example.com`));
   await f.load(snapshot(origins, 'session-one', { complete: false, retained_rows: 20000, considered_rows: 10000, stopped_by: ['max_records'], omitted_rows: 2 }));
   assert.equal((f.els.canvas.innerHTML.match(/data-service-origin=/g) || []).length, 24);
-  assert.match(boundsText(f), /24 \/ 80/); assert.match(f.els.status.textContent, /max_records/);
-  assert.match(f.els.status.textContent, /10,000 of 20,000 requests read · Incomplete: max_records · 2 omitted/); assert.match(f.els.status.textContent, /2026-10-12T01/);
+  assert.match(boundsText(f), /24 \/ 80/); assert.match(f.els.status.textContent, /10,000 of 20,000 requests read · Incomplete: older requests left out · 2 omitted/); assert.match(f.els.status.textContent, /2026-10-12T01/);
   f.els.search.value = 'node79.'; f.els.search.dispatch('input'); assert.match(f.els.canvas.innerHTML, /node79/);
 });
 test('reference-only nodes carry no captured counts, no invented relationships; header direction is explicit', async () => {
@@ -910,6 +925,20 @@ test('a current empty snapshot clears anchor mode and its count notices', async 
   assert.match(f.els.canvas.innerHTML, /No requests yet/);
   assert.match(boundsText(f), /pinned origin is absent/);
   assert.doesNotMatch(boundsText(f), /known direct neighbors/);
+});
+
+// The row that was pressed went with its list, and the focus with it.
+test('Enter on an endpoint puts the focus on Details, in the list of a site and in that of all', async () => {
+  const went = [], f = fixture({ goOnHere: to => went.push(to) }), selected = { name: 'Details' };
+  f.els.detail.querySelector = what => what === '[role="tab"][aria-selected="true"]' ? selected : null;
+  await f.load(snapshot([origin(originA)]));
+  for (const view of ['service-map', 'apis']) {
+    f.controller.setVisible(true, view);
+    const button = { dataset: { serviceOrigin: originA, serviceEndpoint: '0' } };
+    f.els.panel.dispatch('click', { target: { closest: () => button } });
+    assert.equal(f.state.detailTab, 'evidence');
+    assert.deepEqual(went.splice(0), [selected], view);
+  }
 });
 
 test('standalone APIs remain query-filtered across pinning, including unrelated origins', async () => {
@@ -2407,8 +2436,7 @@ for (const items of [[], [technologyRow()]]) test(`token-budget partial scan is 
   payload.snapshot.limits.technology_token_candidates_per_row = 128;
   const f = await technologyFixture(payload), value = technologyEvidence(items);
   Object.assign(value.row, { metadata_complete: false, omitted: ['technology_token_scan_limit'] });
-  assert.match(f.els.status.textContent, /Incomplete: technology_token_scan_limit/);
-  assert.match(f.els.status.textContent, /Header technology scan partial: token candidate limit reached/);
+  assert.match(f.els.status.textContent, /Incomplete: some product headers read in part ·/);
   assert.equal(await resolveTechnologySource(f, value), true);
   assert.equal(f.state.evidence.technology_observations.length, items.length);
   assert.match(f.els.detail.innerHTML, /Header technology scan is partial: token candidate limit reached/);
@@ -3497,10 +3525,10 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   assert.equal(lists().length, read + 2);
   await list([`${originB}/js/2.js`], { getting: 5 });
 
-  runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come' }));
+  runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come.' }));
   await flush();
   await list([]);
-  assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come');
+  assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come.');
   assert.equal(timers.size, 0, 'and is left alone after it');
 
   // Stop asks for what came by then, and what was left is offered again.
@@ -3515,10 +3543,10 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   stop.resolve(response({ sent: 1, waits: false }));
   await flush();
   assert.equal(runs()[1].options.signal.aborted, false);
-  runs()[1].resolve(response({ says: '1 script read, 2 endpoints more. Stopped after 1 request' }));
+  runs()[1].resolve(response({ says: '1 script read, 2 endpoints more. Stopped after 1 request.' }));
   await flush();
   await list([`${originB}/js/2.js`]);
-  assert.match(words(), /^1 script read, 2 endpoints more\. Stopped after 1 request The app names 1 script .* Get it$/);
+  assert.match(words(), /^1 script read, 2 endpoints more\. Stopped after 1 request\. The app names 1 script .* Get it$/);
 
   // One that Sniper does not know ends when nobody waits for it.
   f.controller.setVisible(false); f.controller.setVisible(true, 'apis');

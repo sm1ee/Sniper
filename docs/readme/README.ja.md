@@ -106,15 +106,15 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 |---|---|
 | **Proxy** | HTTP転送、HTTPS MITM、gRPC呼び出し、認証付き上流HTTP/SOCKS5プロキシチェーン、永続ルートCA、`https://sniper` 証明書ページ。**Connect elsewhere** は、リクエストとTLSの名前をそのままにして、ホストを別のサーバーへ接続 |
 | **Browsers** | ワンクリックでプロキシとCAが設定済みのブラウザを起動。AIエージェントからの操作にも対応 |
-| **Capture** | HTTP履歴、WebSocketセッション、Interceptキュー、Replaceルール、HTML・画像レスポンスのサンドボックス描画。**hosts not read** はHTTPSを読み取れなかったホストとその理由を一覧表示。**Import…** はHARファイルやBurpで保存したリクエストを取り込む |
+| **Capture** | HTTP履歴、フレームを検索できるWebSocketセッション、Interceptキュー、Replaceルール、HTML・画像レスポンスのサンドボックス描画。**hosts not read** はHTTPSを読み取れなかったホストとその理由を一覧表示。**Import…** はHARファイルやBurpで保存したリクエストを取り込み、**Save as HAR** はSniperが把握しているログイン情報を隠したHARファイルを書き出す |
 | **TCP** | 非HTTPプロトコル向けリレー。ターゲットへのTCP/UDPリスナー（TLS復号、許可時の他端末アクセス対応）およびHTTPを運ばないCONNECTトンネル（TLSなら復号）を処理。接続ごとにHex/Textでメッセージ単位に表示・検索でき、Interceptで読み込みデータの保留・編集・転送・破棄、Replayで再送可能（[ガイド](../guides/tcp-relay.md)） |
-| **Findings** | 機密データ、公開されたソースコードとファイル、言語ごとのエラーとデバッグ画面、CORS、不足ヘッダー、JWTの問題、Service Mapが特定した管理エンドポイントやバックエンドアドレスのパッシブ検査。サイト・ホスト・エンドポイント・値ごとに1件だけ記録し、同じホストの同じ問題は展開できる1行にまとめる。**Rescan** で既存トラフィックを再検査。リクエストのメニューの **Check inputs…** は、値ごとに無害な記号を送り、サーバーが正しく扱えない値を示す。**Guess parameters…** はGETに約1,450個のパラメーター名か104個のヘッダーを試し、応答が変わるものを示す。**Copy report** はfindingをリクエスト付きのレポートにし、サインイン情報は除く |
+| **Findings** | 機密データ、公開されたソースコードとファイル、言語ごとのエラーとデバッグ画面、CORS、不足ヘッダー、JWTの問題、Service Mapが特定した管理エンドポイントやバックエンドアドレスのパッシブ検査。サイト・ホスト・エンドポイント・値ごとに1件だけ記録し、同じホストの同じ問題は展開できる1行にまとめる。**Rescan** で既存トラフィックを再検査。リクエストのメニューの **Check inputs…** は、値ごとに無害な記号を送り、サーバーが正しく扱えない値を示す。サーバーのファイルを開く値、別サイトへリダイレクトする値、レスポンスヘッダーを作る値、データベースの演算子として読まれる値も見つける。**Guess parameters…** はGETに約1,450個のパラメーター名か104個のヘッダーを試し、応答が変わるものを示す。**Add finding…** は自分で見つけたものを書き留める。**Copy report** はfindingをリクエスト付きのレポートにし、サインイン情報は除く |
 | **Scan ▸ Recon** | スコープ内クローラー、urlscan、Waybackによるセッションごとのエンドポイント探索。外部サービスごとの同意確認と上限設定に対応 |
 | **Scan ▸ Active scan** | Nucleiコミュニティテンプレート。有効化したテンプレートは通信を送らずキャプチャ済みのスコープ内トラフィックを検査し、手動スキャンでは選択したテンプレートを指定ターゲットへ送信 |
-| **Scan ▸ Access** | リクエストのメニューの **Check access…** は、そのリクエスト、または一覧のエンドポイントごとに1件を、別のアカウントとサインアウト状態で送信し、誰が同じデータを受け取るかを示す。送信するのはGET、HEAD、GraphQLのqueryのみ。**Through a cache** は、キャッシュが自分のページを誰にでも渡すかも調べる。401や403の行の **Try ways around…** は、アドレスを最大24通りの別の書き方で送り、拒否を抜けたものだけを示す |
+| **Scan ▸ Access** | リクエストのメニューの **Check access…** は、そのリクエスト、または一覧のエンドポイントごとに1件を、別のアカウントとサインアウト状態で送信し、誰が同じデータを受け取るかを示す。送信するのはGET、HEAD、GraphQLのqueryのみ。**Through a cache** は、キャッシュが自分のページを誰にでも渡すかも調べる。401や403の行の **Try ways around…** は、アドレスを最大24通りの別の書き方で送り、拒否を抜けたものだけを示す。**Try as another site…** は、別サイトのページが自分のCookieでレスポンスを読めるかを、**Check token…** は、誰も署名していないJWTをサーバーが受け入れるかを示す |
 | **Sign-ins** | **Save sign-in…** はリクエストのCookieとサインイン用ヘッダーを名前付きで保存。Replay、Check access、`sniper-cli`、エージェントがその名前でアカウントを使う |
 | **Known vulnerabilities** | retire.js、CISA KEV、FIRST EPSSのファイルを1日1回取得してローカル照合し、検出されたフロントエンドライブラリのバージョンに対するアドバイザリを表示（確認用の手がかりとしてInfo検出結果とService Mapバッジを付与） |
-| **Replay** | キャプチャ済みリクエストの編集・再送、ホストとポートの上書き、レスポンス描画。HTTP/1.xでは書いたとおりにすべてのバイトを送信。**Changes** は前のレスポンスとの違いを表示。関連するタブはグループにまとめて折りたためる。Send横のメニューの **Send at once…** は、1つのリクエストを最大50回、またはグループの各タブを1回ずつ、同じ瞬間に届くように送信。同じメニューの **Check change…** は、書き込みリクエストを別のアカウントで1回だけ送信し、その後に所有者へ返るデータが変わったかどうかを表示。**Fields** でProtobuf（スキーマなし）、MessagePack、CBOR、gRPC、gRPC-Webボディを読み取り、Protobuf・MessagePack・CBORのリクエストフィールドを編集可能。**GraphQL** はリクエストのクエリを改行付きで変数とともに表示し、編集内容を書き戻す。ファイルアップロードなどの非テキストボディはBurpのRawビューと同様に1バイト1文字で編集し、未編集バイトはそのまま送信。EUC-KRなど型に示された文字セットのテキストは、テキストとして編集しその文字セットで送信。**Import cURL** は `-F` フォームに対応 |
+| **Replay** | キャプチャ済みリクエストの編集・再送、ホストとポートの上書き、レスポンス描画。HTTP/1.xでは書いたとおりにすべてのバイトを送信。**Changes** は前のレスポンスとの違いを表示。関連するタブはグループにまとめて折りたためる。Send横のメニューの **Send at once…** は、1つのリクエストを最大50回、またはグループの各タブを1回ずつ、同じ瞬間に届くように送信し、その前後にページが示す値も表示。同じメニューの **Check change…** は、書き込みリクエストを別のアカウントまたは別サイトとして1回だけ送信し、その後に所有者へ返るデータが変わったかどうかを表示。その中の **Also send** は `role` のようにページに見えるフィールドを加えて送り、サーバーが受け入れたかを示す。**Fields** でProtobuf（スキーマなし）、MessagePack、CBOR、gRPC、gRPC-Webボディを読み取り、Protobuf・MessagePack・CBORのリクエストフィールドを編集可能。**GraphQL** はリクエストのクエリを改行付きで変数とともに表示し、編集内容を書き戻す。ファイルアップロードなどの非テキストボディはBurpのRawビューと同様に1バイト1文字で編集し、未編集バイトはそのまま送信。EUC-KRなど型に示された文字セットのテキストは、テキストとして編集しその文字セットで送信。**Import cURL** は `-F` フォームに対応 |
 | **Fuzzer** | マーク位置へのペイロード送信（Sniper、Battering ram、位置ごとにリストを持つPitchfork）。ファイルアップロードなどのバイナリボディにも対応。バックグラウンド実行で進捗表示、Stop、リクエスト間隔設定、一致レスポンスでの停止をサポート。Oddで並べ替えると他と違う応答が先頭に並び、レスポンス内の値を選ぶと全結果のその値を列に表示 |
 | **Tools** | デコード、エンコード、ハッシュ計算、JWTの読み取りと署名、データ変換 |
 | **Sessions** | 記録・スコープ・状態を分離したワークスペース。全ツールの横に一覧表示し、ワンクリックで切り替え。各行に受信元、保留リクエスト、実行中・完了ジョブを表示。セッション固有のプロキシポート・ブラウザ・TCPリスナーで他セッションと並行キャプチャ可能。グループ化、ピン留め、並び替え、行下部の表示項目（ドメイン、最終キャプチャ、作成日時、リクエスト数）の選択に対応 |
@@ -127,14 +127,14 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 
 ## スクリーンショット
 
-いずれもSniper v0.5.2で `example.com` の合成トラフィックをキャプチャした画面です。
+いずれもSniper v0.5.3で `example.com` の合成トラフィックをキャプチャした画面です。
 
 ### Session
 
 1画面でセッションのサイズ、リクエスト、Findings、スコープ、ピン留め、ルール、スキャン状況を確認できます。隣のタブには全セッションの一覧テーブルがあります。セッション一覧上部の歯車アイコンから開きます。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-session.jpg" width="800" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、Scope、主要ホスト、印を付けたリクエスト、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示" />
+  <img src="../assets/sniper-v0.5.3-session.jpg" width="800" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、Scope、主要ホスト、印を付けたリクエスト、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示" />
 </p>
 
 ### Replay
@@ -142,7 +142,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 キャプチャしたリクエストを編集して再送し、レスポンスを並べて確認します。**Changes** は前のレスポンスとの違いを表示します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-replay.jpg" width="800" alt="Ordersグループの2つのタブとエージェントが開いたタブがあるReplay画面。左にクーポンを変えたPOST /v1/cartリクエスト、右に変わった2つの値を示した201 JSONレスポンスを表示" />
+  <img src="../assets/sniper-v0.5.3-replay.jpg" width="800" alt="Ordersグループの2つのタブとエージェントが開いたタブがあるReplay画面。左にクーポンを変えたPOST /v1/cartリクエスト、右に変わった2つの値を示した201 JSONレスポンスを表示" />
 </p>
 
 ### Scan ▸ Active scan
@@ -150,7 +150,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 指定したターゲットに対してNucleiテンプレートを実行します。一致項目を開くと根拠となった通信が表示されます。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-scan.jpg" width="800" alt="Scan ▸ Active scan画面。8個のテンプレートによるadmin.example.comの手動スキャンが完了して4件が一致し、一致した/actuator/envのリクエストとレスポンスを表示" />
+  <img src="../assets/sniper-v0.5.3-scan.jpg" width="800" alt="Scan ▸ Active scan画面。8個のテンプレートによるadmin.example.comの手動スキャンが完了して4件が一致し、一致した/actuator/envのリクエストとレスポンスを表示" />
 </p>
 
 ### Scan ▸ Access
@@ -158,7 +158,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 別のアカウントとサインアウト状態でリクエストを送り、誰が同じデータを受け取るかを確認します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-access.jpg" width="800" alt="Scan ▸ Access画面。Aliceの9つのエンドポイントをBobとサインアウト状態で確認した結果。BobはAliceの注文とその請求書で同じデータを受け取り、両方のレスポンスを並べて表示" />
+  <img src="../assets/sniper-v0.5.3-access.jpg" width="800" alt="Scan ▸ Access画面。Aliceの9つのエンドポイントをBobとサインアウト状態で確認した結果。BobはAliceの注文とその請求書で同じデータを受け取り、両方のレスポンスを並べて表示" />
 </p>
 
 ### Intercept
@@ -166,7 +166,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 送信前のリクエストを保留して編集し、転送または破棄します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-intercept.jpg" width="800" alt="3件のリクエストを保留しているIntercept画面。POST /v1/cartを開き、ヘッダーとJSONボディを編集でき、DropボタンとForwardボタンを表示" />
+  <img src="../assets/sniper-v0.5.3-intercept.jpg" width="800" alt="3件のリクエストを保留しているIntercept画面。POST /v1/cartを開き、ヘッダーとJSONボディを編集でき、DropボタンとForwardボタンを表示" />
 </p>
 
 ### Fuzzer
@@ -175,7 +175,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 貼り付け方、値のマーク方法、送信前プレビューの手順は [Fuzzerクイックスタート（韓国語）](../guides/fuzzer-assisted-workflow.ko.md) を参照してください。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-fuzzer.jpg" width="800" alt="注文番号をマークしたFuzzer画面とOdd順に並べた結果。他より長い応答が先頭、次に404が並び、各注文の顧客名を列に表示" />
+  <img src="../assets/sniper-v0.5.3-fuzzer.jpg" width="800" alt="注文番号をマークしたFuzzer画面とOdd順に並べた結果。他より長い応答が先頭、次に404が並び、各注文の顧客名を列に表示" />
 </p>
 
 ### Findings
@@ -183,7 +183,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 パッシブ検査とテンプレート一致の結果を表示し、根拠部分をハイライトします。エージェントの検出結果は再送でき、**Retest** がまだ残っているかを示します（[方法](../integrations/agent-panel.md#checking-a-finding)）。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-findings.jpg" width="800" alt="重大なものから並ぶFindings画面。3か所で見つかった同じ問題は×3の付いた1行になり、エージェントの検出結果を「Reproduced 3 of 3」とともに開いて、レスポンス内の一致部分をハイライト表示" />
+  <img src="../assets/sniper-v0.5.3-findings.jpg" width="800" alt="重大なものから並ぶFindings画面。3か所で見つかった同じ問題は×3の付いた1行になり、エージェントの検出結果を「Reproduced 3 of 3」とともに開いて、レスポンス内の一致部分をハイライト表示" />
 </p>
 
 ### Map ▸ Flow
@@ -191,7 +191,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 1つのオリジンに対するリクエストをページ読み込み単位で時系列に表示します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-flow.jpg" width="800" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.org、static.example.netをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画" />
+  <img src="../assets/sniper-v0.5.3-flow.jpg" width="800" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.org、static.example.netをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画" />
 </p>
 
 ### Tools
@@ -199,7 +199,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 JWTを貼り付けるとJWTツールが開き、デコードしたヘッダーとクレーム、入力した鍵で署名したトークン、<code>alg: none</code> バリアントを表示します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.2-tools.jpg" width="800" alt="JWTを貼り付けたTools画面。デコード済みのヘッダーとクレーム、下に入力した鍵で署名したトークン、alg noneバリアントを表示" />
+  <img src="../assets/sniper-v0.5.3-tools.jpg" width="800" alt="JWTを貼り付けたTools画面。デコード済みのヘッダーとクレーム、下に入力した鍵で署名したトークン、alg noneバリアントを表示" />
 </p>
 
 ## CLIとAIエージェント

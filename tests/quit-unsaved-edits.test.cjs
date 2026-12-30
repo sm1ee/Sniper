@@ -116,3 +116,76 @@ test("a browser tab asks before it closes over unsaved edits, and its connection
   assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }, { ipc: {} }), [false, 0], "the desktop app asks by itself");
   assert.deepEqual(leave((f) => { f.state.targetScopeDirty = true; }, { type: "pagehide" }), [false, 1]);
 });
+
+// A session that was shown for the first time looked empty: it had the search of
+// the one before it.
+function searchFixture() {
+  const state = { activeSession: { id: "a" }, sessions: [], matchReplaceRules: [], query: "kettle", websocketQuery: "chat", websocketFrameQuery: "price" };
+  const els = { searchInput: { value: "kettle " }, websocketSearchInput: { value: "chat" }, websocketFrameSearch: { value: "price" } };
+  let next = "a", listed;
+  const nothing = ["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadWebsockets", "loadEventLog", "loadMatchReplaceRules",
+    "loadSequences", "loadTargetSiteMap", "refreshScannerQuickToggle", "loadSettings", "loadWorkspaceState", "connectEvents", "renderToolPanels",
+    "resetSessionScopedUiState", "scheduleUiSettingsSave", "proxySettingsDirty"];
+  const context = loadFunctions(["reloadSessionWorkspace", "keepUnsavedEdits", "currentUnsavedEdits", "showSearches", "restoreUnsavedEdits"], {
+    state, els, unsavedEdits: new Map(), sessionSearches: new Map(), workspaceStateGeneration: 1, currentSessionId: () => state.activeSession.id,
+    loadSessions: async () => { state.activeSession = { id: next }; },
+    loadTransactions: async () => { listed = [state.query, state.websocketQuery, state.websocketFrameQuery]; },
+    ...Object.fromEntries(nothing.map((name) => [name, () => {}])),
+  });
+  const show = async (id) => {
+    next = id;
+    await context.reloadSessionWorkspace({ cleanupBeforeReset: false });
+    return [els.searchInput.value, ...listed];
+  };
+  return { state, els, context, show };
+}
+test("each session has the search that was typed in it", async () => {
+  const { els, context, show } = searchFixture();
+  assert.deepEqual(await show("b"), ["", "", "", ""]);
+  assert.equal(els.websocketFrameSearch.value, "");
+  els.searchInput.value = "tray";
+  assert.deepEqual(await show("a"), ["kettle ", "kettle", "chat", "price"]);
+  assert.equal(els.websocketFrameSearch.value, "price");
+  assert.deepEqual(await show("b"), ["tray", "tray", "", ""]);
+  // The session on screen is only read again: what is typed meanwhile stays.
+  context.loadSettings = () => { els.searchInput.value = "trays"; };
+  assert.equal((await show("b"))[0], "trays");
+});
+
+// "login and more" came to "re", or to nothing.
+test("a search that is typed while another session opens stays whole", async () => {
+  const { els, context, show } = searchFixture();
+  const { loadSessions } = context;
+  context.loadSessions = async () => { els.searchInput.value = "login"; await loadSessions(); };
+  assert.deepEqual(await show("b"), ["login", "login", "", ""], "the others are of the session that opens");
+  context.loadSessions = loadSessions;
+  assert.deepEqual(await show("a"), ["kettle ", "kettle", "chat", "price"]);
+  assert.equal((await show("b"))[0], "login");
+});
+
+test("the search is back when the session that one opens is deleted meanwhile", async () => {
+  const { state, context, show } = searchFixture();
+  const { loadSessions } = context;
+  let gone = false;
+  context.WorkspaceSessionMismatchError = class extends Error {};
+  context.loadSessions = async () => { await loadSessions(); if (gone) state.activeSession = { id: "a" }; };
+  context.loadWorkspaceState = () => { if (!gone) { gone = true; throw new context.WorkspaceSessionMismatchError(); } };
+  assert.deepEqual(await show("b"), ["kettle ", "kettle", "chat", "price"]);
+});
+
+// After a restart the window opens the session the proxy records into.
+test("the search that was saved is that of its own session", async () => {
+  const opened = appSource.match(/^async function init\(\) \{[^]*?await loadSessions\(\);\n([^]*?)  await loadSettings\(\);/m)[1];
+  const start = (searchSessionId) => {
+    const f = searchFixture();
+    f.state.searchSessionId = searchSessionId;
+    f.state.websocketFrameQuery = f.els.websocketFrameSearch.value = "";
+    vm.runInContext(opened, f.context);
+    return [f, f.state.query, f.els.searchInput.value, f.state.websocketQuery];
+  };
+  const [f, ...shown] = start("b");
+  assert.deepEqual(shown, ["", "", ""]);
+  assert.deepEqual(await f.show("b"), ["kettle ", "kettle", "chat", ""]);
+  assert.deepEqual(start("a").slice(1), ["kettle", "kettle ", "chat"]);
+  assert.deepEqual(start("").slice(1), ["kettle", "kettle ", "chat"], "an older version did not say whose it is");
+});

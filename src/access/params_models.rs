@@ -131,6 +131,7 @@ fn blocked(look: &Look, is_for_good: bool) -> bool {
 const ROBOT: &str = "<h1>Are you a robot?</h1><p>Please wait</p>";
 
 const NOTHING: &str = "Nothing found.";
+const NOT_THERE: &str = "Each request got 404, so nothing can be said.";
 const ONE: &str = "1 name found.";
 const MOVED: &str = "Nothing found. What the page changes by itself was left out.";
 const ONE_MOVED: &str = "1 name found. What the page changes by itself was left out.";
@@ -174,7 +175,8 @@ const fn query(
         finds,
         came: Came::Changes,
         answers,
-        most,
+        // Two for the flags with each value.
+        most: most + 4,
         says,
     }
 }
@@ -212,6 +214,24 @@ const MODELS: &[Model] = &[
     query("ignores all", (0, 0), 12, &[NOTHING], |it| {
         shop(it, "").into()
     }),
+    query("counts what is on", (0, 0), 12, &[NOTHING], |it| {
+        let is_on = |(_, value): &(String, String)| matches!(&**value, "1" | "true");
+        let on = it.sent().into_iter().filter(is_on).count();
+        plain(&format!("<p>{on} filters</p>")).into()
+    }),
+    query(
+        "all that it was sent in JSON",
+        (0, 0),
+        12,
+        &[NOTHING],
+        |it| {
+            let sent: serde_json::Map<_, _> =
+                it.sent().into_iter().map(|(a, b)| (a, b.into())).collect();
+            json!({ "args": sent, "items": ["Red", "Blue"] })
+                .to_string()
+                .into()
+        },
+    ),
     query("one name", (1, 1), 40, &[ONE], |it| shop(it, "").into()),
     query("two names", (2, 2), 65, &["2 names found."], |it| {
         shop(it, "").into()
@@ -279,7 +299,7 @@ const MODELS: &[Model] = &[
             None => with_status(404, "<h1>Not found</h1>"),
         },
     ),
-    query("not there at all", (0, 0), 12, &[NOTHING], |_| {
+    query("not there at all", (0, 0), 12, &[NOT_THERE], |_| {
         with_status(404, "<h1>Not found</h1>")
     }),
     // ── What a page changes by itself ──
@@ -716,9 +736,13 @@ async fn run(app: Arc<App>, id: Uuid, model: &'static Model, run: usize) -> (usi
         }
     };
     let ran = run_without_a_server(&app, id, model.part, page).await;
-    let is_right = |it: &Guessed| match it.came {
-        Came::Unclear => known.contains(&it.name),
-        came => known[..model.finds].contains(&it.name) && came == model.came,
+    let is_right = |it: &Guessed| {
+        // `trace=1` is a flag.
+        let name = it.name.split('=').next().unwrap_or_default().to_string();
+        match it.came {
+            Came::Unclear => known.contains(&name),
+            came => known[..model.finds].contains(&name) && came == model.came,
+        }
     };
     let is_fine = ran.values.iter().all(is_right)
         && ran.sent <= model.most

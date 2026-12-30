@@ -4958,7 +4958,7 @@ async fn a_card_of_an_edit_shows_no_value_that_signs_in() {
                 format!("HTTP/1.1 201 Created\nX-Test: 1\n\n{{\"password\":\"{PASSWORD}\"}}"),
             ),
             format!(
-                "POST {shop}/login\n201\n− Set-Cookie: sid=[hidden]; Path=/\n+ X-Test: 1\n\n\
+                "POST {shop}/login\n201 Created\n− Set-Cookie: sid=[hidden]; Path=/\n+ X-Test: 1\n\n\
                  {{\"password\":\"[hidden]\"}}"
             ),
         ),
@@ -5109,6 +5109,47 @@ async fn requests_at_once_ask_with_their_number_each_time() {
             assert_eq!(sent(), expected);
         }
     }
+
+    // The page that shows what they do is on the same card.
+    let signed_in = json!({
+        "url": format!("{shop}/orders/1002"),
+        "headers": { "Cookie": format!("session={SESSION}") },
+    });
+    tools.call("replay_open", signed_in).await.unwrap();
+    let look = json!({ "tab_id": 3, "count": 2 });
+    let action = |input: &Value| json!({ "operation": "replay.at_once", "input": input });
+    let (_, told) = fixture
+        .asked(&tools, "action", action(&look), Answer::Send)
+        .await;
+    told.unwrap();
+    let mut look = json!({ "tab_id": 1, "count": 5, "dry_run": true });
+    let listed = tools.call("action", action(&look)).await.unwrap();
+    assert!(listed.contains("\"path\":\"/orders/1002\""), "{listed}");
+    let number = listed.split("\"number\":").nth(1).unwrap();
+    let number: String = number.chars().take_while(char::is_ascii_digit).collect();
+    look["dry_run"] = false.into();
+    look["look"] = number.parse::<u64>().unwrap().into();
+    let before = sent();
+    let (card, told) = fixture
+        .asked(&tools, "action", action(&look), Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}")
+    };
+    assert_eq!(
+        title,
+        format!("Send 5 requests at the same moment to {shop}?")
+    );
+    let looks = format!("Looks at GET {shop}/orders/1002, twice before and once after");
+    assert_eq!(detail, format!("{one}\n\n{looks}"));
+    let told = told.unwrap();
+    assert!(told.contains("5 of 5 gave "), "{told}");
+    assert!(told.contains("/orders/1002 shows no change."), "{told}");
+    assert_eq!(sent(), before + 8);
+    let went = format!("5 of 5 requests sent at the same moment to {shop}");
+    assert_eq!(fixture.last_step().text, went);
+    let expected = sent();
+
     let many = json!({ "operation": "replay.at_once", "input": { "tab_id": 1, "count": 51 } });
     let refused = tools.call("action", many).await.unwrap_err();
     assert!(refused.contains("2 to 50"), "{refused}");
@@ -5120,7 +5161,7 @@ async fn requests_at_once_ask_with_their_number_each_time() {
     drop(nobody);
     let open = json!({ "url": format!("{gone}/") });
     tools.call("replay_open", open).await.unwrap();
-    let send = json!({ "operation": "replay.at_once", "input": { "tab_id": 3, "count": 5 } });
+    let send = json!({ "operation": "replay.at_once", "input": { "tab_id": 4, "count": 5 } });
     let (_, told) = fixture.asked(&tools, "action", send, Answer::Send).await;
     told.unwrap();
     let went = format!("0 of 5 requests sent at the same moment to {gone}");
@@ -5203,7 +5244,7 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
     );
     let help = json!({ "operation": "capture.http.annotate" });
     let help = tools.call("action_help", help).await.unwrap();
-    assert!(help.contains("The captured request, by its ID"), "{help}");
+    assert!(help.contains("A captured request, by its number"), "{help}");
     // The id of a template is a name, and may be digits alone.
     let template = json!({ "operation": "templates.get", "input": { "id": "77" } });
     let error = tools.call("action", template).await.unwrap_err();

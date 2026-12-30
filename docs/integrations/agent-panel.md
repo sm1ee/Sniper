@@ -111,7 +111,7 @@ session. The other programs have no such switch.
 | Open shop.example.com and put a shirt in the cart | Opens a browser, reads the page, and clicks and types in it, after a card for each round |
 | Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
 | Try order numbers 1000 to 1050 | Runs them in the Fuzzer, after a card, and reads the results |
-| Write up the open redirect for HackerOne | Reads the report of the finding, without the values that sign in, and gives it to you |
+| Write up the open redirect for HackerOne | Reads the report of the finding, without the values whose name says that they sign in, and gives it to you |
 | Hold requests to /pay | Adds an Intercept rule and turns Intercept on, after a card for each |
 
 Replace, WebSocket messages, TCP, OAST, scans, Recon, sessions and the upstream
@@ -147,7 +147,7 @@ came of it:
 | The control gives the same | What the finding names shows without the bug too, so it does not show the bug |
 | Still there | A later check showed it again. **Still there, 1 of 3**: not each time |
 | Gone (403) | It showed before, and no longer does. The number is the status of the answer: 403 can be the repair, and also a CSRF token of the request that ran out |
-| Signed out | The server answered as for nobody: a 401, or its page to sign in on |
+| Signed out | The server answered as for nobody: a 401, or its page to sign in on. Where Check inputs found a redirect to another site, this is **Gone** while the control is answered still: look where `Location` leads, as only the address elsewhere can need a session |
 | Not checked | The card was skipped, or the server was busy or could not be reached |
 
 Point at the line to see which request the control is. Press it to see the two
@@ -234,16 +234,11 @@ Replace rule would change. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. In the browser that is the
 address it goes to, the site of the page it uses, and where a link leads that a click
-or a key would open. A scan, Recon, a check of access and opening a browser show a
+or a key would open. A scan, Recon, a check of a request and opening a browser show a
 card in **Send in Scope** too. So does a link in ego lite that does not say where it
-leads, and if it leads to another site it is not opened. The card of a check of access
-names the hosts, the accounts and how many requests go out in all. Through a cache it
-says how many at most, and that they leave copies of the pages there.
-The card of a check of a change shows the write, whom it goes out as, and the GET that
-tells whether it took effect. The card for ways around a 403 shows the refused request
-and how many requests go out at most. The card for a check of inputs shows the request,
-the names of its values and the most requests. The agent can check a GET or HEAD alone.
-The card for guessed parameters shows the request, how many names, and the most requests.
+leads, and if it leads to another site it is not opened. The card of a
+[check](../guides/http-debugging.md#checking-who-else-gets-the-same) shows what goes out,
+as whom, and how many requests it takes at most.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -275,8 +270,8 @@ reads could try to talk it into that.
   Replay tab
 - Hiding a finding
 - A check of a change, which sends a write as another account
-- Trying ways around a 401 or 403
-- Checking the inputs of a request, and guessing its parameters
+- The other checks in the menu of a request, but **Check access** only with **Through a
+  cache**
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 

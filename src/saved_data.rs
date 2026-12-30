@@ -210,7 +210,9 @@ async fn list_http(state: &Arc<AppState>, input: Value) -> Response {
     // The schema of this answer is closed, and an older sniper-cli checks it.
     for item in &mut page.items {
         item.browser_request = false;
+        item.has_jwt = false;
         item.operation = None;
+        item.answer_open = false;
     }
     let continuation = if page.has_more {
         page.items.last().map(|item| json!({"session_id":session.id(),"before_sequence":item.sequence,"limit":limit,"store_generation":store_generation}))
@@ -538,7 +540,8 @@ mod tests {
         let state = Arc::new(AppState::new(config).unwrap());
         let row = crate::store::tests::browser_request("/ListAccounts");
         state.session().await.store.insert(row).await;
-        let row = crate::store::tests::graphql_request("{ order }");
+        let mut row = crate::store::tests::graphql_request("{ order }");
+        row.notes = vec![crate::session::STREAMING_NOTE.into()];
         state.session().await.store.insert(row).await;
         let response = list_http(&state, json!({})).await;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX);

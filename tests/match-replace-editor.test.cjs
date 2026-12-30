@@ -317,7 +317,7 @@ test("rule controls have escaped payload-free names and native edit buttons", ()
     rule("b", { annotation_only_enabled: false, annotation_note: "private-note", target: "header_value" }),
   ]);
   const html = f.els.matchReplaceTableBody.innerHTML;
-  assert.match(html, /<button type="button" class="match-replace-edit-rule" aria-label="Edit rule 1: Request body&#38;">Request body&#38;<\/button>/);
+  assert.match(html, /<button type="button" class="match-replace-edit-rule" aria-label="Edit rule 1: Request body&#38;" data-goes-on>Request body&#38;<\/button>/);
   assert.match(html, /aria-label="Enable rule 2: Request header value"/);
   const labels = [...html.matchAll(/aria-label="([^"]*)"/g)].map(m => m[1]);
   assert.equal(labels.length, 4);

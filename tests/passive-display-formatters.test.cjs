@@ -113,6 +113,9 @@ test("history cells use the shared labels and refresh their derived time and siz
   item.status = 204;
   c.prepareHistoryItem(item);
   assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.0 KB</td>');
+  // Its size is not known before its end, and "0 B" said that nothing came.
+  assert.equal(c.renderHistoryCell("length", { ...item, answer_open: true }, {}),
+    '<td class="col-center" title="The answer has not ended yet"><span class="note-preview is-own">Open</span></td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row ok">204</span></td>');
   assert.equal(c.renderHistoryCell("started_at", item, {}), time());
 });
@@ -120,7 +123,7 @@ test("history cells use the shared labels and refresh their derived time and siz
 test("Notes says in a word what Sniper noted, and the person's own note as it is", () => {
   const c = fixture(["renderHistoryCell"], { state: {} });
   const cell = (note_preview, has_user_note = false) => c.renderHistoryCell("notes", { note_preview, has_user_note, note_count: 1 }, {});
-  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"], ["Sent by Try ways around.", "Ways around"], ["Sent by Check change.", "Check change"], ["Sent at the same moment as others.", "At once"],
+  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"], ["Sent by Try ways around.", "Ways around"], ["Sent by Try as another site.", "Another site"], ["Sent by Check token.", "Check token"], ["Sent by Check change.", "Check change"], ["Sent by Send at once, to look.", "Send at once"], ["Sent at the same moment as others.", "At once"],
     ["WebSocket upgrade proxied and mirrored into WebSockets history.", "WebSocket"]]) {
     assert.match(cell(note), new RegExp(`<span class="note-preview is-own">${word}</span>`));
     assert.ok(cell(note).includes(`title="${note}"`), "the sentence is in the tooltip");

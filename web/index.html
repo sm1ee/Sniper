@@ -87,8 +87,9 @@
             </svg>
             <span>New session</span>
           </button>
-          <div class="session-sidebar-create hidden" id="sessionSidebarCreate">
+          <div class="settings-inline-control session-sidebar-create hidden" id="sessionSidebarCreate">
             <input id="sessionSidebarCreateName" type="text" placeholder="Session name" aria-label="New session name" spellcheck="false" autocomplete="off" />
+            <button class="secondary-action" type="button">Save</button>
           </div>
           <button class="session-sidebar-action" id="sessionSidebarNewGroupButton" type="button">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -97,8 +98,9 @@
             </svg>
             <span>New group</span>
           </button>
-          <div class="session-sidebar-create hidden" id="sessionSidebarGroup">
+          <div class="settings-inline-control session-sidebar-create hidden" id="sessionSidebarGroup">
             <input id="sessionSidebarGroupName" type="text" placeholder="Group name" aria-label="Group name" spellcheck="false" autocomplete="off" />
+            <button class="secondary-action" type="button">Save</button>
           </div>
         </div>
         <header class="session-sidebar-header">
@@ -183,7 +185,7 @@
             <button class="sub-tab" data-proxy-tab="replace">Replace</button>
             <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge" id="findingsBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="oast">OAST <span class="findings-badge hidden" id="oastBadge"></span></button>
-            <button class="sub-tab" data-proxy-tab="proxy-settings">Settings</button>
+            <button class="sub-tab" data-proxy-tab="proxy-settings">Settings <small class="match-replace-unsaved">Unsaved</small></button>
           </nav>
 
           <section class="filter-bar" id="filterBar">
@@ -237,6 +239,7 @@
                 <div class="context-menu more-menu-list" role="menu">
                   <button class="context-menu-item" id="httpFindingsToggle" type="button" role="menuitemcheckbox" aria-checked="true" title="Mark findings in the list">Mark findings</button>
                   <button class="context-menu-item" id="importButton" type="button" role="menuitem" title="A HAR file, or what Burp saved with Save items">Import…</button>
+                  <button class="context-menu-item" id="saveHistoryButton" type="button" role="menuitem" title="The rows this list shows. What Sniper knows for a sign-in is hidden">Save list as HAR</button>
                   <div class="context-menu-divider"></div>
                   <button class="context-menu-item" id="clearHistoryButton" type="button" role="menuitem" title="Remove every captured request in this session">Clear history…</button>
                 </div>
@@ -245,7 +248,7 @@
             </div>
           </section>
 
-          <section class="traffic-region" id="trafficRegion" tabindex="0">
+          <section class="traffic-region" id="trafficRegion" tabindex="0" data-goes-on>
             <div class="history-table-shell">
               <p id="historyColumnResizeHelp" class="history-column-resize-help">Use Left and Right arrow keys to resize a column by 8 pixels. Press Enter to restore that column's default width.</p>
               <table class="history-table" id="historyTable">
@@ -376,7 +379,7 @@
                 </nav>
                 <p class="intercept-queue-accessibility" id="interceptQueueInstructions">Use Up and Down arrow keys to select a held item.</p>
                 <p class="intercept-queue-accessibility" id="interceptQueueSelectionStatus" role="status" aria-live="polite" aria-atomic="true">Request queue is empty.</p>
-                <div class="history-table-shell" id="interceptQueueShell" tabindex="0" role="group" aria-label="Request queue" aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus" style="flex:1 1 auto;min-height:80px">
+                <div class="history-table-shell" id="interceptQueueShell" tabindex="0" role="group" aria-label="Request queue" aria-describedby="interceptQueueInstructions interceptQueueSelectionStatus" style="flex:1 1 auto;min-height:80px" data-goes-on>
                   <table class="mini-table intercept-queue-table" id="interceptRequestTable">
                     <thead>
                       <tr>
@@ -464,7 +467,7 @@
                     <span id="tcpInterceptStatus" role="status"></span>
                   </div>
                 </div>
-                <div class="history-table-shell" tabindex="0" aria-label="TCP connections">
+                <div class="history-table-shell" tabindex="0" aria-label="TCP connections" data-goes-on>
                   <table class="mini-table tcp-table">
                     <thead id="tcpHistoryHead">
                       <tr>
@@ -563,7 +566,7 @@
                     <button class="scope-pill" id="wsHideClosed" type="button" title="Show only live connections">Live only</button>
                   </div>
                 </div>
-                <div class="history-table-shell">
+                <div class="history-table-shell" tabindex="0" aria-label="WebSocket connections" data-goes-on>
                   <table class="mini-table" id="websocketTable">
                     <thead>
                       <tr>
@@ -607,6 +610,10 @@
                 <section class="panel-card websocket-frames-column" id="websocketFramesColumn" tabindex="-1" aria-label="WebSocket frames">
                   <header class="panel-toolbar panel-toolbar-compact">
                     <h2>Frames</h2>
+                    <span id="websocketFrameMeta" aria-live="polite"></span>
+                    <label class="search-box">
+                      <input id="websocketFrameSearch" type="search" placeholder="Search frames" autocomplete="off" spellcheck="false" aria-label="Search the frames of this connection" />
+                    </label>
                   </header>
                   <div class="history-table-shell">
                     <table class="mini-table frame-table">
@@ -784,7 +791,7 @@
                 </details>
               </div>
             </div>
-            <div class="history-table-shell">
+            <div class="history-table-shell" tabindex="0" aria-label="Findings" data-goes-on>
               <table class="history-table findings-table" id="findingsTable">
                 <thead>
                   <tr>
@@ -811,6 +818,7 @@
                       <summary class="secondary-action findings-jump-btn" aria-label="More">⋯</summary>
                       <div class="context-menu more-menu-list" role="menu">
                         <button class="context-menu-item" id="findingsDetailJump" type="button" role="menuitem">Show in HTTP</button>
+                        <button class="context-menu-item" id="findingsDetailOtherSite" type="button" role="menuitem" hidden>Try as another site…</button>
                         <button class="context-menu-item" id="findingsDetailSendFuzzer" type="button" role="menuitem" data-shortcut="mod+i">Send to Fuzzer</button>
                         <button class="context-menu-item" id="findingsDetailHide" type="button" role="menuitem">Hide</button>
                       </div>
@@ -901,7 +909,7 @@
                     </details>
                   </div>
                 </div>
-                <div class="history-table-shell">
+                <div class="history-table-shell" tabindex="0" aria-label="OAST callbacks" data-goes-on>
                   <table class="mini-table oast-table" id="oastTable">
                     <thead>
                       <tr>
@@ -1202,7 +1210,7 @@
                 </div>
               </header>
               <div class="editor-panel">
-                <div id="replayRequestCM" class="cm-container" data-editor-label="Replay request" style="height:100%"></div>
+                <div id="replayRequestCM" class="cm-container" data-editor-label="Replay request" style="height:100%" data-goes-on></div>
               </div>
               <div id="replayRequestHexPager" class="replay-hex-pager" hidden aria-label="Request hex pages">
                 <span data-hex-range></span>
@@ -1226,6 +1234,7 @@
                   <button class="replay-view-tab active" data-replay-target="response" data-replay-view="pretty">Pretty</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="raw">Raw</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="hex" title="Decoded bytes, not the exact bytes on the wire">Hex</button>
+                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="sources" title="The code as it was written, from the source map" hidden>Sources</button>
                   <button class="replay-fields-tab" hidden data-fields-target="response" title="Inspect Protobuf, MessagePack, CBOR or gRPC fields">Fields</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="render" title="Drawn without scripts or network">Render</button>
                   <span class="replay-changes" id="replayChanges" hidden>
@@ -1275,6 +1284,7 @@
                 </div>
                 <div class="ws-action-bar">
                   <button class="accent-action ws-connect-button" id="wsConnectButton" type="button">Connect</button>
+                  <button class="secondary-action replay-history-button" id="wsConnectMenuButton" type="button" aria-haspopup="menu" aria-label="Other ways to connect">&#9662;</button>
                   <div class="ws-status-bar" id="wsStatusBar" role="status">
                     <span id="wsStatusIndicator" class="ws-status-dot"></span>
                     <span id="wsStatusText"></span>
@@ -1282,11 +1292,8 @@
                 </div>
               </div>
               <div class="ws-editor-section">
-                <label id="wsMessageLabel" class="ws-editor-label">Message</label>
-                <div class="ws-message-highlight-shell">
-                  <textarea id="wsMessageEditor" class="ws-message-editor-hidden" rows="6" spellcheck="false"></textarea>
-                  <pre id="wsMessageHighlight" class="ws-message-highlight" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-labelledby="wsMessageLabel" spellcheck="false" data-placeholder="Type a message…"></pre>
-                </div>
+                <div class="ws-editor-label">Message</div>
+                <div id="wsMessageCM" class="cm-container ws-message-editor" data-editor-label="Message" data-goes-on></div>
                 <div class="ws-editor-actions">
                   <button class="primary-action ws-send-button" id="wsSendButton" type="button" disabled>Send</button>
                   <select id="wsMessageType" class="compact-field-inline ws-type-field" aria-label="WebSocket message type">
@@ -1364,8 +1371,7 @@
                 class="request-editor"
                 aria-label="Input"
                 spellcheck="false"
-                placeholder="Paste text, JSON, JWT, or encoded data…"
-              ></textarea>
+                placeholder="Paste text, JSON, JWT, or encoded data…" data-goes-on></textarea>
               <label class="tools-field" id="input-password-wrapper" style="display: none;" for="input-password">
                 <span>Key</span>
                 <input id="input-password" class="tools-inline-input" type="password" autocomplete="off" />
@@ -1432,7 +1438,7 @@
                   </div>
                 </details>
                 <div class="editor-panel" role="group" aria-labelledby="fuzzerRequestHeading" aria-describedby="fuzzerRequestHelp">
-                  <div id="fuzzerRequestCM" class="cm-container" style="height:100%"></div>
+                  <div id="fuzzerRequestCM" class="cm-container" style="height:100%" data-goes-on></div>
                 </div>
               </section>
               <div class="fuzzer-col-resizer" id="fuzzerColResizer"></div>
@@ -1767,7 +1773,7 @@
             <div class="service-map-content" id="serviceMapContent">
               <section class="service-map-graph" aria-label="Captured service origins">
                 <div class="service-map-body-overlay hidden" id="serviceMapBodyOverlay" aria-label="Shown retained inspections" aria-live="polite"></div>
-                <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit."><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
+                <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit." data-goes-on><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
                 <div class="service-map-legend"><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span><span class="service-map-zoom-controls" role="group" aria-label="Map zoom"><button id="serviceMapZoomOut" type="button" aria-label="Zoom out">−</button><button class="service-map-zoom-reset" id="serviceMapZoomReset" type="button" aria-label="Zoom 100%. Fit the map, or back to 100% once fitted" title="Fit the map; fitted, back to 100%">100%</button><button id="serviceMapZoomIn" type="button" aria-label="Zoom in">+</button></span></div>
               </section>
               <div class="pane-resizer service-map-resizer" id="serviceMapResizer" role="separator" aria-orientation="vertical" aria-label="Resize the map and the inspector" tabindex="0" title="Drag to resize; double-click to reset"></div>
@@ -1844,7 +1850,7 @@
               <button class="secondary-action hidden" id="reconRefresh" type="button">Try again</button>
             </div>
             <div class="recon-results">
-              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints" data-goes-on>
                 <table class="mini-table recon-table">
                   <thead id="reconHead"><tr><th class="table-sortable" data-sort="method" aria-sort="none">Method <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="url" aria-sort="none">URL <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="evidence" aria-sort="none">Evidence <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="sources" aria-sort="none">Sources <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
                   <tbody id="reconEndpoints"></tbody>
@@ -1874,7 +1880,7 @@
           </header>
           <div class="stack-panel">
             <div class="access-list">
-              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints" data-goes-on>
                 <table class="mini-table recon-table access-table"><thead id="accessHead"></thead><tbody id="accessRows"></tbody></table>
                 <p class="recon-empty" id="accessEmpty"></p>
               </div>
@@ -2037,7 +2043,7 @@
             </header>
             <div class="templates-results-note hidden" id="templatesResultsNote"></div>
             <div class="recon-results">
-              <div class="recon-table-scroll" tabindex="0" aria-label="Templates">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Templates" data-goes-on>
                 <table class="mini-table recon-table templates-table" id="templatesTable">
                   <thead id="templatesHead"><tr><th class="table-sortable" data-sort="on" aria-sort="none" title="On: a template that can judge captured traffic checks it; one that must send its requests goes to each new host while the auto scan is on. Shift-click sets a range.">On<span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="severity" aria-sort="none">Severity <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="name" aria-sort="none">Template <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="mode" aria-sort="none">Mode <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-sort="tags" aria-sort="none">Tags <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
                   <tbody id="templatesRows"></tbody>
@@ -2069,7 +2075,7 @@
                 <button class="secondary-action" id="clearEventLogButton" type="button" title="Remove every event of this session">Clear</button>
               </div>
             </section>
-            <div class="event-log" id="eventLogList" role="tree" aria-label="Event log" tabindex="0"></div>
+            <div class="event-log" id="eventLogList" role="tree" aria-label="Event log" tabindex="0" data-goes-on></div>
           </section>
         </section>
 
@@ -2447,18 +2453,26 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-replay-action="copy-as-curl" type="button">Copy as cURL</button>
-        <button class="context-menu-item" data-replay-action="copy-as-python" type="button">Copy as Python</button>
-        <button class="context-menu-item" data-replay-action="copy-as-fetch" type="button">Copy as fetch</button>
-        <button class="context-menu-item" data-replay-action="copy-as-powershell" type="button">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-replay-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-replay-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-replay-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-replay-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="import-curl" type="button">Import cURL</button>
         <button class="context-menu-item" data-replay-action="add-finding" type="button">Add finding…</button>
       </div>
-      <div class="context-menu-divider" id="replaySignInDivider"></div>
-      <div class="context-menu-section replay-sign-in-menu" id="replaySignInMenu"></div>
+      <div id="replaySignInPart">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Sign in as</button>
+          <div class="hidden" id="replaySignInMenu"></div>
+        </div>
+      </div>
     </div>
 
     <div class="context-menu hidden" id="contextMenu">
@@ -2468,20 +2482,30 @@
         <button class="context-menu-item" data-action="send-to-sequence" type="button">Send to Sequence</button>
         <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
         <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
-        <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
-        <button class="context-menu-item hidden" id="tryAroundButton" data-action="try-around" type="button">Try ways around…</button>
-        <button class="context-menu-item" data-action="check-inputs" type="button">Check inputs…</button>
-        <button class="context-menu-item hidden" id="guessParametersButton" data-action="guess-parameters" type="button">Guess parameters…</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Check</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
+          <button class="context-menu-item" data-action="check-inputs" type="button">Check inputs…</button>
+          <button class="context-menu-item hidden" id="checkTokenButton" data-action="check-token" type="button">Check token…</button>
+          <button class="context-menu-item hidden" id="guessParametersButton" data-action="guess-parameters" type="button">Guess parameters…</button>
+          <button class="context-menu-item hidden" id="tryAroundButton" data-action="try-around" type="button">Try ways around…</button>
+          <button class="context-menu-item hidden" id="tryOtherSiteButton" data-action="try-other-site" type="button">Try as another site…</button>
+        </div>
         <button class="context-menu-item hidden" id="askSchemaButton" data-action="ask-schema" type="button">Ask for the schema</button>
         <button class="context-menu-item" data-action="add-finding" type="button">Add finding…</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-action="copy-as-curl" type="button">Copy as cURL</button>
-        <button class="context-menu-item" data-action="copy-as-python" type="button">Copy as Python</button>
-        <button class="context-menu-item" data-action="copy-as-fetch" type="button">Copy as fetch</button>
-        <button class="context-menu-item" data-action="copy-as-powershell" type="button">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy or save</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-action="copy-as-powershell" type="button">PowerShell</button>
+          <button class="context-menu-item" data-action="save-as-har" type="button">Save as HAR</button>
+          <button class="context-menu-item" data-action="save-as-har-with-sign-ins" type="button">Save as HAR with sign-ins</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2515,15 +2539,19 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-intercept-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-curl" type="button">Copy as cURL</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-python" type="button">Copy as Python</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-fetch" type="button">Copy as fetch</button>
-        <button class="context-menu-item" data-intercept-action="copy-as-powershell" type="button">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-intercept-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-intercept-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-intercept-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-intercept-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
     </div>
 
     <div class="context-menu hidden" id="wsFrameContextMenu">
       <button class="context-menu-item" id="wsFrameToReplayBtn" data-shortcut="mod+r" type="button">Send to Replay</button>
+      <button class="context-menu-item" id="wsFrameCopyBtn" type="button">Copy</button>
     </div>
 
     <div class="context-menu hidden" id="fuzzerContextMenu">
@@ -2574,10 +2602,13 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-pane-action="copy-url">Copy URL</button>
-        <button class="context-menu-item" data-pane-action="copy-as-curl">Copy as cURL</button>
-        <button class="context-menu-item" data-pane-action="copy-as-python">Copy as Python</button>
-        <button class="context-menu-item" data-pane-action="copy-as-fetch">Copy as fetch</button>
-        <button class="context-menu-item" data-pane-action="copy-as-powershell">Copy as PowerShell</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <div class="hidden">
+          <button class="context-menu-item" data-pane-action="copy-as-curl" type="button">cURL</button>
+          <button class="context-menu-item" data-pane-action="copy-as-python" type="button">Python</button>
+          <button class="context-menu-item" data-pane-action="copy-as-fetch" type="button">fetch</button>
+          <button class="context-menu-item" data-pane-action="copy-as-powershell" type="button">PowerShell</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2619,6 +2650,8 @@
     <script src="/at-once.js" defer></script>
     <script src="/check-change.js" defer></script>
     <script src="/around.js" defer></script>
+    <script src="/other-site.js" defer></script>
+    <script src="/check-token.js" defer></script>
     <script src="/inputs.js" defer></script>
     <script src="/app.js" defer></script>
   </body>

@@ -141,6 +141,10 @@ async fn the_files_of_a_map_are_listed_and_one_is_read() {
     let page = fixture.capture("/", "<p>Hello</p>").await;
     let (status, why) = fixture.get(page, None).await;
     assert_eq!((status, &*why), (404, "This response has no source map."));
-    let (status, _) = fixture.get(Uuid::new_v4(), None).await;
-    assert_eq!(status, 404);
+    // A tab of Replay outlives its row, and an id tells nobody which.
+    let (status, why) = fixture.get(Uuid::new_v4(), None).await;
+    assert_eq!(
+        (status, &*why),
+        (404, "This response is no longer in HTTP.")
+    );
 }

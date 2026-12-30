@@ -48,7 +48,7 @@ test("a write names its session and nothing about where the proxy listener recor
 
 const preflight = {
   preserveActiveHttpReplayDraftBeforeSessionChange: () => true,
-  keepUnsavedEdits() {}, restoreUnsavedEdits() {},
+  keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
   flushSequenceDraft: async () => true, flushAllPendingAnnotations: async () => {},
   flushWorkspaceState: async () => {}, cleanupWsReplayTabsBeforeStateReset: async () => {},
   canLeaveSessionAfterDraftPreflight: () => true, canReloadWorkspaceAfterSessionAction: () => true,
@@ -183,14 +183,22 @@ test("a move the server refuses for another reason says why", async () => {
 });
 
 test("the window leaves a deleted session without saving into it", async () => {
-  const f = fixture(["showDefaultSessionAfterDelete"]);
+  let lost = 0;
+  const f = fixture(["showDefaultSessionAfterDelete"], {
+    document: { querySelector: name => name, getElementById: id => id },
+    letGoOfKeys: (...places) => { assert.deepEqual(places, ["main.workspace", "agentPanel"]); assert.equal(f.reloads.length, 0); lost += 1; },
+  });
   await f.context.showDefaultSessionAfterDelete("b");
-  assert.equal(f.reloads.length, 0, "another session's deletion is not this window's");
+  assert.equal(f.reloads.length + lost, 0, "another session's deletion is not this window's");
   await f.context.showDefaultSessionAfterDelete("a");
   assert.equal(f.state.viewedSessionId, null, "the next load takes the session the proxy records into");
   assert.deepEqual(plain(f.reloads), [{ cleanupBeforeReset: false }]);
   assert.equal(f.requests.length, 0, "no draft is flushed into a session that is gone");
+  assert.equal(lost, 1, "what is typed on goes into no field of the other session");
   assert.match(f.toasts[0][0], /was deleted/);
+  // The answer to the delete and the event of it both come, in either order.
+  await f.context.showDefaultSessionAfterDelete("a");
+  assert.deepEqual([f.toasts.length, f.reloads.length], [1, 1]);
 });
 
 for (const onScreen of [false, true]) {

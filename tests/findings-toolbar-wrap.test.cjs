@@ -112,7 +112,7 @@ const ids = [
 
 test("the wrapping toolbar retains one ordered copy of every existing control", () => {
   const start = html.indexOf('<div class="findings-toolbar">');
-  const end = html.indexOf('<div class="history-table-shell">', start);
+  const end = html.indexOf('<div class="history-table-shell"', start);
   assert.ok(start >= 0 && end > start);
   const markup = html.slice(start, end);
   assert.deepEqual([...markup.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]), ids);

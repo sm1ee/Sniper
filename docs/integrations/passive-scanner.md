@@ -70,6 +70,16 @@ give out is one finding too. Its description ends with **Also at**, which lists
 up to 20 of the other addresses, and **In scope only** keeps it while one of
 them is in Scope.
 
+A password that stands beside its name, such as `"password":"…"`, is one finding
+for each password, **Password detected in response**, and its evidence has the
+password as it was captured. One that a page shows in a sample is **Low**, and is listed
+beside that of an API which gives the same one out. The passwords of a table, a
+list of settings, a form, XML, a command or a source map are one finding for all
+of them in an answer, on however many pages of the host they stand, and it keeps
+their name and not the password. The pages of an exported table are one finding.
+An address that answers with another password each time has at most three of
+either kind.
+
 A severity says what the captured traffic shows. What is only a hint, such as a
 missing header, an internal address or a JWT without `exp`, is **Info**.
 
@@ -86,6 +96,20 @@ token with a new signature.
 The list is tried once for a host, algorithm, key ID and issuer until Sniper
 restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
 the response counts, since a token in them can be one you signed.
+
+## JWTs that nobody signed
+
+A request with a JWT that nobody signed (`alg: none`, or an empty signature) is
+compared with the earlier ones like it, yours from Replay too:
+
+- **High**: it got the very data that the signed token got, and the same request was
+  refused without any token.
+- **Low**: any other answer but a refusal, a page of HTML too, since many are the same
+  for everybody. **Check token…** on the signed request tells. An empty signature is
+  listed only where it got the answer of the signed token.
+
+`alg: none` in a token that the server itself gives out is **High**. One in a text, such as
+an article or the example of an API description, is **Low**.
 
 ## Input that comes back unescaped
 
@@ -116,18 +140,44 @@ in a Scope that you set, and requests you send from Sniper do not count.
 The `error` rule names the debug page of Django, Werkzeug, Laravel, Symfony,
 Rails and ASP.NET, a stack trace of Node.js, Go, Ruby, PHP, Java, .NET and
 Python, and an error of a database or a template engine such as Jinja2 or Twig.
-A page that was served counts only when the request sent a sign that breaks a
-query or a template, such as `'` or `{{`: an article quotes these errors too.
+An error that names none of these counts by its form: what a database says, the name
+of a class, or the file that failed and its line (**Low**). A page that was served
+counts only when the request sent a sign that breaks a query or a template, such as
+`'` or `{{`, or when the error stands before, after or at the end of the page: an
+article quotes these errors too. One in a comment of the page counts.
 
-## Keys and personal data
+An error that an answer keeps as data is none of the server's: the line of a log, an
+issue, a job, a test, the run of somebody's program, a row of a table, or a message of
+the app in a language. An object that says itself that something failed counts, and so
+does what a tool of MCP says of its own failure.
+
+The pages that a server keeps for its developers are one finding for each host, such
+as the trace of ASP.NET, Telescope, Horizon, Hangfire, Sidekiq, Flower, Druid, HAProxy
+and the profile of a Go server. A console that runs commands, such as the script console
+of Jenkins or that of a Cisco device, is **High**, and a report of code coverage **Medium**.
+The index of Spring Boot Actuator with `health` and
+`info` alone is none.
+
+## Keys, passwords and personal data
 
 The `disclosure` rule knows the keys of more than fifty services by their form. An
 AWS key ID counts only with its secret beside it, and the temporary credentials
 that Cognito gives an app are **Low**. A Korean resident registration number is
 told by its date and its last digit; one is **Medium**, those of more people are
 **High**, and the finding does not repeat it. The numbers given out since October
-2020 have no such digit and are not found. The `jwt` rule names the claims of a
+2020 have no such digit and are not found. A date since then, or one that makes somebody
+a hundred, is taken for that of an order. The `jwt` rule names the claims of a
 token that hold a password, a key or a password hash.
+
+A password is found by its name, also where a settings API has the name in one field and
+the value in another, in a form that shows the one it was saved with, in a CSV or a table
+like it whose column says so in one of a dozen languages, and behind the option of a
+command in the log of a build (`mysql -p…`, `curl -u …`, `sshpass -p …`). A table in an
+HTML page is not read. A place such as `os.environ["DB_PASSWORD"]`, the ARN of a secret
+and a stand-in such as `(unchanged)` or `--secret-value--` are none. Nor is what an
+answer of 400 to 499 says of a password that the request sent, such as `too_short`. A
+code or a reset link that belongs in a message to the person is **High**, but not the
+token that the server gives to whoever sent the right code.
 
 ## Source code and files that a server gives out
 
@@ -135,16 +185,26 @@ The `info` rule lists what a server should run or keep:
 
 - **Source code**: PHP, JSP, ASP, ColdFusion and Ruby templates by their tags, also
   as `highlight_file` prints them; Python, Ruby, Perl, Java, Kotlin, Scala, C#,
-  Visual Basic, Go, Node.js, Lua, Elixir, Rust and shell scripts by the name of the
-  file and a line that only code of a server has. An example for beginners has none.
+  Visual Basic, Go, Node.js, Lua, Elixir, Clojure, Erlang, Swift, Rust and shell scripts
+  by the name of the file and a line that only code of a server has. An example for
+  beginners has none. Where a value of the request left its folder (`../`) or begins at
+  the root of the server, any line of the language is enough, of TypeScript as well.
 - **Files of the system**, and what a command printed: `/etc/passwd`, `/etc/shadow`,
-  `win.ini`, `boot.ini`, `/proc/self/environ`, the answer of `id`, and the result of
-  a template expression that the request sent.
-- **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, Docker
-  Compose and Kubernetes files, Terraform state, the logins of npm, Docker, Git, AWS
-  and a database, and the history of a shell.
+  `win.ini`, `boot.ini`, `/proc/self/environ`, the answer of `id`, and an object of
+  Python that a template expression in the request asked for, such as `{{config}}`. The
+  result of a sum, such as `{{7*7}}`, is for **Check inputs**. The same for what the
+  request reached behind the server: the metadata of a cloud, Redis, Elasticsearch or a
+  cluster.
+- **Files with a login**: `.env`, the settings of Spring, ASP.NET and Rails, the
+  `master.key` of Rails, Docker Compose and Kubernetes files, Terraform state,
+  the logins of npm, Docker, Git, AWS and a database, the settings of Redis, a
+  mail server or a VPN, the keys of PuTTY and KeePass, a table with a column of
+  passwords, the settings of a firewall, a router or a switch, and the history
+  of a shell or of vim. A value that stands in for one, such as
+  `${DB_PASSWORD}`, or that SOPS has encrypted is no login.
 - **The app itself**: a repository, a `.war`, `.class`, `.dll` or `.pyc` file, a
-  database or a dump of one, a log, and a copy that an editor left.
+  database or a dump of one, an archive of the site, a log, and a copy that an editor
+  left. A dump with no person and no login in it is a data set for a course.
 - **What the app is built from**: its packages and its deployment files, **Low**.
 
 A file that the request asked for is **High**, and the finding names the value that
@@ -154,13 +214,19 @@ JSON, or in Base64 because of `php://filter`. The rule reads that Base64.
 A page, a README, a chat or a pull request that shows code as an example is none of
 these, nor is a file of a code host or a package registry. The same line in an
 article about Linux is no `/etc/passwd`: in a page the request must have asked for
-it. The evidence and **Copy report** leave out the passwords and keys of such a file.
+it. **Copy report** has nothing of the body of such an answer.
+
+Where [Check inputs](../guides/http-debugging.md#checking-the-values-of-a-request) or a
+**Retest** of its finding brought `/etc/passwd`, `win.ini` or an open redirect, that
+finding stands alone. A redirect to the OAST server is listed, as the check does not
+look for one. An address that the check made up is no **Credentials in URL**.
 
 ## Files, storage and hosts left behind
 
 A file is known by its address and by how it begins, so a server that gives its
 home page for every address causes no finding. The `info` rule also names a source
-map that has the code of the app, a GraphQL server that suggests the names of
+map that has the code of the app, with one finding for the secrets that this code names,
+a GraphQL server that suggests the names of
 fields, a Firebase database that answered without a sign-in, a bucket whose access
 list lets anyone write, and a host that leads to a service, such as Amazon S3 or
 GitHub Pages, where nobody has it any more.
@@ -175,10 +241,26 @@ The `auth` rule looks at answers to signed-in requests:
 - `Personal data behind a number that can be counted up` is **Info**: the answer
   has the same, and its address has a number, as `/users/42` does. Check access
   sends it with your other sign-ins.
+- `Personal data in a script that another site can load` is **Medium**: the answer
+  is a call of the function that the address names, as `?callback=show` does.
 
-It also reads the first request of an OAuth sign-in: one without `state`, PKCE
+The `cors` rule lists an answer that lets the Origin of the request read it with
+credentials, as **Low**. It is **Medium** where the answer has personal data and no
+page of that site sent the request, which `Referer` and `Sec-Fetch-Site` tell: you
+put the Origin in, and the server took it.
+
+A WebSocket that opened for a page of another site, with a cookie that signs in, is
+**Low** there as well. The site may be allowed on purpose: **Try as another site…** in
+the menu of the finding shows whether any site may. One with a token in its address or
+its subprotocol is not listed, nor is one that Sniper sent.
+
+The `auth` rule also reads the first request of an OAuth sign-in: one without `state`, PKCE
 or `nonce`, one that goes back over HTTP, and one that returns the token in the
-address. Requests you send from Sniper do not count.
+address. `Sign-in code sent to another site` is **Medium**, or **Low** with PKCE: a
+browser took the `code` that had come back to the `redirect_uri` of a captured sign-in
+to another site, with the same `state`. A script that hands the code on does not count,
+nor do the identity provider and hosts in a Scope that you set. Requests you send from
+Sniper do not count.
 
 ## `call` operations
 

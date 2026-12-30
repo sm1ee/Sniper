@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const { answerLabel, ask, open, resultLine } = require("../web/at-once.js");
+const { answerLabel, ask, frame, open, resultLine } = require("../web/at-once.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const plain = (value) => JSON.parse(JSON.stringify(value));
@@ -24,7 +24,7 @@ test("the result says how many went, by which way, and what kept the rest back",
 
 // As much of a page as the dialog asks for.
 class Node {
-  constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
+  constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "", value: "" }); }
   get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
@@ -35,13 +35,26 @@ class Node {
   all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
 }
 
-function dialog(what, answer) {
-  const it = { asked: [], opened: [], closes: 0 };
-  open({
+const none = { looks: [], others: [] };
+
+function dialog(what, answer, preview = none) {
+  const it = { asked: [], opened: [], closes: 0, runs: [], previews: [] };
+  it.ready = open({
     document: { createElement: (tag) => new Node(tag), get activeElement() { return Node.focused; } },
     sessionId: () => "s1",
-    request: async (path, { body, signal }) => {
-      it.asked.push([path, JSON.parse(body)]);
+    newId: () => "run-1",
+    request: async (path, { method, body, signal }) => {
+      if (path.startsWith("/api/access/runs/")) {
+        it.runs.push(`${method} ${path}`);
+        if (method === "POST") it.stopped();
+        return { ok: true, json: async () => ({ sent: 1, waits: false }) };
+      }
+      const asked = JSON.parse(body);
+      if (asked.preview) {
+        it.previews.push([path, asked]);
+        return { ok: true, json: async () => preview };
+      }
+      it.asked.push([path, asked]);
       it.signal = signal;
       return answer(signal);
     },
@@ -52,6 +65,8 @@ function dialog(what, answer) {
     openRow: (id) => it.opened.push(id),
   }, what);
   [it.times] = it.page.all("input");
+  [it.look] = it.page.all("select");
+  it.lookField = it.page.all("label").find((label) => label.all("select").length);
   it.button = (label) => it.page.all("button").find((button) => button.textContent === label);
   it.says = () => it.page.all("p")[1];
   it.submit = async () => { it.page.all("form")[0].listeners.submit({ preventDefault() {} }); await settle(); };
@@ -84,6 +99,74 @@ test("one request goes out as often as the number says, and each kind of answer 
   assert.deepEqual([it.opened, it.closes], [["r1"], 1]);
 });
 
+const wallet = { request: "r9", number: 9, path: "/wallet" }, me = { request: "r8", number: 8, path: "/me", owner: "ada" };
+const looked = {
+  ...result, says: "10 of 10 gave 200. balance: 100 → -500.",
+  look: { verdict: "changed", changes: [], sent: [{ request: "l1", status: 200 }, { request: "l2", status: 200 }, { status: null, why: "It hung up" }] },
+};
+
+test("a look that fits by its address goes with the requests, and its result comes first", async () => {
+  const it = dialog(one, () => ({ ok: true, json: async () => looked }), { looks: [wallet], others: [me] });
+  await it.ready;
+  assert.deepEqual(it.previews, [["/api/access/at-once", { session_id: "s1", requests: one.requests, copies: 20, preview: true }]]);
+  assert.deepEqual(it.look.all("option").map((option) => option.textContent), ["None", "#9 /wallet", "#8 /me · ada"]);
+  assert.equal(it.look.value, "r9");
+  assert.equal(it.says().textContent, "At most 23 requests.");
+  it.times.value = "10";
+  it.times.listeners.input();
+  assert.equal(it.says().textContent, "At most 13 requests.");
+  await it.submit();
+  assert.deepEqual(it.asked, [["/api/access/at-once", { session_id: "s1", requests: one.requests, copies: 10, look: "r9" }]]);
+  assert.equal(it.says().textContent, "10 of 10 gave 200. balance: 100 → -500. 20 sent at the same moment over HTTP/1.1.");
+  assert.deepEqual(it.page.all("button").map((button) => button.textContent),
+    ["18 × 200", "2 × no answer", "Look 1 · 200", "Look 2 · 200", "Look 3 · no answer", "Close", "Send"]);
+  assert.deepEqual([it.button("Look 3 · no answer").disabled, it.button("Look 3 · no answer").title], [true, "It hung up"]);
+  it.button("Look 2 · 200").listeners.click();
+  assert.deepEqual(it.opened, ["l2"]);
+
+  // Without a look they go as they did.
+  it.look.value = "";
+  it.look.listeners.change();
+  assert.equal(it.says().textContent, "");
+  await it.submit();
+  assert.deepEqual(it.asked[1], ["/api/replay/at-once", { session_id: "s1", requests: one.requests, copies: 10 }]);
+});
+
+test("where no address fits nothing is looked at by itself, and with nothing to look at there is no field", async () => {
+  const it = dialog(one, () => ({ ok: true, json: async () => result }), { looks: [], others: [me] });
+  await it.ready;
+  assert.deepEqual([it.look.value, it.lookField.hidden, it.says().textContent], ["", false, ""]);
+  const empty = dialog(one, () => ({ ok: true, json: async () => result }));
+  await empty.ready;
+  assert.equal(empty.lookField.hidden, true);
+  await empty.submit();
+  assert.equal(empty.asked[0][0], "/api/replay/at-once");
+});
+
+test("a look that fails sends nothing, and Stop lets the run say what went", async () => {
+  const why = "Not sent: the owner's GET answers 401.";
+  const failed = dialog(one, () => ({ ok: true, json: async () => ({ says: why, look: { verdict: "not_sent", sent: [{ request: "l1", status: 401 }] } }) }), { looks: [wallet], others: [] });
+  await failed.ready;
+  await failed.submit();
+  assert.equal(failed.says().textContent, why);
+  assert.ok(failed.says().classes.has("recon-warning"));
+  assert.ok(failed.button("Look 1 · 401") && !failed.button("Send").disabled);
+
+  let done;
+  const it = dialog(one, () => new Promise((answer) => { done = answer; }), { looks: [wallet], others: [] });
+  it.stopped = () => done({ ok: true, json: async () => ({ says: "Not sent: it was stopped.", look: { verdict: "not_sent", sent: [] } }) });
+  await it.ready;
+  await it.submit();
+  assert.equal(it.says().textContent, "0 of at most 23 requests");
+  assert.equal(Node.focused?.textContent, "Stop", "what had the focus is off, and Stop is what is left to press");
+  it.button("Stop").listeners.click();
+  await settle();
+  assert.deepEqual([it.runs, it.closes, it.signal.aborted], [["POST /api/access/runs/run-1"], 0, false]);
+  assert.equal(it.says().textContent, "Not sent: it was stopped.");
+  it.button("Close").listeners.click();
+  assert.equal(it.closes, 1);
+});
+
 // What is off has no focus, and the keyboard was in no field after the answer.
 test("Return in the number sends again and again", async () => {
   const it = dialog(one, () => {
@@ -114,6 +197,44 @@ test("each tab of a group goes once, and closing the dialog ends the send", asyn
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.says().textContent, "Sending…");
+});
+
+test("a click beside the window of a check that runs does not reach what closes it", () => {
+  const { backdrop, body } = frame({ createElement: (tag) => new Node(tag) }, "Check inputs");
+  let busy = null, held = 0;
+  body.querySelector = (selector) => (selector === '[aria-busy="true"]' ? busy : assert.fail(selector));
+  const press = (target) => backdrop.listeners.click?.({ target, stopImmediatePropagation() { held += 1; } });
+  press(backdrop);
+  assert.equal(held, 0);
+  busy = {};
+  press(body);
+  assert.equal(held, 0, "a click in it goes where it went");
+  press(backdrop);
+  assert.equal(held, 1, "what it had found was lost");
+});
+
+test("the first Escape of a check that runs is its Stop, and the next one closes", () => {
+  const { backdrop, body, footer } = frame({ createElement: (tag) => new Node(tag) }, "Check inputs");
+  assert.equal(backdrop.tabIndex, -1, "a click on its text gave the focus to the page, which heard Escape instead");
+  const runs = { textContent: "12 of at most 40 requests" };
+  let busy = null, stops = 0;
+  body.querySelector = () => busy;
+  footer.append({ textContent: "Stop", click() { stops += 1; runs.textContent = "Stopping…"; } }, { textContent: "Check" });
+  // Whether the page still hears of it, which closes the window.
+  const press = (key, more = {}) => {
+    const event = { key, defaultPrevented: false, preventDefault() { event.defaultPrevented = true; }, ...more };
+    backdrop.listeners.keydown?.(event);
+    return !event.defaultPrevented;
+  };
+  assert.equal(press("Escape"), true, "nothing runs yet");
+  busy = runs;
+  assert.equal(press("Tab"), true);
+  assert.equal(press("Escape", { isComposing: true }), true);
+  assert.equal(stops, 0);
+  assert.equal(press("Escape"), false);
+  assert.equal(stops, 1, "what it had found was lost");
+  assert.equal(press("Escape"), true, "a server that says nothing would keep the window open");
+  assert.equal(stops, 1);
 });
 
 test("what the server refuses is said, and can be sent again", async () => {
@@ -195,7 +316,7 @@ test("Replay gives the requests of its tabs, each with its target and version", 
     validateManualRepeaterTargetInput: (host) => ({ valid: !host.includes("/") }), setReplayTargetInputValidity() {},
   });
   const target = { scheme: "http", host: "127.0.0.1", port: "8080" };
-  const tabs = [{ requestText: "/a", sourceTransactionId: "r1", httpVersionMode: "HTTP/2" }, { requestText: "/b", target }];
+  const tabs = [{ requestText: "/a?page=2&view=full", sourceTransactionId: "r1", httpVersionMode: "HTTP/2" }, { requestText: "/b", target }];
   sendReplayTabsAtOnce([tabs[0]]);
   sendReplayTabsAtOnce([tabs[1]]);
   sendReplayTabsAtOnce(tabs, "The 2 tabs");
@@ -203,7 +324,7 @@ test("Replay gives the requests of its tabs, each with its target and version", 
   sendReplayTabsAtOnce([{ requestText: "GET / HTTP/1.1\nHost:a.example.com\nX-A: 1\nX-B:  2\nX-C:\t3\nX-D:\n\nX-E:4" }]);
   assert.deepEqual(plain(opened.pop().requests[0].unspaced), [0, 3, 4], "the headers with no space after the colon");
   const [first, second] = plain(opened[2].requests);
-  assert.deepEqual([first.request.path, first.target, first.source_transaction_id, first.http_version], ["/a", null, "r1", "HTTP/2"]);
+  assert.deepEqual([first.request.path, first.target, first.source_transaction_id, first.http_version], ["/a?page=2&view=full", null, "r1", "HTTP/2"]);
   assert.deepEqual([second.request.path, second.target], ["/b", target]);
   sendReplayTabsAtOnce([{ requestText: "/cut" }]);
   sendReplayTabsAtOnce(Array(51).fill(tabs[0]));

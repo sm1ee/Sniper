@@ -31,6 +31,7 @@ const NOT_OFFERED: &[&str] = &[
     "findings.list",
     "findings.get",
     "findings.count",
+    "findings.add",
     "session.reveal",
     "templates.library.download",
     "templates.library.import",
@@ -73,6 +74,9 @@ const NOT_TAKEN: &[&str] = &[
     "request_file",
     "response_file",
     "output_file",
+    "out",
+    // The server refuses it too.
+    "with_sign_ins",
     "stdin",
     "token",
     "token_stdin",
@@ -148,6 +152,11 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     (", separate from --yes", ""),
     ("; repeat --id in the legacy command", ""),
     ("`--page`", "`page`"),
+    (", or write it with --out", ""),
+    (
+        " With `out` the file is written there, and the answer is its size and its comment.",
+        "",
+    ),
     (
         "choose requests by --request or by a filter such as --host",
         "choose requests by `requests` or by a filter such as `host`",
@@ -217,7 +226,12 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     (
         "capture.http.unread",
         "which hosts were not read",
-        Some("http"),
+        Some("history"),
+    ),
+    (
+        "capture.http.export",
+        "requests as a HAR file",
+        Some("history"),
     ),
     (
         "capture.http.",
@@ -2055,9 +2069,17 @@ mod tests {
         for (name, _) in CONTENT {
             assert!(offered(name).is_ok(), "{name}");
         }
+        for (area, _, screen) in AREAS {
+            let is_one = |screen: &str| SCREENS.iter().any(|(name, _)| *name == screen);
+            assert!(screen.is_none_or(is_one), "{area} leads to no screen");
+        }
         let help = help_text(&offered("replay.update").unwrap());
         assert!(help.contains("- label"), "{help}");
         assert!(!help.contains("- host"), "{help}");
+        let help = help_text(&offered("capture.http.export").unwrap());
+        assert!(help.contains("- requests"), "{help}");
+        assert!(!help.contains("out`") && !help.contains("- out"), "{help}");
+        assert!(!help.contains("with_sign_ins"), "{help}");
         let help = help_text(&offered("capture.intercept_rule.create").unwrap());
         assert!(help.contains("One of: request, response, both."), "{help}");
     }

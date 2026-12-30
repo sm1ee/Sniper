@@ -520,6 +520,8 @@ fn a_text_that_says_no() {
         r#"{"code":403,"message":"nope"}"#,
         r#"{"success":false,"message":"You don't have permission to see this."}"#,
         r#"{"error":"Login required"}"#,
+        r#"{"ok":false,"code":"NEED_LOGIN"}"#,
+        r#"{"code":"NOT_LOGGED_IN"}"#,
         "{\"message\":\"권한이 없습니다.\"}",
         "<title>Not authorized</title>",
     ] {

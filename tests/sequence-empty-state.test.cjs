@@ -103,6 +103,21 @@ test("adding the first local step removes the cue and removing the final step re
   assert.equal(f.state.sequenceDraftVersion, 4);
 });
 
+test("a new step is ready to be written: its request has the focus, with its text chosen", () => {
+  const definition = { id: "seq-1", name: "New sequence", steps: [] };
+  const f = fixture([definition], structuredClone(definition)), did = [];
+  const request = (n) => ({ focus: () => did.push(`focus ${n}`), select: () => did.push(`select ${n}`) });
+  f.el("sequenceStepsContainer").querySelectorAll = (query) => query === ".step-request-text" ? f.state.editingSequence.steps.map((_, n) => request(n)) : [];
+  f.c.addSequenceStep();
+  f.c.addSequenceStep();
+  assert.deepEqual(did, ["focus 0", "select 0", "focus 1", "select 1"]);
+});
+
+test("the line of a sequence without steps keeps off the edge of its pane", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(css, /\.sequence-steps-container > \.empty-copy \{ padding: 12px 14px; \}/);
+});
+
 test("Save is there only while something is not saved, and keeps its place", () => {
   const definition = { id: "seq-1", name: "Login", steps: [] };
   const f = fixture([definition], structuredClone(definition));
@@ -139,6 +154,24 @@ test("Undo puts a deleted step back in its place, in its own sequence only", () 
   assert.equal(f.state.sequenceDirty, true);
 });
 
+// It went with the button that was pressed, and the next Tab began at the top.
+test("after a step is deleted the focus is on the × of the next one, or on Add step", () => {
+  const step = (id) => ({ id, label: id, request: {}, request_text: `GET /${id} HTTP/1.1`, extractions: [] });
+  const definition = { id: "seq-1", name: "Login", steps: ["a", "b", "c"].map(step) };
+  const f = fixture([definition], definition), went = [];
+  f.c.goOnHere = (to) => went.push(to);
+  const container = f.el("sequenceStepsContainer"), drawn = container.querySelectorAll;
+  container.querySelectorAll = (what) => what === ".step-remove"
+    ? f.state.editingSequence.steps.map((one) => ({ name: one.id, addEventListener() {} })) : drawn(what);
+  for (const [index, next] of [[1, "c"], [1, "a"]]) {
+    f.c.removeSequenceStep(index);
+    assert.equal(went.at(-1)?.name, next);
+  }
+  f.c.removeSequenceStep(0);
+  assert.equal(went.at(-1), f.el("addSequenceStepButton"));
+  assert.equal(went.length, 3);
+});
+
 test("nonempty drafts retain escaped request and extraction markup with unchanged Run availability", () => {
   const definition = { id: "seq-1", name: "Saved sequence", steps: [{
     id: "step-1", label: 'First <step> & "label"', request: {},
@@ -158,10 +191,11 @@ test("nonempty drafts retain escaped request and extraction markup with unchange
   assert.equal(f.el("runSequenceButton").disabled, false);
   assert.equal(f.el("runSequenceButton").textContent, "Run");
   f.state.sequenceRunning = true;
+  f.state.sequenceRun = { sequence: f.state.editingSequence, says: null, isStopping: false };
   f.c.renderSequencePanel();
   assert.equal(f.el("sequenceStepsContainer").innerHTML, markup);
-  assert.equal(f.el("runSequenceButton").disabled, true);
-  assert.equal(f.el("runSequenceButton").textContent, "Running…");
+  assert.equal(f.el("runSequenceButton").disabled, false);
+  assert.equal(f.el("runSequenceButton").textContent, "Stop");
   assert.equal(JSON.stringify(f.state.editingSequence), before);
   assert.equal(f.state.sequenceDirty, false);
   assert.equal(f.state.sequenceDraftVersion, 0);

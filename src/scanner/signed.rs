@@ -11,6 +11,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
     is_binary_body, make_finding, next_char_boundary, previous_char_boundary, truncate_evidence,
+    words::{FirstWords, Of},
     ScannerFinding, Severity,
 };
 use crate::model::TransactionRecord;
@@ -22,29 +23,37 @@ const ANY_NAME: &str = "Upload policy allows any file name";
 const ANY_TYPE: &str = "Upload policy allows any file type";
 pub(super) const TITLES: [&str; 5] = [CHANGES, LISTS, LASTS, ANY_NAME, ANY_TYPE];
 
-pub(super) fn check(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
-    static SIGNS: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        AhoCorasick::new([
-            "sig=",
-            "Signature=",
-            // {"expiration", { "expiration", {"conditions" and one on lines.
-            "eyJleHBpcmF0aW9u",
-            "eyAiZXhwaXJhdGlvb",
-            "eyJjb25kaXRpb25z",
-            "ewogICJleHBpcmF0aW9u",
-        ])
-        .expect("valid signs")
-    });
+/// The end of a link up to its signature, and a policy in Base64.
+pub(super) const SIGNS: &[&str] = &[
+    "sig=",
+    "Signature=",
+    // {"expiration", { "expiration", {"conditions" and one on lines.
+    "eyJleHBpcmF0aW9u",
+    "eyAiZXhwaXJhdGlvb",
+    "eyJjb25kaXRpb25z",
+    "ewogICJleHBpcmF0aW9u",
+];
+
+pub(super) fn check(
+    record: &TransactionRecord,
+    words: &FirstWords,
+    findings: &mut Vec<ScannerFinding>,
+) {
+    static ALL: LazyLock<AhoCorasick> =
+        LazyLock::new(|| AhoCorasick::new(SIGNS).expect("valid signs"));
     let Some(response) = &record.response else {
         return;
     };
-    if is_binary_body(response) || !matches!(record.status, Some(200..=299)) {
+    if is_binary_body(response)
+        || !matches!(record.status, Some(200..=299))
+        || !words.has(Of::SignedLinks)
+    {
         return;
     }
     let body = response.body_preview.as_str();
     let mut found: Vec<ScannerFinding> = Vec::new();
     // shortcut: a list of files has a link for each. The first 200 are read.
-    for sign in SIGNS.find_iter(body).take(200) {
+    for sign in ALL.find_iter(body).take(200) {
         let told = match sign.pattern().as_usize() {
             0 | 1 => link(record, body, sign.end()),
             _ => policy(body, sign.start()),

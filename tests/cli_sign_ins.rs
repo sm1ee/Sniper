@@ -476,6 +476,124 @@ async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
         json!([{ "at": "name", "old": "\"ada 0\"", "new": "\"ada 1\"" }])
     );
     assert_eq!(changed["sent"][2]["status"], 404, "{changed}");
+
+    // Fields that go with it: the page has no role, and the name is another one.
+    for (wrong, why) in [
+        (&["--also", "role"][..], "give NAME=VALUE"),
+        (&["--also", "a=1", "--also", "a=2"], "--also has a twice"),
+        (&["--also", "name=eve"], "name is in the request already"),
+    ] {
+        let told = change(wrong).await.unwrap_err();
+        assert!(told.contains(why), "{told}");
+    }
+    assert_eq!(sent(), 1);
+    let how = ["--look", "1", "--also", "role=admin", "--also", "role_id=1"];
+    let adds = change(&how).await.unwrap();
+    let why = "The look does not show role";
+    assert_eq!((&data(&adds)["why"], sent()), (&json!(why), 2), "{adds}");
+    let input = json!({ "tab_id": tab, "look": 1, "also": { "role": "7" } }).to_string();
+    let adds = fixture
+        .command(&["call", "access.change", "--input", &input])
+        .await;
+    let adds = adds.unwrap();
+    assert_eq!((&data(&adds)["why"], sent()), (&json!(why), 3), "{adds}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_of_a_tab_goes_out_as_another_site() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    let port = host.rsplit_once(':').unwrap().1.to_string();
+    // Takes it from any site, as often as it comes.
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (read, write) = (Arc::clone(&writes), Arc::clone(&writes));
+    let me = axum::routing::get(move || {
+        let name = match read.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => "ada",
+            _ => "eve",
+        };
+        async move { format!("{{\"name\":\"{name}\"}}") }
+    })
+    .post(move |headers: HeaderMap| {
+        let is_right = headers["content-type"] == "text/plain"
+            && headers.contains_key("cookie")
+            && !headers.contains_key("authorization");
+        write.fetch_add(usize::from(is_right), std::sync::atomic::Ordering::SeqCst);
+        async {}
+    });
+    let app = axum::Router::new().route("/me", me);
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    fixture.capture(&host, COOKIE).await;
+    let save = ["sign-in", "save", "--request", "1", "--name", "user A"];
+    fixture.command(&save).await.unwrap();
+    let file = fixture.dir.join("request.txt");
+    let request = format!(
+        "POST /me HTTP/1.1\nHost: {host}\nContent-Type: application/json\n\n{{\"name\":\"eve\"}}"
+    );
+    std::fs::write(&file, request).unwrap();
+    let open = [
+        "replay",
+        "open",
+        "--request-file",
+        file.to_str().unwrap(),
+        "--scheme",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port,
+        "--sign-in",
+        "user A",
+    ];
+    let opened = fixture.command(&open).await.unwrap();
+    let tab = data(&opened)["id"].as_str().unwrap().to_string();
+    let as_site = ["access", "change", "--tab-id", &tab, "--as-another-site"];
+    let sent = || writes.load(std::sync::atomic::Ordering::SeqCst);
+
+    for with in [
+        &["--as", "user A"][..],
+        &["--signed-out"],
+        &["--also", "a=1"],
+    ] {
+        let both = fixture.command(&[&as_site[..], with].concat()).await;
+        assert!(both.unwrap_err().contains("cannot be used with"));
+    }
+    let lists = [&as_site[..], &["--dry-run"]].concat();
+    let lists = fixture.command(&lists).await.unwrap();
+    assert_eq!(data(&lists)["looks"][0]["number"], 1, "{lists}");
+    let goes = "It goes without authorization, and as text/plain: a server that reads only JSON sees an empty body.";
+    assert_eq!(data(&lists)["goes"], goes, "{lists}");
+    assert_eq!(sent(), 0);
+
+    let input = json!({ "tab_id": tab, "as_another_site": true }).to_string();
+    let call = ["call", "access.change", "--input", &input];
+    let told = fixture.command(&call).await.unwrap();
+    let told = data(&told);
+    assert_eq!((&told["verdict"], sent()), (&json!("sent"), 1));
+    assert_eq!(told["why"], "The write answers 200.", "{told}");
+    let change = json!([{ "at": "name", "old": "\"ada\"", "new": "\"eve\"" }]);
+    assert_eq!(told["changes"], change);
+    let went = "It went without authorization, and as text/plain. HTTP has no Set-Cookie of session, so whether a browser sends it from another site is not known.";
+    assert_eq!(told["went"], went);
+    let listed = fixture.command(&["findings", "count"]).await.unwrap();
+    assert_eq!(data(&listed)["count"], 0, "{listed}");
+
+    // One of the person, as those that older versions wrote, is never sent again.
+    let row = &told["sent"][2];
+    assert_eq!(row["does"], "write");
+    let finding = json!({ "session_id": told["session_id"], "record_id": row["request"], "title": "Any site can make this change", "severity": "low", "detail": "" });
+    let to = format!("{}/api/findings", fixture.api);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let added = client.post(to).json(&finding).send().await.unwrap();
+    assert!(added.status().is_success());
+    let listed = fixture.command(&["findings", "list"]).await.unwrap();
+    let id = data(&listed)[0]["id"].as_str().unwrap();
+    let retest = fixture.command(&["findings", "retest", "--id", id]).await;
+    let retest = retest.unwrap_err();
+    assert!(retest.contains("no control request"), "{retest}");
+    assert_eq!(sent(), 1);
     shop.abort();
 }
 
@@ -522,6 +640,73 @@ async fn ways_around_a_refusal_are_counted_and_tried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_goes_out_as_another_site() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Allows whoever asks.
+    let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let origin = headers.get("origin").cloned();
+        let mut allows = axum::http::HeaderMap::new();
+        if let Some(origin) = origin {
+            allows.insert("access-control-allow-origin", origin);
+            let yes = axum::http::HeaderValue::from_static("true");
+            allows.insert("access-control-allow-credentials", yes);
+        }
+        match headers.contains_key("cookie") {
+            true => (axum::http::StatusCode::OK, allows, "{\"name\":\"ada\"}"),
+            false => (axum::http::StatusCode::UNAUTHORIZED, allows, ""),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    let id = fixture.capture(&host, COOKIE).await.to_string();
+    let counts = ["access", "other-site", "--request", "1", "--dry-run"];
+    let counts = fixture.command(&counts).await.unwrap();
+    assert_eq!(data(&counts)["planned"], 7, "{counts}");
+    let tried = ["access", "other-site", "--request", &id];
+    let tried = fixture.command(&tried).await.unwrap();
+    let tried = data(&tried);
+    assert_eq!(
+        (&tried["came"], &tried["severity"], &tried["sent"]),
+        (&json!("found"), &json!("medium"), &json!(4)),
+        "{tried}"
+    );
+    assert!(tried["finding"].is_string(), "{tried}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_token_of_a_request_is_checked() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // {"alg":"HS256"} and {"sub":"1042"}. It takes this one, and any without a
+    // signature.
+    const JWT: &str = concat!("eyJhbGciOiJIUzI1NiJ9", ".eyJzdWIiOiIxMDQyIn0.", "c2lnbmVk");
+    let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+        let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+        match cookie.is_some_and(|it| it.strip_prefix("session=") == Some(JWT) || it.ends_with('.'))
+        {
+            true => (axum::http::StatusCode::OK, "{\"name\":\"ada\"}"),
+            false => (axum::http::StatusCode::UNAUTHORIZED, ""),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    let id = fixture.capture(&host, JWT).await.to_string();
+    let counts = ["access", "token", "--request", "1", "--dry-run"];
+    let counts = fixture.command(&counts).await.unwrap();
+    assert_eq!(data(&counts)["planned"], 14, "{counts}");
+    let tried = fixture
+        .command(&["access", "token", "--request", &id])
+        .await;
+    let tried = tried.unwrap();
+    let says = "Accepted without a signature: an empty one gives the same as the signed token, a broken one gives 401.";
+    assert_eq!(data(&tried)["says"], says, "{tried}");
+    assert!(data(&tried)["finding"].is_string(), "{tried}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_inputs_of_a_request_are_counted_and_checked() {
     let fixture = Fixture::start().await;
     let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -552,7 +737,7 @@ async fn the_inputs_of_a_request_are_counted_and_checked() {
     assert_eq!(counts["values"], json!(["q"]), "{counts}");
     assert_eq!(
         (&counts["usual"], &counts["planned"]),
-        (&json!(10), &json!(19))
+        (&json!(10), &json!(24))
     );
 
     let checked = command(&["2"]).await.unwrap();

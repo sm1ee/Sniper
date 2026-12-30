@@ -739,10 +739,11 @@
       if (more) app.slideIn(nodes[nodes.length - 1], "0, 8px");
     }
 
-    function goTo(step) {
-      if (step.record_id) app.openRecord(step.record_id);
-      else if (step.tab_id) app.openTab(step.tab_id);
-      else app.openScreen(step.screen, step.item_id);
+    // The agent shows some by itself, while the person types.
+    function goTo(step, byItself = false) {
+      if (step.record_id) app.openRecord(step.record_id, byItself);
+      else if (step.tab_id) app.openTab(step.tab_id, byItself);
+      else app.openScreen(step.screen, step.item_id, byItself);
     }
 
     // What is offered after the last turn: nothing where it sent no request or
@@ -859,7 +860,7 @@
       else drawEnd();
       // Only what it does now: what it did before moves nothing.
       for (const step of done) {
-        if (step.show) goTo(step);
+        if (step.show) goTo(step, true);
         else if (step.screen) app.changed(step.screen);
       }
     }

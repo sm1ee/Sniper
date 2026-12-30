@@ -13,7 +13,8 @@ function deferred() {
 function element() {
   const classes = new Set();
   return { textContent: "", innerHTML: "", dataset: {}, listeners: {}, disabled: false,
-    classList: { add: name => classes.add(name), remove: name => classes.delete(name), contains: name => classes.has(name) },
+    classList: { add: name => classes.add(name), remove: name => classes.delete(name), contains: name => classes.has(name),
+      toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); } },
     addEventListener(name, callback) { this.listeners[name] = callback; } };
 }
 function fixture() {
@@ -27,6 +28,7 @@ function fixture() {
   els.findingsBody.querySelector = selector => selector === ".history-row.selected"
     ? rows.find(row => row.classList.contains("selected"))
     : rows.find(row => selector === `tr[data-finding-id="${row.dataset.findingId}"]`);
+  els.findingsBody.querySelectorAll = () => rows;
   const state = { activeSession: { id: "session-a" }, _findingsEntries: [] };
   const context = loadFunctions([
     "currentSessionId", "sessionQueryPath", "transactionPath", "loadFindingDetail", "clearFindingDetail",

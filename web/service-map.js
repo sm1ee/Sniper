@@ -1582,6 +1582,17 @@
     ambiguous_origin_header: "ambiguous Origin headers", ambiguous_referer_header: "ambiguous Referer headers",
     header_scan_limit: "response-header read limit reached", header_value_limit: "oversized response headers left redirects unproven",
     ambiguous_location_headers: "ambiguous redirect headers", unsupported_location: "unsupported redirect target" });
+  const PRODUCTS_LEFT_OUT = "some products left out", LEFT_OUT = Object.freeze({ endpoints_limit: "some paths left out", origins_limit: "some sites left out",
+    path_limit: "paths that are too long left out", statuses_limit: "some statuses left out", content_types_limit: "some content types left out",
+    redirects_limit: "some redirects left out", header_links_limit: "some links left out", clients_limit: "some clients left out", client_origins_limit: "some sites of a client left out",
+    auth_methods_limit: "some ways to sign in left out", unnamed_signals_per_row_limit: "some unknown headers left out", unnamed_signals_per_origin_limit: "some unknown headers left out",
+    technology_token_scan_limit: "some product headers read in part", technology_clues_limit: PRODUCTS_LEFT_OUT, technology_observations_limit: PRODUCTS_LEFT_OUT,
+    technology_observations_per_origin_limit: PRODUCTS_LEFT_OUT, technology_observations_map_limit: PRODUCTS_LEFT_OUT, front_technologies_limit: PRODUCTS_LEFT_OUT, server_technologies_limit: PRODUCTS_LEFT_OUT });
+  const leftOut = ({ stopped_by, limits }) => [...new Set(array(stopped_by).map((reason) => {
+    const words = LEFT_OUT[reason] || FLOW_STOPS[reason] || String(reason).replaceAll("_", " ");
+    return reason === "endpoints_limit" && limits?.endpoints_per_origin
+      ? `${words} (at most ${count(limits.endpoints_per_origin).toLocaleString()} a site, ${count(limits.endpoints).toLocaleString()} in all)` : words;
+  }))].join(", ");
   const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const hostOf = (origin) => { try { return new URL(origin).host; } catch { return String(origin); } };
   const flowStepLabel = (step) => `${step.method} ${step.path}${step.count > 1 ? ` ×${step.count}` : ""}${step.status == null ? "" : ` ${step.status}`}`;
@@ -1938,7 +1949,7 @@
     }
   }
   const referenceOrigin = (id) => ({ origin: id, captured: false, in_scope: false, endpoints: [], technology_clues: [], technology_observations: [], technology_observations_present: false, redirects: [], header_links: [], references: [], referencesOmitted: 0 });
-  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, newId = () => "", document: doc = root.document }) {
+  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, goOnHere = () => {}, newId = () => "", document: doc = root.document }) {
     // Request kinds whose links are not drawn. The app keeps them in UI
     // settings; without it they live for this controller only.
     let localHiddenLinkKinds = [...DEFAULT_HIDDEN_LINK_KINDS];
@@ -2070,6 +2081,9 @@
     }
     function onPageHide() { pageHidden = true; suspendRefresh(); }
     function onPageShow() { pageHidden = false; onVisibilityChange(); }
+    // The arrows of the selected card are drawn again for each frame, which took
+    // half a core for as long as the map was open, also behind another window.
+    function onWindowTurn(event) { els.canvas?.classList?.toggle("is-behind", event.type === "blur"); }
     function renderHistoryChange(graphChanged) {
       if (!canRefresh()) { historyPresentationPending = true; return; }
       // A history event changes freshness and inspection ownership, not the
@@ -2080,6 +2094,8 @@
     doc?.addEventListener?.("visibilitychange", onVisibilityChange);
     root.addEventListener?.("pagehide", onPageHide);
     root.addEventListener?.("pageshow", onPageShow);
+    root.addEventListener?.("blur", onWindowTurn);
+    root.addEventListener?.("focus", onWindowTurn);
     let currentLayout = null;
     function viewportSize() {
       return { width: Number(els.viewport?.clientWidth) || 0, height: Number(els.viewport?.clientHeight) || 0 };
@@ -3748,7 +3764,7 @@
       if (state.loading && !snapshot) status = "Reading captured requests…";
       if (snapshot) {
         status = `${count(snapshot.considered_rows).toLocaleString()} of ${count(snapshot.retained_rows).toLocaleString()} requests read`;
-        if (snapshot.complete !== true) status += ` · Incomplete: ${array(snapshot.stopped_by).join(", ") || "projection bounds reached"}`;
+        if (snapshot.complete !== true) status += ` · Incomplete: ${leftOut(snapshot) || "a limit was reached"}`;
         for (const [rows, why] of [[snapshot.filtered_rows, "hidden by the filter"], [snapshot.excluded_rows, "excluded"], [snapshot.omitted_rows, "omitted"]]) {
           if (count(rows)) status += ` · ${count(rows).toLocaleString()} ${why}`;
         }
@@ -3758,7 +3774,6 @@
           const day = from.slice(0, from.lastIndexOf(" ") + 1);
           status += ` · ${from} to ${to.startsWith(day) ? to.slice(day.length) : to}`;
         }
-        if (array(snapshot.stopped_by).includes("technology_token_scan_limit")) status += " · Header technology scan partial: token candidate limit reached";
         if (state.snapshot.legacyCatalog) status += ` · ${LEGACY_CATALOG_NOTICE}`;
         if (state.scopeOnly) status += " · In scope only";
         if (state.stale) status += state.refreshPaused ? " · Stale snapshot: counts have not been revalidated" : " · HTTP changed: counts are from the previous snapshot";
@@ -4161,14 +4176,14 @@
       if (query && !origin.origin.toLowerCase().includes(query)) notices.push("Selected origin is outside the origin search. Its inspector remains open.");
       return notices.length ? `<p class="service-map-filter-notice" role="status">${notices.join(" ")}</p>` : "";
     }
-    function endpointCoverageMarkup(matching, loaded, start, hiddenOrigins = 0, hiddenProducts = 0, paths = matching) {
+    function endpointCoverageMarkup(matching, loaded, start, hiddenOrigins = 0, hiddenProducts = 0, paths = matching, cut = "") {
       const hidden = [[loaded - hiddenOrigins - hiddenProducts - paths, "filter"], [hiddenProducts, "product"], [hiddenOrigins, "origin search"]];
       // All of them are in the list below.
-      if (matching <= API_PAGE_SIZE && paths === matching && !hidden.some(([rows]) => rows)) return "";
+      if (matching <= API_PAGE_SIZE && paths === matching && !cut && !hidden.some(([rows]) => rows)) return "";
       return `<p class="service-map-muted service-map-endpoint-counts" role="status">${[
         `${matching > API_PAGE_SIZE ? `${start + 1}–${Math.min(start + API_PAGE_SIZE, matching)} of ` : ""}${matching.toLocaleString()} endpoint${matching === 1 ? "" : "s"}`,
         paths !== matching ? `${paths.toLocaleString()} paths` : "",
-        ...hidden.map(([rows, by]) => rows ? `${rows.toLocaleString()} hidden by ${by}` : ""),
+        ...hidden.map(([rows, by]) => rows ? `${rows.toLocaleString()} hidden by ${by}` : ""), cut,
       ].filter(Boolean).join(" · ")}</p>`;
     }
     // A path that needs a second line breaks after a slash, not inside a word.
@@ -4555,7 +4570,9 @@
       if (state.snapshot) state.page = Math.min(state.page, pages - 1);
       const start = state.page * API_PAGE_SIZE;
       if (!state.pageAnchor && units[start]) state.pageAnchor = endpointIdentity(units[start].members[0]);
-      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog", loaded.length)}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
+      const { stopped_by, limits } = state.snapshot?.snapshot || {};
+      const cut = leftOut({ stopped_by: array(stopped_by).filter((it) => ["endpoints_limit", "origins_limit", "path_limit"].includes(it)), limits });
+      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog", loaded.length)}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length, cut)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
         // An origin once, above its rows, and again at the top of a page.
         const { origin } = unit.members[0].origin;
         return `${origin === shown[at - 1]?.members[0].origin.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(origin)}">${escape(origin)}</h4>`}${endpointUnitMarkup(unit)}`;
@@ -4656,6 +4673,8 @@
         }
         selectOrigin(data.serviceOrigin, Number(data.serviceEndpoint));
         if (state.view === "apis") { state.view = "service-map"; onViewChange?.("service-map"); render(); }
+        // The row that was pressed went with its list.
+        goOnHere(els.detail.querySelector?.('[role="tab"][aria-selected="true"]'));
       } else if (data.serviceOrigin) selectOrigin(data.serviceOrigin);
       else if (data.serviceSite) selectSite(data.serviceSite);
       else if (data.serviceClient) selectClient(data.serviceClient);
@@ -4984,6 +5003,8 @@
         doc?.removeEventListener?.("visibilitychange", onVisibilityChange);
         root.removeEventListener?.("pagehide", onPageHide);
         root.removeEventListener?.("pageshow", onPageShow);
+        root.removeEventListener?.("blur", onWindowTurn);
+        root.removeEventListener?.("focus", onWindowTurn);
       },
       setViewChange(callback) { onViewChange = callback; },
       disconnect() {

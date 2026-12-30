@@ -1,9 +1,12 @@
 // Send at once: the dialog of Replay for one request many times, or the tabs of
 // a group once each, that go out at the same moment, and what came back. The
-// server sends them (src/at_once.rs).
+// server sends them (src/at_once.rs), and with "Look at" says what a GET shows
+// before and after them (src/access/change/at_once.rs).
 (function (root) {
   "use strict";
-  const FIRST = 20, MOST = 50;
+  // Two looks before the requests and one after them.
+  const FIRST = 20, MOST = 50, LOOKS = 3;
+  const STOPPING = "Stopping…";
 
   const list = (words) => words.join(" and ");
 
@@ -20,6 +23,7 @@
   }
 
   const answerLabel = ({ count, status }) => `${count} × ${status ?? "no answer"}`;
+  const lookLabel = ({ number, path, operation, owner }) => [`#${number} ${operation || path}`, owner].filter(Boolean).join(" · ");
 
   // An empty dialog of Replay, and what its parts are made with.
   function frame(document, title) {
@@ -44,6 +48,19 @@
     header.append(element("h2", "", title));
     form.append(header, body, footer);
     backdrop.append(form);
+    // It has the focus after a click on what can have none, so that it hears Escape.
+    backdrop.tabIndex = -1;
+    // A run ends by Stop: a stray click closed the window and lost what it had found.
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop && body.querySelector('[aria-busy="true"]')) event.stopImmediatePropagation();
+    });
+    // The first Escape is its Stop too, and the next one closes.
+    backdrop.addEventListener("keydown", (event) => {
+      const runs = body.querySelector('[aria-busy="true"]');
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented || !runs || runs.textContent === STOPPING) return;
+      event.preventDefault();
+      [...footer.children].find((it) => it.textContent === "Stop").click();
+    });
     // Follows the number of requests in the windows whose requests can write.
     const warning = () => element("span", "recon-warning", " This can change data.");
     return { backdrop, form, body, footer, element, button, warning };
@@ -83,7 +100,7 @@
     // Said again until the answer comes: the server may not know the run yet.
     const stop = () => {
       method = "POST";
-      says.textContent = "Stopping…";
+      says.textContent = STOPPING;
       look();
     };
     return { answer, stop };
@@ -100,19 +117,51 @@
     times.max = MOST;
     times.value = FIRST;
     field.append(element("span", "", "Requests"), times);
+    const lookField = element("label", "settings-field"), look = element("select");
+    lookField.append(element("span", "", "Look at"), look);
+    lookField.hidden = true;
     const says = element("p", "recon-help at-once-says"), answers = element("div", "at-once-answers");
     says.setAttribute("role", "status");
-    body.append(element("p", "recon-help at-once-what", summary), ...(requests.length === 1 ? [field] : []), says, answers);
-    const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => close());
+    body.append(element("p", "recon-help at-once-what", summary), ...(requests.length === 1 ? [field] : []), lookField, says, answers);
+    const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     footer.append(cancel, send);
 
-    let sending = null;
-    const dismiss = app.openDialog(backdrop, () => sending?.abort());
+    let sending = null, run = null;
+    const opened = new AbortController();
+    const dismiss = app.openDialog(backdrop, () => {
+      opened.abort();
+      sending?.abort();
+    });
     const close = () => dismiss();
 
-    function draw({ line = "", warns = false, kinds = [] } = {}) {
-      times.disabled = send.disabled = !!sending;
+    const count = () => (requests.length === 1 ? Number(times.value) : requests.length);
+    const post = (path, asked, signal) => app.request(path, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session_id: session, requests, ...asked }), signal,
+    });
+
+    // Before the first press: what a look adds to the requests.
+    function ready() {
+      draw({ line: look.value && count() ? `At most ${count() + LOOKS} requests.` : "" });
+    }
+
+    // What can be looked at, the first of which fits by its address. The window
+    // sends without one too, so it says nothing of an answer that does not come.
+    async function offerLooks() {
+      const option = (value, text) => Object.assign(element("option", "", text), { value });
+      try {
+        const response = await post("/api/access/at-once", { copies: requests.length === 1 ? FIRST : 1, preview: true }, opened.signal);
+        const { looks, others } = await response.json();
+        if (!looks.length && !others.length || sending) return;
+        look.replaceChildren(option("", "None"), ...[...looks, ...others].map((it) => option(it.request, lookLabel(it))));
+        look.value = looks[0]?.request ?? "";
+        lookField.hidden = false;
+        ready();
+      } catch { /* Then there is none to choose. */ }
+    }
+
+    function draw({ line = "", warns = false, kinds = [], looks = [] } = {}) {
+      times.disabled = look.disabled = send.disabled = !!sending;
       says.textContent = line;
       says.classList.toggle("recon-warning", warns);
       answers.replaceChildren(...kinds.map((kind) => {
@@ -124,8 +173,19 @@
         node.disabled = !first;
         node.title = kind.error || "Open one in HTTP";
         return node;
+      }), ...looks.map((row, index) => {
+        const node = button("secondary-action", `Look ${index + 1} · ${row.status ?? "no answer"}`, () => {
+          close();
+          app.openRow(row.request);
+        });
+        node.disabled = !row.request;
+        node.title = row.why || "Open in HTTP";
+        return node;
       }));
     }
+
+    times.addEventListener("input", ready);
+    look.addEventListener("change", ready);
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -138,21 +198,28 @@
       }
       const mine = sending = new AbortController(), from = app.document.activeElement;
       cancel.textContent = "Stop";
+      // What had the focus is off until the end.
+      cancel.focus();
       draw({ line: "Sending…" });
       let shown;
       try {
-        const response = await app.request("/api/replay/at-once", {
-          method: "POST", headers: { "content-type": "application/json" },
-          body: JSON.stringify({ session_id: session, requests, copies }), signal: mine.signal,
-        });
+        if (look.value) {
+          const body = { session_id: session, requests, copies, look: look.value };
+          run = ask(app, { path: "/api/access/at-once", body, signal: mine.signal, says, planned: count() + LOOKS });
+        }
+        const response = await (run?.answer ?? post("/api/replay/at-once", { copies }, mine.signal));
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send them. Try again.");
         const result = await response.json();
-        shown = { line: resultLine(result), kinds: result.answers };
+        const { says: seen, over, answers: kinds = [], look: looked } = result;
+        shown = {
+          line: [seen, over && resultLine(result)].filter(Boolean).join(" "),
+          warns: looked?.verdict === "not_sent", kinds, looks: looked?.sent,
+        };
       } catch (error) {
         shown = { line: error.message, warns: true };
       }
       if (mine.signal.aborted) return;
-      sending = null;
+      sending = run = null;
       draw(shown);
       cancel.textContent = "Close";
       // Off while it went, the number or Send lost the focus.
@@ -161,9 +228,10 @@
     draw();
     (requests.length === 1 ? times : send).focus();
     if (requests.length === 1) times.select();
+    return offerLooks();
   }
 
-  const api = { MOST, answerLabel, ask, frame, open, resultLine };
+  const api = { MOST, answerLabel, ask, frame, lookLabel, open, resultLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAtOnce = api;
 })(typeof window !== "undefined" ? window : globalThis);

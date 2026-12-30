@@ -22,7 +22,7 @@ function setup() {
   Object.assign(f.context, {
     sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0, resetFindingsUiState() {},
     requireOkResponse: async response => { if (!response.ok) throw new Error('Synthetic session read failed'); },
-    keepUnsavedEdits() {}, restoreUnsavedEdits() {},
+    keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
     flushSequenceDraft: async () => true, flushAllPendingAnnotations: async () => {},
     cleanupWsReplayTabsBeforeStateReset: async () => {},
     reloadSessionWorkspace: async options => f.reloads.push(options),

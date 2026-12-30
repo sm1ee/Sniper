@@ -10,9 +10,13 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 
 use super::{
-    debug_pages, evidence_window, is_binary_body, is_html_page_response, location_for_line,
-    make_finding, quoted::Answer, returned_input::values, stack_trace, truncate_evidence,
-    ScannerFinding, Severity,
+    blanked, debug_pages, evidence_window, find_ascii_ci, is_binary_body, is_html_page_response,
+    late, location_for_line, make_finding, next_char_boundary, previous_char_boundary,
+    quoted::Answer,
+    returned_input::values,
+    stack_trace, truncate_evidence,
+    words::{FirstWords, Of},
+    Late, ScannerFinding, Severity,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -28,10 +32,14 @@ struct Print {
     title: &'static str,
     severity: Severity,
     near: &'static str,
-    form: Regex,
+    form: Late<Regex>,
     one: bool,
 }
 
+const PLACE: &str = "Source file and line in response";
+/// What a finding says of an error in one thing of a list, or beside a writer.
+pub(super) const IN_DOUBT: &str = " It stands in data, so the app may only keep it.";
+const REFUSED: &str = "A database could not run a query, and the answer has its error.";
 const TRACE: Severity = Severity::Medium;
 /// A message with the path of a file, or none.
 const MESSAGE: Severity = Severity::Low;
@@ -50,14 +58,78 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
     const SHELL_MESSAGE: &str = "Shell error message in response";
     const R_MESSAGE: &str = "R error message in response";
     const PERL: &str = r" at (?:/[\w.+-]+)+\.(?:pl|pm|cgi) line \d+(?:[.,]|\\n|\s)";
+    // A quote as text, as HTML and in a string of JSON.
+    const ONE: &str = r"(?:'|&#0?39;|&apos;|\\u0027)";
+    const TWO: &str = r#"(?:\\?"|&quot;|&#34;|\\u0022)"#;
+    const CLASS: &str = r"(?:[a-ik-z]\w*|j[^\Wa]\w*)(?:\.[a-z]\w*)+\.[A-Z]";
+    const NET_CLASS: &str = r"(?:System\.[\w`.]*\[)*(?:[A-RT-Z]\w*|S[^\Wy]\w*)(?:\.\w+)+";
+    const JAVA_NAME: &str = "Java class name in response";
+    const NET_NAME: &str = ".NET class name in response";
     const SHELL: &str = r#"(?:^|[\n>"]|\\n)(?:/[\w.+-]+)+\.(?:sh|cgi|bash): (?:line )?\d+: \S"#;
     const JAVA_CLASS: &str = r"(?:[a-z][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error)";
     let java_field = format!(r#""(?:exception|cause0)":\s*"{JAVA_CLASS}\b"#);
-    let java_page = format!(r"<h2>HTTP ERROR \d+ {JAVA_CLASS}: ");
+    let java_fault = format!("<faultstring>{JAVA_CLASS}\\b");
+    let java_page = format!(r"<h2>HTTP ERROR \d+ {JAVA_CLASS}(?:: |<)");
     let two = |title, near, form: &str| (title, TRACE, near, form.to_string(), false);
     let one = |title, near, form: &str| (title, TRACE, near, form.to_string(), true);
     let message = |title, near, form: &str| (title, MESSAGE, near, form.to_string(), true);
+    let unknown = format!(r"Unknown column {ONE}[^\n]{{0,80}}?{ONE} in {ONE}");
+    let duplicate = format!(r"Duplicate entry {ONE}[^\n]{{0,300}}?{ONE} for key {ONE}");
+    let denied = format!(r"Access denied for user {ONE}[^\n]{{0,100}}?{ONE}@{ONE}");
+    let unknown_user = format!(r"password authentication failed for user {TWO}");
+    let violates = format!(
+        r"violates (?:check|exclusion|foreign key|not-null|unique) constraint(?: {TWO}|[^\w :]|\z)"
+    );
+    let serial = format!(r"for type with serial name {ONE}{CLASS}");
+    let missing = format!(r"Table {ONE}[\w$-]+\.[\w$-]+{ONE} doesn{ONE}t exist");
+    const ENDS: &str = r#"(?:\z|[^\w ]|\s*LINE \d| at char| \()"#;
+    let relation = format!(r"\brelation {TWO}[\w.$]+{TWO} does not exist{ENDS}");
+    let column = format!(
+        r#"(?:ERROR: +|\bpq: |(?:\A|["'>(\n]|\\n)(?:error: )?)column (?:{TWO}[\w.$ ]+{TWO}|\w+\.\w+) does not exist{ENDS}"#
+    );
+    let instance = format!(r"(?:instance|value) of (?:type )?`{CLASS}");
+    let subtype = format!(r"as a subtype of `{CLASS}");
+    let field = format!(r#"Unrecognized field [^\n]{{1,100}} \(class {CLASS}"#);
+    let required = format!(r"to required type (?:\[|{ONE}){CLASS}");
+    let converted = format!(r"could not be converted to {NET_CLASS}[^\n ]{{0,200}} Path: ");
+    let converting = format!(r"Error converting value [^\n]{{0,200}}? to type {ONE}{NET_CLASS}");
     [
+        // What a database says, where its words alone do not tell it.
+        one(DATABASE, "ORA-", r"\bORA-\d{5}: ?\S"),
+        one(DATABASE, "DB::Exception", r"\bCode: \d+[.,] [^\n]{0,40}?DB::Exception"),
+        one(DATABASE, "SQLSTATE[", r"SQLSTATE\[\w{5}\](?:: \w| \[\d+\])"),
+        one(DATABASE, "Unknown column ", &unknown),
+        one(DATABASE, "Table ", &missing),
+        one(DATABASE, "relation ", &relation),
+        one(DATABASE, "column ", &column),
+        one(DATABASE, "Duplicate entry ", &duplicate),
+        one(DATABASE, "Access denied for user ", &denied),
+        one(DATABASE, "password authentication failed", &unknown_user),
+        one(DATABASE, "violates ", &violates),
+        one(DATABASE, " at [", r"Syntax error: [A-Z][^\n]{1,300} at \[\d+:\d+\]"),
+        one(DATABASE, "line 1:", r#"line 1:\d+: (?:Column|mismatched input|Schema|Table) (?:'|\\?"|&)"#),
+        one(DATABASE, "Msg ", r"\bMsg \d{3,}, Level \d+, State \d+"),
+        one(DATABASE, "DBD::", r"\bDBD::\w+::\w+ \w+ failed: "),
+        one(DATABASE, "\"exec_status\":", r#""exec_status":\s*"\w"#),
+        // The objects of the drivers for PostgreSQL and MySQL.
+        one(
+            DATABASE,
+            "\"routine\":",
+            r#""file":\s*"\w+\.c",\s*"line":\s*"\d+",\s*"routine":\s*"\w"#,
+        ),
+        one(DATABASE, "\"ER_", r#""code":\s*"ER_[A-Z_]+",\s*"errno":\s*\d"#),
+        one(
+            "Julia stack trace in response",
+            "Stacktrace:",
+            r"Stacktrace:(?:\n|\\n)\s*\[1\] ",
+        ),
+        one("Nim stack trace in response", ".nim(", r"[\w./-]+\.nim\(\d+\)\s+\w"),
+        one("Zig stack trace in response", ".zig:", r"\.zig:\d+:\d+: 0x[0-9a-f]+ in "),
+        one(
+            "WebAssembly trap in response",
+            "wasm backtrace:",
+            r"wasm backtrace:(?:\n|\\n)\s*0: ",
+        ),
         two(
             "Deno stack trace in response",
             "(ext:",
@@ -105,6 +177,13 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             "\"stackTrace\":",
             r#""stackTrace":\s*\[\s*"\s*File \\"/"#,
         ),
+        // An exception that was written as JSON. The threads of Actuator have
+        // no cause.
+        one(
+            "Java stack trace in response",
+            "\"stackTrace\":",
+            r#""cause":\s*null,\s*"stackTrace":\s*\[\s*\{"#,
+        ),
         two(
             "Java stack trace in response",
             ".clj\" ",
@@ -139,6 +218,12 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         ),
         message(RUST, "panicked at ", r"panicked at (?:'[^\n]{0,400}', )?[\w./@\\-]+\.rs:\d+:\d+"),
         message(RUST, "called `Result::unwrap()` on an `Err` value: ", "called `Result::unwrap"),
+        message(
+            "Nim error message in response",
+            "Error: unhandled exception: ",
+            r#"(?:\A|[\n>"]|\\n)Error: unhandled exception: [^\n]{1,300} \[\w+\]"#,
+        ),
+        message("Zig panic in response", " panic: ", r"(?:^|\n)thread \d+ panic: "),
         message("Swift fatal error in response", ": Fatal error: ", r"\.swift:\d+: Fatal error: "),
         message(
             "C++ exception in response",
@@ -150,6 +235,17 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
             "Go error message in response",
             "runtime error: ",
             r"\bruntime error: (?:invalid memory address|index out of range|slice bounds out of range|integer divide by zero)",
+        ),
+        // Of Pydantic, which shows what it got: the settings of the server too.
+        message(
+            "Python error message in response",
+            " validation error",
+            r"\b\d+ validation errors? for [\w.\[\], ]{1,80}(?:\n|\\n)",
+        ),
+        message(
+            "Oracle PL/SQL error message in response",
+            "DAD name: ",
+            r"DAD name: \S+\s+PROCEDURE\s*:",
         ),
         message(PERL_MESSAGE, ".pl line ", PERL),
         message(PERL_MESSAGE, ".pm line ", PERL),
@@ -187,13 +283,53 @@ static PRINTS: LazyLock<Vec<Print>> = LazyLock::new(|| {
         message(JAVA_MESSAGE, "\"exception\":", &java_field),
         message(JAVA_MESSAGE, "\"cause0\":", &java_field),
         message(JAVA_MESSAGE, "<h2>HTTP ERROR ", &java_page),
+        message(JAVA_MESSAGE, "<faultstring>", &java_fault),
+        message(
+            JAVA_MESSAGE,
+            "Exception: ",
+            r"\b(?:com|io|jakarta|java|javax|kotlin|net|org)(?:\.[\w$]+)*\.[A-Z][\w$]*Exception: \S",
+        ),
+        message(
+            ".NET exception in response",
+            "Exception: ",
+            r"\b(?:Microsoft|System)(?:\.\w+)*\.\w+Exception: \S",
+        ),
+        message(
+            "Java error message in response",
+            "RESTEASY",
+            r"\bRESTEASY\d{6}: \S",
+        ),
+        message(
+            "ABAP error message in response",
+            "RABAX_STATE",
+            r"\(termination: RABAX_STATE\)",
+        ),
+        message(
+            "CICS error message in response",
+            " abend ",
+            r"\bDFH[A-Z]{2}\d{4}\b[^\n]{0,200}? abend [A-Z0-9]{4}\b",
+        ),
+        // A value that a class of the app does not take.
+        message(JAVA_NAME, "instance of `", &instance),
+        message(JAVA_NAME, "value of type `", &instance),
+        message(JAVA_NAME, "as a subtype of `", &subtype),
+        message(JAVA_NAME, "Unrecognized field ", &field),
+        message(JAVA_NAME, "to required type ", &required),
+        message(JAVA_NAME, "with serial name ", &serial),
+        message(
+            "Go type name in response",
+            " into Go ",
+            r"cannot unmarshal [\w. ]{1,40} into Go (?:struct field [A-Za-z_]\w*\.|value of type \*?[a-z]\w*\.[A-Z])",
+        ),
+        message(NET_NAME, "could not be converted to ", &converted),
+        message(NET_NAME, "Error converting value ", &converting),
     ]
     .into_iter()
     .map(|(title, severity, near, form, one)| Print {
         title,
         severity,
         near,
-        form: Regex::new(&form).expect("valid form of an error"),
+        form: late(form),
         one,
     })
     .collect()
@@ -230,6 +366,40 @@ static SQL_ERRORS: &[&str] = &[
     "SQL logic error",
     "psycopg2.errors.",
     "Microsoft OLE DB Provider for SQL Server",
+    "][ODBC ",
+    "Data.SqlClient.SqlException",
+    "MySqlClient.MySqlException",
+    "MySqlConnector.MySqlException",
+    "Npgsql.PostgresException",
+    "Client.OracleException",
+    "SQLGrammarException",
+    "bad SQL grammar [",
+    "could not extract ResultSet",
+    "SequelizeDatabaseError",
+    "QueryFailedError",
+    "ActiveRecord::StatementInvalid",
+    "PG::UndefinedTable",
+    "PG::UndefinedColumn",
+    "PG::SyntaxError",
+    "Mysql2::Error: ",
+    "MySQLdb._exceptions.",
+    "pymysql.err.",
+    "psycopg.errors.",
+    "asyncpg.exceptions.",
+    "sqlalchemy.exc.",
+    "django.db.utils.",
+    "no such column: ",
+    "no such table: ",
+    "invalid input syntax for type ",
+    "Conversion failed when converting the ",
+    "SQL compilation error: ",
+    "Dynamic SQL Error",
+    "a foreign key constraint fails (",
+    "Violation of PRIMARY KEY constraint",
+    "Violation of UNIQUE KEY constraint",
+    "UNIQUE constraint failed: ",
+    "E11000 duplicate key error",
+    "Arithmetic overflow error converting ",
     "DB2 SQL Error: SQLCODE=",
     // The objects of mysql2 and of Hasura.
     "\"sqlMessage\":\"",
@@ -284,13 +454,73 @@ static QUERY_ERRORS: &[(&str, &str)] = &[
     ("Neo.ClientError.Statement.SyntaxError", "a query in Cypher"),
     ("PrismaClientValidationError", "a query of Prisma"),
     ("Invalid `prisma.", "a query of Prisma"),
+    ("()` invocation in", "a query of Prisma"),
 ];
+
+/// What a page has around it, with the page itself blank. No article is there:
+/// it was printed before the page began or after it ended, or the page breaks
+/// off with it.
+pub(super) fn around_the_page(response: &MessageRecord) -> Option<String> {
+    const MOST: usize = 64 * 1024;
+    let body = &response.body_preview;
+    let head = body.len().min(MOST);
+    let html = find_ascii_ci(&body.as_bytes()[..head], b"<html")?;
+    let from = find_ascii_ci(&body.as_bytes()[..html], b"<!doctype").unwrap_or(html);
+    let last = next_char_boundary(body, body.len().saturating_sub(MOST)).max(html);
+    let end = &body[last..];
+    let ends = ["</html>", "</HTML>"].iter().find_map(|tag| end.rfind(tag));
+    let to = match ends {
+        Some(at) => last + at + "</html>".len(),
+        None if response.preview_truncated => body.len(),
+        // Who leaves out `</p>` everywhere ends with the last paragraph.
+        None if ["p", "li"].iter().any(|tag| {
+            body.matches(&format!("<{tag}>")).nth(1).is_some()
+                && !body.contains(&format!("</{tag}>"))
+        }) =>
+        {
+            return None;
+        }
+        None => {
+            let tag = end.rfind("</")?;
+            last + tag + end[tag..].find('>')? + 1
+        }
+    };
+    // Nobody reads a comment, so an error there is what the server left. The
+    // notes of a build are there too.
+    static ERROR: LazyLock<AhoCorasick> =
+        LazyLock::new(|| AhoCorasick::new(["rror", "xception", "raceback", "ORA-"]).unwrap());
+    let page = &body[from..to];
+    let mut blank = Vec::new();
+    let (mut at, mut read) = (0, 0);
+    while let Some(open) = page[read..].find("<!--").map(|it| read + it) {
+        read = page[open..].find("-->").map_or(page.len(), |it| open + it);
+        if ERROR.is_match(&page[open..read]) {
+            blank.push(from + at..from + open);
+            at = read;
+        }
+    }
+    blank.push(from + at..to);
+    let around = [&body[..from], &body[to..]];
+    let any = at > 0 || around.iter().any(|text| text.trim().len() > 8);
+    any.then(|| blanked(body.clone(), blank))
+}
+
+/// What each error needs near it: those of the engines, of the databases and of the
+/// queries, and then the `near` of each of `PRINTS`.
+pub(super) fn texts() -> impl Iterator<Item = &'static str> {
+    let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
+    let queries = QUERY_ERRORS.iter().map(|(text, _)| *text);
+    let prints = PRINTS.iter().map(|print| print.near);
+    let errors = engines.chain(SQL_ERRORS.iter().copied()).chain(queries);
+    errors.chain(prints)
+}
 
 /// What the answer shows of a failure, the most telling first.
 pub(super) fn finding(
     record: &TransactionRecord,
     response: &MessageRecord,
     answer: &Answer,
+    words: &FirstWords,
 ) -> Option<ScannerFinding> {
     let body = &response.body_preview;
     if is_binary_body(response) {
@@ -315,7 +545,7 @@ pub(super) fn finding(
     if answer.is_of_others() {
         return None;
     }
-    if let Some((page, mark)) = debug_pages::find(record, response, answer) {
+    if let Some((page, mark)) = debug_pages::find(record, response, answer, words) {
         // To the end of the text there. The source beside it can hold a
         // password, and `SECRET` of Werkzeug unlocks the console.
         let after = match page.severity {
@@ -332,36 +562,46 @@ pub(super) fn finding(
             after,
         );
     }
+    if !words.has(Of::Failures) {
+        return None;
+    }
     let status = record.status.unwrap_or(0);
     let (failed, page) = (status >= 400, is_html_page_response(response));
     let odd = odd_input(record);
+    let mut around = None;
     if page && !failed && odd.is_none() {
-        return None;
+        around = Some(around_the_page(response)?);
     }
+    let body = around.as_ref().unwrap_or(body);
 
     // One pass for all of them, and the regexes only where a frame may be.
     static TEXTS: LazyLock<AhoCorasick> = LazyLock::new(|| {
-        let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
-        let queries = QUERY_ERRORS.iter().map(|(text, _)| *text);
-        let prints = PRINTS.iter().map(|print| print.near);
         AhoCorasick::builder()
             .match_kind(MatchKind::LeftmostFirst)
-            .build(
-                engines
-                    .chain(SQL_ERRORS.iter().copied())
-                    .chain(queries)
-                    .chain(prints),
-            )
+            .build(texts())
             .expect("valid error texts")
     });
     let sql = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
     let errors = sql + QUERY_ERRORS.len();
     // Where nothing failed, and nothing that was sent could have made it, a
     // person can have written it.
-    let written = !failed && odd.is_none();
+    let written = !failed && odd.is_none() && around.is_none();
+    // In doubt it is listed, and matters less.
+    let weighed = |severity: &Severity, detail: String, at| match written && answer.is_in_doubt(at)
+    {
+        true => (Severity::Low, format!("{detail}{IN_DOUBT}")),
+        false => (severity.clone(), detail),
+    };
+    // The page of an address that is gone has the articles of the site in its
+    // menu. Where the query broke, that menu has the error of it.
+    let is_an_article = |at| {
+        odd.is_none()
+            && (around.is_some() || matches!(status, 404 | 410))
+            && answer.is_in_a_link(at)
+    };
     let quoted = |m: &aho_corasick::Match| match written {
-        true => answer.is_quoted(m.range()) || answer.is_behind_words(m.start()),
-        false => answer.was_sent(&body[m.range()]),
+        true => answer.is_quoted_or_data(m.range()) || answer.is_behind_words(m.start()),
+        false => answer.was_sent(&body[m.range()]) || is_an_article(m.start()),
     };
     let mut error: Option<aho_corasick::Match> = None;
     // Two forms can have one text near: the first of them stands for it.
@@ -384,7 +624,7 @@ pub(super) fn finding(
         }
     }
     if let Some(m) = error {
-        let sent = odd.map_or(String::new(), |name| {
+        let sent = odd.as_ref().map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
         let which = m.pattern().as_usize();
@@ -405,12 +645,10 @@ pub(super) fn finding(
                      becomes a part of a template can run code on the server.{sent}"
                 ),
             ),
-            None => (
-                DATABASE,
-                format!("A database could not read a query, and the answer has its error.{sent}"),
-            ),
+            None => (DATABASE, format!("{REFUSED}{sent}")),
         };
-        return shown(&Severity::Medium, title, detail, m.start(), m.len());
+        let (severity, detail) = weighed(&Severity::Medium, detail, m.start());
+        return shown(&severity, title, detail, m.start(), m.len());
     }
 
     let is_near = |text: &str| {
@@ -419,20 +657,36 @@ pub(super) fn finding(
     };
     let shows = |m: &regex::Match| match failed {
         true => !answer.was_sent(m.as_str()),
-        false => !answer.is_quoted(m.range()),
+        false => !answer.is_quoted_or_data(m.range()),
     };
     let (print, m) = PRINTS.iter().find_map(|print| {
-        let mut found = print.form.find_iter(is_near(print.near).then_some(body)?);
+        let is_told = |at| match written {
+            true => answer.is_behind_words(at),
+            false => is_an_article(at),
+        };
+        // `'%s'` stands where the name would.
+        let is_a_form = |text: &str| ["%s", "%-.", "%d"].iter().any(|it| text.contains(it));
+        let shows = |m: &regex::Match| {
+            shows(m) && !(print.title == DATABASE && (is_told(m.start()) || is_a_form(m.as_str())))
+        };
+        // Before the form, which is built where it is named.
+        let body = is_near(print.near).then_some(body)?;
+        let mut found = print.form.find_iter(body);
         let first = found.by_ref().find(shows)?;
         (print.one || found.any(|m| shows(&m))).then_some((print, first))
     })?;
+    if print.title == DATABASE {
+        let (severity, detail) = weighed(&print.severity, REFUSED.into(), m.start());
+        return shown(&severity, DATABASE, detail, m.start(), m.len());
+    }
     if print.severity == TRACE {
         let detail = format!(
             "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
              and the libraries it uses."
         );
+        let (severity, detail) = weighed(&print.severity, detail, m.start());
         // What follows can be the arguments of a call: a password, for one.
-        return show(&print.severity, print.title, detail, m.start(), m.len(), 0);
+        return show(&severity, print.title, detail, m.start(), m.len(), 0);
     }
     // A trace of Java, .NET or Python says more, and is told by the caller.
     if stack_trace(body, shows).is_some() {
@@ -447,6 +701,87 @@ pub(super) fn finding(
          and values that only the server should know.{path}"
     );
     shown(&severity, print.title, detail, m.start(), m.len())
+}
+
+/// A file of the server's code with a line of it, whatever a page writes
+/// between the two: `Pay.php</b> at line <b>12`, `line 12 of src/pay.py`. Data
+/// has to name it from the root on, or it can be a file of the person. It says
+/// the least of all, so it is asked last.
+pub(super) fn place_in_code(
+    record: &TransactionRecord,
+    response: &MessageRecord,
+    answer: &Answer,
+) -> Option<ScannerFinding> {
+    static FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:\\?/|(?-u:\b)[A-Za-z]:\\{1,2})?[A-Za-z0-9_][A-Za-z0-9_./\\@+-]*\.(?:asp|cf[cm]|cr|cs|cshtml|erb|erl|exs?|fs|go|groovy|hs|java|jl|jsp|kt|lua|nim|php|phtml|pl|pm|py|rb|rs|scala|swift|ts|twig|vb|zig)(?-u:\b)")
+            .expect("valid file")
+    });
+    static BEHIND: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^:\d{1,6}\b|^(?:\W*(?:(?:around|at|in|near|on|the)\W+){0,3}|[^.]{0,60}?, )[Ll]ine(?: ?[Nn]umber)?\W{1,6}[1-9]\d{0,5}\b")
+            .expect("valid line")
+    });
+    static BEFORE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b[Ll]ine\W{1,4}\d{1,6}\W{1,3}(?:in|of)\W{1,4}(?:file\W{1,3})?$")
+            .expect("valid line")
+    });
+    static HOST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^/?(?:[\w-]+\.){2,}(?:cr|pl|pm|py|rs)$").expect("valid host")
+    });
+    static PORT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^:(?:80|443|\d{4,5})\b").expect("valid port"));
+    // What a reader sees of it.
+    static MARKUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<[^<>]*>|&#?\w{1,8};|\s+").expect("valid markup"));
+    let body = &response.body_preview;
+    let page = is_html_page_response(response);
+    if answer.is_of_others() || !page && !body.trim_start().starts_with(['{', '[']) {
+        return None;
+    }
+    let near = |from: usize, to: usize| {
+        let from = previous_char_boundary(body, from);
+        let to = next_char_boundary(body, to.min(body.len()));
+        MARKUP.replace_all(&body[from..to], " ")
+    };
+    let file = FILE.find_iter(body).take(50).find(|file| {
+        let (name, before) = (file.as_str(), &body[..file.start()]);
+        // `.pl`, `.rs` and `.py` end the name of a host too: it has no folder,
+        // and a port, a mail or a phone number stands beside it.
+        let bare = !name[1..].contains(['/', '\\']);
+        let is_of_a_host = name.starts_with("www.")
+            || before.ends_with(":/")
+            || (page && before.ends_with(['/', '@']))
+            || (bare
+                && (name.contains('@')
+                    || HOST.is_match(name)
+                    || PORT.is_match(&body[file.end()..])));
+        let counts = !is_of_a_host
+            && match page {
+                // The scripts of the page are of the browser.
+                true => !(name.ends_with(".ts") && answer.is_quoted(file.range())),
+                // With 422 a file that the person sent is refused.
+                false => {
+                    let is_whole = name.starts_with(['/', '\\']) || name[1..].starts_with(':');
+                    is_whole
+                        && record.status != Some(422)
+                        && !answer.is_quoted_or_data(file.range())
+                }
+            };
+        counts
+            && (BEHIND.is_match(&near(file.end(), file.end() + 400))
+                || BEFORE.is_match(&near(file.start().saturating_sub(200), file.start())))
+            && !answer.was_sent(name.trim_start_matches(['/', '\\']))
+            && !answer.is_in_a_link(file.start())
+    })?;
+    let detail = format!(
+        "HTTP {} names a file of the server's code and the line that failed.",
+        record.status.unwrap_or(0)
+    );
+    let evidence = evidence_window(body, file.start(), file.len(), 0, 80);
+    let evidence = truncate_evidence(evidence.lines().next().unwrap_or(""), 160);
+    let mut finding = make_finding(record, MESSAGE, "error", PLACE, detail, evidence);
+    let line = body[..file.start()].matches('\n').count() + response.headers.len() + 3;
+    finding.location = Some(location_for_line(record, "response", line));
+    Some(finding)
 }
 
 /// Whether the server says that it could not open a file, and the name of it is
@@ -767,6 +1102,64 @@ pub(super) mod tests {
     // A feed, an answer of an assistant and a question of a forum quote what
     // a database says. Nothing had failed there.
     #[test]
+    fn a_link_to_an_article_about_an_error_is_none() {
+        let links = [
+            "SQLSTATE[HY000] [2002] Connection refused",
+            "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version",
+            "ORA-00933: SQL command not properly ended",
+        ];
+        for text in links {
+            for page in [
+                format!("<h1>Not here</h1><ul><li><a href=\"/kb/7\">{text}</a></li><li><a href=\"/kb/8\">Refunds</a></li></ul>"),
+                format!("<nav><ul><li>{text}</li></ul></nav><p>Not here</p>"),
+            ] {
+                assert_eq!(listed(404, "/kb/old", HTML, &page), [], "{page}");
+            }
+            // A menu that the query of this request fills has its error.
+            let menu = format!("<nav><ul>{text}</ul></nav><h1>Shop</h1>");
+            for (status, path) in [
+                (500, "/shop?cat=1%27"),
+                (200, "/shop?cat=1%27"),
+                (500, "/shop"),
+            ] {
+                assert_eq!(
+                    listed(status, path, HTML, &menu).len(),
+                    1,
+                    "{status} {path}"
+                );
+            }
+            assert_eq!(listed(200, "/shop", HTML, &menu), [], "{menu}");
+            // Beside one it is the page's own.
+            let page = format!("<h1>Error</h1><pre>{text}</pre><a href=\"/\">Back</a>");
+            assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
+            let page = format!(
+                "<a name=\"top\"><h1>Error</h1>{}<pre>{text}</pre><a href=\"/\">Back</a>",
+                "<p>It failed.</p>".repeat(40)
+            );
+            assert_eq!(listed(500, "/kb/old", HTML, &page).len(), 1, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_names_the_syntax_of_sql_has_no_error_of_a_database() {
+        for text in [
+            "Your request looked like an attack (SQL syntax).",
+            "Blocked: the value has SQL syntax in it. Ray 7f3a",
+        ] {
+            let page = format!("<h1>Blocked</h1><p>{text}</p>");
+            assert_eq!(listed(403, "/?q=%27", HTML, &page), [], "{text}");
+        }
+        for text in [
+            "Invalid SQL syntax",
+            "SQL syntax error",
+            "Bad SQL syntax near q",
+        ] {
+            let found = listed(500, "/?q=a", HTML, &format!("<p>{text}</p>"));
+            assert_eq!(found.len(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn a_text_that_quotes_an_error_is_none() {
         let mysql = "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version";
         let quoted = "syntax error at or near \"FROM\"";
@@ -840,6 +1233,301 @@ pub(super) mod tests {
         // The same quote of a person, where a value could have broken a query.
         let body = json!({ "title": "You have an error in your SQL syntax near ''" }).to_string();
         assert_eq!(listed(200, "/v1/items?q=%27", JSON, &body).len(), 1);
+    }
+
+    #[test]
+    fn a_database_is_told_by_its_message_or_by_the_object_of_its_driver() {
+        for error in [
+            "Code: 60. DB::Exception: Table shop.orders_old does not exist. (UNKNOWN_TABLE)",
+            "ORA-01722: invalid number",
+            "relation \"orders_old\" does not exist",
+            "ERROR: column o.total does not exist",
+            "Unknown column 'o.total' in 'field list'",
+            "Table 'shop.orders_old' doesn't exist",
+            "SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry '7' for key 'PRIMARY'",
+            "Msg 207, Level 16, State 1, Line 1 Invalid column name 'total'.",
+            "DBD::Pg::st execute failed: ERROR",
+            "no such column: o.total",
+            "invalid input syntax for type integer: \"7a\"",
+            "Conversion failed when converting the varchar value '7a' to data type int.",
+            "SequelizeDatabaseError: x",
+            "org.hibernate.exception.SQLGrammarException: x",
+            "PG::UndefinedTable: ERROR",
+            "sqlalchemy.exc.DataError: x",
+            "[Microsoft][ODBC Microsoft Access Driver] Too few parameters. Expected 1.",
+            "SQL compilation error: Object 'ORDERS' does not exist or not authorized.",
+            // A value that a table does not take, and a sign-in that failed.
+            "duplicate key value violates unique constraint \"orders_pkey\"",
+            "null value in column \"total\" of relation \"orders\" violates not-null constraint",
+            "Duplicate entry 'x' for key 'users.name'",
+            "Cannot add or update a child row: a foreign key constraint fails (`shop`.`lines`)",
+            "Violation of PRIMARY KEY constraint 'PK_Orders'. Cannot insert duplicate key",
+            "UNIQUE constraint failed: orders.number",
+            "E11000 duplicate key error collection: shop.users index: name_1",
+            "Arithmetic overflow error converting expression to data type int.",
+            "Access denied for user 'shop'@'192.0.2.7' (using password: YES)",
+            "password authentication failed for user \"shop\"",
+            // Of the engines for reports.
+            "Syntax error: Expected end of input but got identifier \"x\" at [1:15]",
+            "line 1:8: Column 'totl' cannot be resolved",
+            "line 1:0: mismatched input 'x'. Expecting: 'SELECT'",
+        ] {
+            let data = json!({ "rows": [], "error": error }).to_string();
+            let page = error.replace('"', "&quot;").replace('\'', "&#039;");
+            let page = format!("<h1>Orders</h1><p>{page}</p>");
+            for (status, path, kind, body) in [
+                (200, "/orders/7", JSON, data.as_str()),
+                (200, "/orders?id=7%27", HTML, &page),
+                (500, "/orders/7", JSON, &data),
+                (500, "/orders/7", "text/plain", error),
+            ] {
+                let found = listed(status, path, kind, body);
+                assert_eq!(found.len(), 1, "{status} {body}: {found:?}");
+                assert_eq!(found[0].1, Severity::Medium, "{status} {body}: {found:?}");
+            }
+            let quoted = json!({ "answer": format!("Look at the log. It says `{error}`.") });
+            assert_eq!(listed(200, "/chat/7", JSON, &quoted.to_string()), [], "{error}");
+            assert_eq!(listed(200, "/blog/7", HTML, &page), [], "{error}");
+        }
+        for body in [
+            r#"{"error":{"severity":"ERROR","code":"42703","position":"8","file":"parse_relation.c","line":"3716","routine":"errorMissingColumn"}}"#,
+            r#"{"cause":{"code": "ER_BAD_FIELD_ERROR", "errno": 1054}}"#,
+        ] {
+            assert_eq!(
+                listed(200, "/orders/7", JSON, body),
+                [(DATABASE.into(), Severity::Medium)],
+                "{body}"
+            );
+        }
+        // The address of the route is no message with a place to fill in.
+        for body in [
+            r#"{"error":"ORA-01722: invalid number","route":"/orders/{id}","next":"/orders/{id}/lines"}"#,
+            r#"{"error":"ORA-01722: invalid number","query":"No order {id}"}"#,
+        ] {
+            assert_eq!(listed(200, "/orders/7", JSON, body).len(), 1, "{body}");
+        }
+        for body in [
+            r#"{"error":"Column 'Total' does not exist in your file"}"#,
+            r#"{"error":"The column \"Total\" does not exist."}"#,
+            r#"{"error":"Table 4 doesn't exist"}"#,
+            r#"{"error":"Order ORA-12 is closed"}"#,
+            r#"{"error":"In relation to order 7: it does not exist"}"#,
+            r#"{"error":"The relation \"friend\" does not exist between ann and bob"}"#,
+            r#"{"error":"column \"Total\" does not exist in sheet \"May\""}"#,
+            r#"{"error":"Duplicate entry for order 7"}"#,
+            r#"{"error":"Access denied for user 'ann'"}"#,
+            r#"{"error":"Password authentication failed for user ann"}"#,
+            r#"{"error":"Your order violates the constraint \"one lamp\""}"#,
+            r#"{"error":"You see it at [1:15] of the film"}"#,
+            r#"{"file":"plan.c","line":"7","routine":7}"#,
+            r#"{"code":"ER_VISIT","name":"Emergency room"}"#,
+        ] {
+            assert_eq!(listed(400, "/orders/7", JSON, body), [], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_class_of_the_app_that_an_answer_names_is_a_hint() {
+        let (java, net, go) = (
+            "Java class name in response",
+            ".NET class name in response",
+            "Go type name in response",
+        );
+        for (error, title) in [
+            ("Cannot construct instance of `com.example.shop.Order` (although at least one Creator exists)", java),
+            ("Unrecognized field \"x\" (class com.example.shop.Order), not marked as ignorable", java),
+            ("Failed to convert value of type 'java.lang.String' to required type 'com.example.shop.Color'", java),
+            ("Could not resolve type id 'x' as a subtype of `com.example.shop.Shape`", java),
+            ("The JSON value could not be converted to Shop.Models.Color. Path: $.color", net),
+            ("The JSON value could not be converted to System.Nullable`1[Shop.Models.Color]. Path: $", net),
+            ("Error converting value \"x\" to type 'Shop.Models.Color'. Path 'color', line 1", net),
+            ("Field 'id' is required for type with serial name 'com.example.shop.Order', but it was missing", java),
+            ("json: cannot unmarshal string into Go struct field OrderRequest.quantity of type int", go),
+            ("json: cannot unmarshal array into Go value of type shop.Order", go),
+        ] {
+            let body = json!({ "status": 400, "message": error }).to_string();
+            assert_eq!(listed(400, "/orders", JSON, &body), [(title.into(), Severity::Low)], "{error}");
+        }
+        // Of the language itself, and words that are near.
+        for error in [
+            "Failed to convert value of type 'java.lang.String' to required type 'java.lang.Long'",
+            "The JSON value could not be converted to System.Int32. Path: $.id",
+            "The file could not be converted to PDF.",
+            "Unknown event com.example.order.created",
+            "json: cannot unmarshal string into Go value of type int",
+        ] {
+            let body = json!({ "status": 400, "message": error }).to_string();
+            assert_eq!(listed(400, "/orders", JSON, &body), [], "{error}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_an_exception_is_of_a_class_with_what_it_says() {
+        for body in [
+            r#"{"error":"IllegalStateException"}"#,
+            r#"{"error":"InvalidQueryException: x"}"#,
+            r#"{"type":"com.example.shop.NoStockException"}"#,
+            r#"{"error":"An exception: none is due"}"#,
+            r#"{"error":"See System.Exception for more"}"#,
+        ] {
+            assert_eq!(listed(400, "/orders/7", JSON, body), [], "{body}");
+        }
+        let post =
+            json!({ "id": 7, "body": "I get java.lang.IllegalStateException: x" }).to_string();
+        assert_eq!(listed(200, "/posts/7", JSON, &post), []);
+    }
+
+    // Whatever the framework: its page names the file that failed.
+    #[test]
+    fn a_page_of_an_error_that_names_a_file_and_its_line_is_told_by_them() {
+        for body in [
+            "<p><b>APPPATH/Controllers/Pay.php</b> at line <b>12</b></p>",
+            "<h4>File <cite>\"/srv/shop/views.py\"</cite>, line <em class=\"line\">12</em>, in <code>pay</code></h4>",
+            "<li><strong>file:</strong> <code>app.rb</code></li><li><strong>line:</strong> 12</li>",
+            "<code>/srv/shop/app.rb</code>: in <code>call</code>, line 12</p>",
+            "<em>Error</em>: no cart in <em>Shop\\Pay-&gt;view()</em> (line <em>12</em> of <em>modules/shop/src/Pay.php</em>).",
+            "<td>File:</td><td>com/example/shop/Pay.java</td></tr><tr><td>Line number:</td><td>12</td>",
+            "<div class=\"path\">server/pay.ts:12</div>",
+            "<p>src/pay.zig:12:10: no cart</p>",
+        ] {
+            let page = format!("<!DOCTYPE html><html><h1>It failed</h1>{body}</html>");
+            let found = listed(500, "/pay", HTML, &page);
+            assert_eq!(found, [("Source file and line in response".to_string(), Severity::Low)], "{body}");
+            assert_eq!(listed(200, "/pay", HTML, &page), [], "{body}");
+            let link = format!("<h1>Not here</h1><a href=\"/kb/7\">{body}</a>");
+            assert_eq!(listed(404, "/old", HTML, &link), [], "{link}");
+        }
+        for body in [
+            r#"{"error":{"message":"x","file":"/srv/shop/src/Pay.php","line":12}}"#,
+            r#"{"error":"x","file":"\/srv\/shop\/src\/pay.py","line":12}"#,
+            r#"{"error":"x at C:\\shop\\Pay.vb, line 12"}"#,
+        ] {
+            assert_eq!(
+                listed(500, "/pay", JSON, body),
+                [("Source file and line in response".into(), Severity::Low)],
+                "{body}"
+            );
+        }
+        for body in [
+            "<p>The page /pay.php was not found. Our help line: 12345</p>",
+            "<p>See www.example.pl or call the line 600.</p>",
+            "<p>Line 12 of your file is too long.</p>",
+            "<p>order.php and the deadline 12 May</p>",
+            "<p>Try /cart.php</p><p>Bus line 12 stops here</p>",
+            "<p>Your request to /shop.php was blocked. Rule 942100, line 1</p>",
+            // The ending of a file is that of a host in some countries.
+            "<p>Could not connect to backend.example.pl:8443</p>",
+            "<p>Could not connect to example.rs:443</p>",
+            "<p>Write to help@example.py, line 22 123 45 67</p>",
+            "<p>help.example.rs</p><p>Line: 0800 123</p>",
+            "<script src=\"/_next/static/chunks/main.ts:1\"></script>",
+        ] {
+            assert_eq!(listed(404, "/pay.php", HTML, body), [], "{body}");
+        }
+        for host in [
+            "api.example.pl",
+            "api.example.rs",
+            "example.py",
+            "example.cr",
+        ] {
+            let body = json!({ "message": format!("request to https://{host}:8443/pay failed, reason: connect ECONNREFUSED") });
+            assert_eq!(listed(502, "/pay", JSON, &body.to_string()), [], "{body}");
+        }
+        let post =
+            r#"{"title":"Nim","post":"I get Error: unhandled exception: no key [KeyError]"}"#;
+        assert_eq!(listed(200, "/t/7", JSON, post), [], "{post}");
+        for body in [
+            r#"{"error":"syntax error","file":"pay.py","line":12}"#,
+            r#"{"error":"line 12 of your file is too long"}"#,
+            r#"{"errors":[{"path":"/src/main.py","line":12,"message":"E501 line too long"}]}"#,
+        ] {
+            assert_eq!(listed(422, "/check", JSON, body), [], "{body}");
+        }
+    }
+
+    // It was printed before the page began, or where the page broke off.
+    #[test]
+    fn an_error_around_a_page_is_none_of_an_article() {
+        let shell = "/srv/www/cgi-bin/list.sh: line 4: /srv/data: Is a directory\n";
+        let node =
+            "TypeError: x\n    at pay (/srv/app/a.js:1:2)\n    at next (/srv/app/b.js:3:4)\n";
+        let java = "java.lang.NullPointerException: x\n\tat com.example.Shop.pay(Shop.java:15)\n\tat com.example.Shop.main(Shop.java:36)\n";
+        let query = "SQLSTATE[42S22]: Column not found: 1054";
+        let article = "<h1>Orders</h1><p>None yet.</p>";
+        for (body, title) in [
+            (format!("{shell}<html><body>{article}</body></html>"), "Shell error message in response"),
+            (format!("<!DOCTYPE html>\n<HTML>{article}</HTML>\n{node}"), "Node.js stack trace in response"),
+            (format!("<!doctype html><html><body>{article}<table><tr><td>Lamp</td><td>{query}"), DATABASE),
+            (format!("<html><body>{article}<p>Total: {java}"), "Java stack trace in response"),
+            // Nobody reads a comment.
+            (format!("<html><!-- built today --><body>{article}<!--\n{java}--></body></html>"), "Java stack trace in response"),
+            (format!("<html><body>{article}<!-- PHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}} --></body></html>"), PHP_ERROR),
+            (format!("<html><body><!-- error: {query} -->{article}<!-- /page --></body></html>"), DATABASE),
+            (format!("<html>{article}</html>\nPHP Fatal error:  Uncaught Error: x in /srv/end.php:7\nStack trace:\n#0 {{main}}"), PHP_ERROR),
+        ] {
+            let found = listed(200, "/orders", HTML, &body);
+            assert_eq!(found.len(), 1, "{body}: {found:?}");
+            assert_eq!(found[0].0, title);
+        }
+        let php = "Fatal error: x in /srv/end.php on line 7\n";
+        for text in [shell, node, java, query, php] {
+            for body in [
+                format!("<!doctype html><html><body>{article}<pre>{text}</pre></body></html>"),
+                format!("<html><body>{article}<pre>{text}</pre>"),
+                // `</p>` can be left out.
+                format!("<html><title>Notes</title><h1>Errors</h1><p>We saw many.<p>If it says {text} then ask."),
+                format!("{article}<pre>{text}</pre>"),
+                format!(
+                    "<!-- a page -->\n<html><body><pre>{text}</pre></body></html>\n<!-- 0.1 s -->"
+                ),
+            ] {
+                assert_eq!(listed(200, "/blog", HTML, &body), [], "{body}");
+            }
+        }
+        // What was kept of a long page ends anywhere.
+        let mut long = record(200, "/blog", HTML, &format!("<html><p>a</p><pre>{node}"));
+        let config = ScannerConfig::default();
+        let traces = |it: &TransactionRecord| {
+            let found = scan_transaction(it, &config);
+            found.iter().filter(|it| it.category == "error").count()
+        };
+        assert_eq!(traces(&long), 1);
+        long.response.as_mut().unwrap().preview_truncated = true;
+        assert_eq!(traces(&long), 0);
+    }
+
+    #[test]
+    fn a_trace_counts_as_a_list_as_an_object_and_as_markdown() {
+        let lines = json!({ "error": "x", "trace": ["Traceback (most recent call last):", "  File \"/srv/a.py\", line 3, in q", "KeyError: 7"] });
+        let thrown = json!({ "error": { "cause": null, "message": "x" } }).to_string()
+            .replace("null,", r#"null,"stackTrace":[{"methodName":"pay","fileName":"Order.java","lineNumber":12,"className":"com.example.Order"}],"#);
+        let frames = "** (KeyError) key :a not found\n    (shop 1.0.0) lib/shop/cart.ex:3: Shop.Cart.sum/1\n    (shop 1.0.0) lib/shop/page.ex:9: Shop.Page.show/2\n";
+        let markdown = format!("# KeyError at GET /cart\n\nException:\n\n    {frames}");
+        for (status, kind, body, title) in [
+            (200, JSON, lines.to_string(), "Python traceback in response"),
+            (
+                500,
+                JSON,
+                lines.to_string(),
+                "Python traceback in error response",
+            ),
+            (200, JSON, thrown.clone(), "Java stack trace in response"),
+            (500, JSON, thrown, "Java stack trace in response"),
+            (
+                500,
+                "text/markdown",
+                markdown.clone(),
+                "Elixir stack trace in response",
+            ),
+        ] {
+            let found = listed(status, "/cart", kind, &body);
+            assert_eq!(
+                found,
+                [(title.to_string(), Severity::Medium)],
+                "{status} {body}"
+            );
+        }
+        assert_eq!(listed(200, "/guide", "text/markdown", &markdown), []);
     }
 
     // The words "Internal server error" or "stack trace" on such a page were
@@ -1073,6 +1761,8 @@ pub(super) mod tests {
         (200, "text/plain", "x\n\tat shop.orders$pay.invoke(orders.clj:31)\n\tat orders.run(orders.groovy:6)", "Java stack trace"),
         (200, "text/plain", "x\n\tat com.example.Shop.pay(Unknown Source)\n\tat com.example.Shop.main(Unknown Source)", "Java stack trace"),
         (200, "text/plain", "x\n   at Shop.Orders.Pay(String id)\n   at Shop.Program.Main(String[] args)", ".NET stack trace"),
+        (200, JSON, r#"{"StackTrace":"   at Shop.Orders.Pay(String id)"}"#, ".NET stack trace"),
+        (200, "text/xml", "<a:StackTrace>   at Shop.Orders.Pay(String id)&#xD;\n   at SyncInvokePay(Object , Object[] )</a:StackTrace>", ".NET stack trace"),
         (200, "text/plain", "x\n   위치: Shop.Orders.Pay(String id) 파일 C:\\src\\Orders.cs:줄 16", ".NET stack trace"),
         (500, "text/plain", "#0      List.[] (dart:core-patch/growable_array.dart:254:60)\n#1      pay (file:///srv/bin/orders.dart:12:47)", "Dart stack trace"),
         (500, "text/plain", "x (IndexError)\n  from cr1.cr:2:3 in 'pay'\n  from cr1.cr:4:1 in '__crystal_main'", "Crystal stack trace"),
@@ -1102,6 +1792,25 @@ pub(super) mod tests {
         (404, JSON, r##"{"status":404,"exception":"#<ActionController::RoutingError: No route matches>"}"##, "Ruby error message"),
         (500, JSON, r#"{"exception":"org.springframework.dao.DataAccessException"}"#, "Java exception"),
         (500, JSON, r#"{"message":"x","cause0":"java.lang.IllegalStateException: x"}"#, "Java exception"),
+        (500, JSON, r#"{"error":"com.example.driver.InvalidQueryException: no table old"}"#, "Java exception"),
+        (400, "text/plain", "Failed: java.util.concurrent.TimeoutException: 30 s", "Java exception"),
+        (500, JSON, r#"{"Message":"System.InvalidOperationException: Sequence contains no elements"}"#, ".NET exception"),
+        (500, HTML, "<p>Microsoft.Data.Sql.OldException: x", ".NET exception"),
+        (500, HTML, "<h2>HTTP ERROR 500 java.lang.NullPointerException</h2>", "Java exception"),
+        (500, "text/xml", "<faultstring>java.lang.NullPointerException</faultstring>", "Java exception"),
+        (200, JSON, r#"{"errors":[{"extensions":{"internal":{"error":{"exec_status":"FatalError"}}}}]}"#, "SQL error message"),
+        (500, "text/plain", "ERROR: KeyError: key \"id\" not found\nStacktrace:\n [1] pay(id::Int64)\n   @ Main /srv/shop/pay.jl:12\n", "Julia stack trace"),
+        (500, JSON, r#"{"errors":"2 validation errors for Settings\ndatabase_url\n  Field required [type=missing, input_value={'jwt_key': 'made-up...'}]"}"#, "Python error message"),
+        (404, "text/plain", "pay.search: SIGNATURE (parameter names) MISMATCH\n\n  DAD name: shop\n  PROCEDURE  : pay.search\n", "Oracle PL/SQL error message"),
+        (500, "text/plain", "/srv/shop/pay.nim(7) pay\nError: unhandled exception: key not found: id [KeyError]\n", "Nim stack trace"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n/srv/pay.zig:12:10: 0x10a4f3 in pay (shop)\n", "Zig stack trace"),
+        // A line without a frame is a message.
+        (500, "text/plain", "Error: unhandled exception: no such order [ValueError]", "Nim error message"),
+        (500, "text/plain", "thread 4821 panic: index out of bounds: index 3, len 3\n", "Zig panic"),
+        (500, "text/plain", "error while executing at wasm backtrace:\n    0:  0x1a2b - shop.wasm!shop::pay\n", "WebAssembly trap"),
+        (500, HTML, "<h1>500 SAP Internal Server Error</h1>x (termination: RABAX_STATE)", "ABAP error message"),
+        (500, HTML, "<body>DFHAC2206 10:15:30 Transaction PAY1 failed with abend AEI0.", "CICS error message"),
+        (404, "text/plain", "RESTEASY003210: Could not find resource for full path: https://www.example.com/none", "Java error message"),
         (500, HTML, "<h2>HTTP ERROR 500 java.lang.IllegalStateException: no cart</h2>", "Java exception"),
         (200, HTML, "<br />\n<b>Notice</b>:  Undefined index: id in <b>/srv/shop/orders.inc</b> on line <b>12</b><br />", "PHP error message"),
         (200, HTML, "<br />\n<b>Warning</b>:  Undefined variable $a in <b>/srv/view.php(44) : eval()'d code</b> on line <b>3</b><br />", "PHP error message"),
@@ -1112,6 +1821,33 @@ pub(super) mod tests {
         (500, HTML, " <font face=\"Arial\" size=2>\n<p>ADODB.Field </font> <font face=\"Arial\" size=2>error '800a0bcd'</font>", "Classic ASP error"),
         (500, JSON, r#"{"code":"ER_X","sqlState":"42S22","sqlMessage":"Unknown column 'x'"}"#, "SQL error message"),
         (200, JSON, r#"{"errors":[{"extensions":{"internal":{"statement":"SELECT 1"}}}]}"#, "SQL error message"),
+        (200, JSON, r#"{"error":"ORA-01722: invalid number"}"#, "SQL error message"),
+        (500, "text/plain", "Code: 60. DB::Exception: Table shop.old does not exist.", "SQL error message"),
+        (500, JSON, r#"{"error":"SQLSTATE[23000]: Integrity constraint violation: 1062"}"#, "SQL error message"),
+        (500, JSON, r#"{"error":"Unknown column 'o.total' in 'field list'"}"#, "SQL error message"),
+        (500, HTML, "<p>Table &#039;shop.old&#039; doesn&#039;t exist</p>", "SQL error message"),
+        (500, JSON, r#"{"error":"relation \"old\" does not exist"}"#, "SQL error message"),
+        (500, JSON, r#"{"error":"column o.total does not exist"}"#, "SQL error message"),
+        (500, "text/plain", "Msg 207, Level 16, State 1, Line 1\nInvalid column name 'total'.", "SQL error message"),
+        (500, "text/plain", "DBD::SQLite::db prepare failed: x", "SQL error message"),
+        (200, JSON, r#"{"code":"42703","file":"parse_relation.c","line":"3716","routine":"errorMissingColumn"}"#, "SQL error message"),
+        (200, JSON, r#"{"code":"ER_NO_SUCH_TABLE","errno":1146}"#, "SQL error message"),
+        (500, JSON, r#"{"error":"Duplicate entry 'x' for key 'users.name'"}"#, "SQL error message"),
+        (500, JSON, r#"{"error":"Access denied for user 'shop'@'192.0.2.7' (using password: YES)"}"#, "SQL error message"),
+        (500, JSON, r#"{"error":"password authentication failed for user \"shop\""}"#, "SQL error message"),
+        (500, JSON, r#"{"error":"a value violates not-null constraint"}"#, "SQL error message"),
+        (400, JSON, r#"{"error":"Syntax error: Unexpected end of script at [1:15]"}"#, "SQL error message"),
+        (400, JSON, r#"{"error":"line 1:8: Column 'totl' cannot be resolved"}"#, "SQL error message"),
+        (400, JSON, r#"{"error":"Field 'id' is required for type with serial name 'com.example.shop.Order'"}"#, "Java class name"),
+        (400, JSON, r#"{"error":"json: cannot unmarshal string into Go struct field Order.quantity of type int"}"#, "Go type name"),
+        (200, JSON, r#"{"error":{"cause":null,"stackTrace":[{"methodName":"pay","className":"com.example.Order"}]}}"#, "Java stack trace"),
+        (400, JSON, r#"{"message":"Cannot construct instance of `com.example.shop.Order`"}"#, "Java class name"),
+        (400, JSON, r#"{"message":"Cannot deserialize value of type `com.example.shop.Color` from String"}"#, "Java class name"),
+        (400, JSON, r#"{"message":"Could not resolve type id 'x' as a subtype of `com.example.shop.Shape`"}"#, "Java class name"),
+        (400, JSON, r#"{"message":"Unrecognized field \"x\" (class com.example.shop.Order), not marked"}"#, "Java class name"),
+        (400, JSON, r#"{"message":"Failed to convert 'x' to required type 'com.example.shop.Color'"}"#, "Java class name"),
+        (400, JSON, r#"{"message":"The JSON value could not be converted to Shop.Models.Color. Path: $.color"}"#, ".NET class name"),
+        (400, JSON, r#"{"message":"Error converting value \"x\" to type 'Shop.Models.Color'. Path 'color'"}"#, ".NET class name"),
     ];
 
     #[test]
@@ -1135,7 +1871,7 @@ pub(super) mod tests {
                 PRINTED.iter().any(|row| print.form.is_match(row.2)),
                 "no test of {} {}",
                 print.title,
-                print.form
+                print.form.as_str()
             );
         }
     }
@@ -1154,6 +1890,13 @@ pub(super) mod tests {
                 "main.go:12 is too long, and so is /srv/main.go:13",
             ),
             (500, "text/plain", "see a/order.rb:12:in `find'"),
+            // An import and a filter that say what the person got wrong.
+            (400, JSON, r#"{"message":"line 1:8: Column 3 is empty"}"#),
+            (400, JSON, r#"{"message":"CSV error: column user.email does not exist"}"#),
+            (400, JSON, r#"{"message":"Syntax error: expected a number at [1:3]"}"#),
+            (400, JSON, r#"{"message":"violates check constraint: must be 1 to 5"}"#),
+            (400, JSON, r#"{"message":"Msg 1, Level 2, State 3"}"#),
+            (400, JSON, r#"{"message":"a.docx could not be converted to Adobe.PDF"}"#),
             (500, "text/plain", "see lib/order.ex:12: a note"),
             (500, "text/plain", "#0 /srv/a/Order.php(12): find()"),
             (
@@ -1178,6 +1921,13 @@ pub(super) mod tests {
                 "Meet at /shop/a.pl line, then at the line 5.",
             ),
             (200, "text/plain", "Execution halted at the border."),
+            // The messages of a database, as its source has them.
+            (
+                200,
+                "text/plain",
+                "eng \"Access denied for user '%-.48s'@'%-.64s'\"\neng \"Duplicate entry '%-.192s' for key %d\"",
+            ),
+            (200, JSON, r#"{"42S22":"Unknown column '%s' in 'field list'"}"#),
             (
                 200,
                 "text/plain",

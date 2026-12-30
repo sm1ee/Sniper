@@ -344,11 +344,11 @@ fn selection_schema(deleting: bool) -> Value {
         );
     }
     properties["host"]["description"] = json!("The whole host, not a part of it: example.com for any of its ports, example.com:8443, or *.example.com for it and its subdomains.");
-    properties.insert("status".into(), unsigned_schema(100, 599));
+    properties.insert("status".into(), unsigned_schema(100, 999));
     properties.insert("status_range".into(), json!({
         "type":"string","minLength":1,"pattern":NONBLANK_PATTERN,
         "x-sniper-semantic":"ordered-status-range",
-        "description":"After trimming Unicode whitespace: a lowercase class 1xx through 5xx, or two parseable u16 integers separated by '-', with 100 <= lower <= upper <= 599. Endpoint whitespace is trimmed. Cannot be combined with status."
+        "description":"After trimming Unicode whitespace: a lowercase class 1xx through 5xx, or two parseable u16 integers separated by '-', with 100 <= lower <= upper <= 999. Endpoint whitespace is trimmed. Cannot be combined with status."
     }));
     properties.insert("since".into(), json!({
         "type":"string","minLength":1,"pattern":NONBLANK_PATTERN,
@@ -447,8 +447,8 @@ fn page_continuation_constraint() -> Value {
 }
 
 /// Mirrors serialized TransactionSummary, including omitted versus null fields.
-/// `browser_request` and `operation` came after this schema was closed, and
-/// saved.v1 omits them.
+/// `browser_request`, `has_jwt`, `operation` and `answer_open` came after this
+/// schema was closed, and saved.v1 omits them.
 pub fn transaction_summary_schema() -> Value {
     let number = unsigned_schema(0, u64::MAX);
     object(
@@ -835,6 +835,8 @@ mod tests {
             json!({"ids":[id()]}),
             json!({"host":"example.com"}),
             json!({"status":200}),
+            json!({"status":999}),
+            json!({"status_range":"600-999"}),
             json!({"status_range":"200-299"}),
             json!({"status_range":"4xx"}),
             json!({"since":"2024-01-01"}),
@@ -858,7 +860,7 @@ mod tests {
             json!({"host":"\u{85}"}),
             json!({"host":null}),
             json!({"query":""}),
-            json!({"status":600}),
+            json!({"status":1000}),
             json!({"status":99}),
             json!({"status":200,"status_range":"2xx"}),
             json!({"status_range":"599-200"}),
@@ -1068,6 +1070,8 @@ mod tests {
             annotation_revision: 0,
             browser_request: false,
             operation: None,
+            answer_open: false,
+            has_jwt: false,
             header_search_text: String::new(),
         };
         for annotated in [false, true] {

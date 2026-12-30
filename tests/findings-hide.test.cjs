@@ -2,7 +2,8 @@
 // writes down. What the server keeps of them is tested in src/api.rs.
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const vm = require("node:vm");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const element = () => ({
   textContent: "", classes: new Set(["hidden"]),
@@ -28,6 +29,7 @@ function fixture(findings) {
     "loadFindings", "fetchFindingsCount", "commitFindingsBadgeCount", "updateFindingsBadge", "isSevereFinding", "groupFindings",
     "findingsOfRow", "hideFindings", "showHiddenFindings", "renderFindings", "getFilteredFindings", "sessionQueryPath", "sessionWritePath",
     "expectedActiveSessionIdForWrite", "requireOkResponse", "handleFindingActionError", "jsonArray",
+    "chosenFindings", "chooseFinding", "markChosenFindings", "showChosenFindingsMenu",
   ], {
     els, state, URLSearchParams, console: { error() {} },
     findingsData: [], findingsBadgeCount: 0, findingsBadgeSevere: false, findingsLoadPromise: null, findingsLoadSessionId: null,
@@ -40,6 +42,8 @@ function fixture(findings) {
     renderFindingsVirtual() {}, writeRows() {}, updateFindingsSelection() {},
     clearFindingDetail() { c.selectedFindingId = null; },
     loadFindingDetail(id) { f.read.push(id); },
+    openReplayStripMenu: (_event, items) => { f.menu = items; },
+    copyFindingsReport: (target) => { f.reported = target.findings; },
     showToast: (message) => f.failed.push(message),
     showActionToast(message, label, action) { f.toasts.push({ message, label, action }); },
     async fetch(url, options) {
@@ -80,6 +84,92 @@ test("Hide takes the finding from the list, the badge and the marks, and reads t
   f.c.selectedFindingId = "c";
   await f.c.hideFindings(["c"]);
   assert.equal(f.c.selectedFindingId, "b");
+});
+
+// Whoever had forty of no meaning here hid each by itself.
+test("Shift takes every row up to this one, Cmd adds or leaves out one, and any other click ends it", async () => {
+  const f = fixture(["a", "b", "c", "d", "e"].map((id) => finding(id)));
+  await f.c.loadFindings();
+  const choose = (id, keys) => { f.c.chooseFinding(id, keys); return [f.c.chosenFindings().join(), f.c.selectedFindingId]; };
+  const shiftKey = true, metaKey = true;
+  assert.deepEqual(choose("b"), ["b", "b"]);
+  assert.deepEqual(choose("d", { shiftKey }), ["b,c,d", "d"]);
+  // From the same row, the other way round.
+  assert.deepEqual(choose("a", { shiftKey }), ["a,b", "a"]);
+  assert.deepEqual(choose("e", { metaKey }), ["a,b,e", "e"]);
+  assert.deepEqual(choose("a", { ctrlKey: true }), ["b,e", "e"], "the one that is read stays");
+  assert.deepEqual(choose("e", { metaKey }), ["b", "b"], "it was read: another of them is");
+  assert.deepEqual(choose("b", { metaKey }), ["b", "b"], "one is always chosen");
+  assert.deepEqual(choose("d", { shiftKey }), ["b,c,d", "d"]);
+  assert.deepEqual(choose("c"), ["c", "c"]);
+  // Another list, a search for one, may have none of them.
+  choose("d", { shiftKey });
+  f.c.selectedFindingId = "a";
+  assert.deepEqual([...f.c.chosenFindings()], ["a"]);
+  f.c.selectedFindingId = "z";
+  assert.deepEqual(choose("c", { shiftKey }), ["c", "c"], "no row to start from");
+});
+
+// Delete hid five, Undo brought them back, and the third Delete hid them again.
+test("a choice of several that is over does not come back with one of its rows", async () => {
+  const f = fixture(["a", "b", "c", "d"].map((id) => finding(id)));
+  await f.c.loadFindings();
+  f.els.findingsBody.querySelectorAll = () => [];
+  f.c.chooseFinding("a");
+  f.c.chooseFinding("b", { shiftKey: true });
+  f.c.markChosenFindings();
+  assert.equal(f.c.chosenFindings().join(), "a,b");
+  f.c.selectedFindingId = "c";
+  f.c.markChosenFindings();
+  f.c.selectedFindingId = "a";
+  assert.equal(f.c.chosenFindings().join(), "a");
+});
+
+// It went on down the list, one request and one toast for each row.
+test("Delete that is held down hides once", () => {
+  const listener = appSource.match(/addEventListener\("keydown", (\(e\) => \{\n    \/\/ Only handle when findings tab[^]*?\n  \})\);/)[1];
+  const hid = [];
+  const press = vm.runInNewContext(`(${listener})`, {
+    state: { activeTool: "proxy", activeProxyTab: "findings" }, selectedFindingId: "a", getActiveModalAction: () => null, isEditableTarget: () => false,
+    chosenFindings: () => ["a", "b"], findingsOfRow: (id) => [id], hideFindings: (ids) => hid.push(ids.join()),
+  });
+  for (const repeat of [false, true, true]) {
+    let kept = 0;
+    press({ key: "Delete", repeat, preventDefault() { kept += 1; } });
+    assert.equal(kept, 1, "nor does the page take it");
+  }
+  assert.deepEqual(hid, ["a,b"]);
+});
+
+test("one more of the same leaves a closed row that is chosen as it is", async () => {
+  const at = (id, title, minute) => ({ ...finding(id, title), found_at: `2026-12-24T07:${minute}:00Z` });
+  const f = fixture([at("a", "Trace", 10), at("b", "Header", 10), at("c", "Cookie", 10)]);
+  await f.c.loadFindings();
+  f.c.chooseFinding("a");
+  f.c.chooseFinding("b", { shiftKey: true });
+  f.shown = [...f.shown, at("d", "Trace", 20), at("e", "Header", 20), at("f", "Cookie", 20)];
+  await f.c.loadFindings();
+  assert.equal(f.rows(), "a,b,f");
+  assert.equal(f.c.chosenFindings().flatMap(f.c.findingsOfRow).join(), "a,d,b,e");
+});
+
+test("the menu of several hides them all in one step, or copies one report of them", async () => {
+  const f = fixture(["a", "b", "c", "d"].map((id) => finding(id)));
+  await f.c.loadFindings();
+  f.c.chooseFinding("b");
+  f.c.chooseFinding("c", { shiftKey: true });
+  f.c.showChosenFindingsMenu({}, f.c.chosenFindings().flatMap(f.c.findingsOfRow));
+  assert.deepEqual([...f.menu].map(([label]) => label), ["Copy report of 2 findings", "Hide 2 findings"]);
+  f.menu[0][1]();
+  assert.deepEqual([...f.reported], ["b", "c"]);
+  await f.menu[1][1]();
+  assert.deepEqual([f.rows(), f.posts.length, f.c.selectedFindingId], ["a,d", 1, "d"]);
+  assert.deepEqual(f.toasts.map(({ message }) => message), ["2 findings hidden"]);
+  await f.toasts[0].action();
+  assert.equal(f.rows(), "a,b,c,d");
+  f.state._hiddenFindings = [];
+  f.c.showChosenFindingsMenu({}, ["a", "b"]);
+  assert.equal(f.menu[1][0], "Show 2 findings again");
 });
 
 // Another window had it hidden, and this list is read again a moment later.
@@ -165,14 +255,17 @@ test("Undo goes to the session it was hidden in, and leaves the list on screen a
 test("Add finding… sends what was written, once, and stays open when it was refused", async () => {
   const control = (value = "") => ({ value, focused: 0, focus() { this.focused += 1; } });
   const elements = { title: control(), severity: control("medium"), note: control(" No owner check. ") };
+  elements.title.addEventListener = (kind, run) => { elements.title[kind] = run; };
+  const about = {};
   const button = { classList: { add() {}, remove() {} } }, cancel = { addEventListener() {} };
   const form = { elements, querySelector: () => button, addEventListener(_name, run) { this.submit = () => run({ preventDefault() {} }); } };
-  const backdrop = { querySelector: (what) => (what === "form" ? form : cancel) };
+  const backdrop = { querySelector: (what) => ({ form, ".at-once-what": about })[what] || cancel };
   const f = { sent: [], told: [], failed: [], closed: 0, refuse: "Findings already has this one for this endpoint, shown or hidden." };
   const c = loadFunctions(["askForFinding", "withButtonProgress", "requireOkResponse", "readApiErrorMessage", "handleFindingActionError", "severityLabel"], {
     BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, console: { error() {} },
     SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
     document: { createElement: () => backdrop }, currentSessionId: () => "session-a",
+    getHistoryItem: (id) => (id === "record" ? { method: "GET", path: "/orders/7?view=full" } : null),
     openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
     showToast: (message, kind) => (kind === "error" ? f.failed : f.told).push(message),
     async fetch(url, options) {
@@ -182,9 +275,13 @@ test("Add finding… sends what was written, once, and stays open when it was re
   });
   c.askForFinding("record");
   assert.equal(elements.title.focused, 1);
+  // The list behind the window is out of focus, and Add did nothing without a title.
+  assert.deepEqual([about.textContent, button.disabled], ["GET /orders/7", true]);
   await f.apply();
   assert.deepEqual([f.sent.length, elements.title.focused], [0, 2]);
   elements.title.value = " Any order can be read ";
+  elements.title.input();
+  assert.equal(button.disabled, false);
   await Promise.all([f.apply(), form.submit()]);
   assert.deepEqual([f.sent.length, f.failed, f.closed], [1, [f.refuse], 0]);
   f.refuse = "";

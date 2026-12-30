@@ -201,3 +201,24 @@ test('refreshing a template after its On change does not cancel the pending star
   assert.match(f.get('ResultsTitle').textContent, /just-started/);
   f.controller.dispose();
 });
+
+test('a scan opens by keys, and its buttons keep the focus while the cards are drawn anew', async () => {
+  const f = await fixture();
+  const show = async (status) => { f.jobs.set('session-a', [scan('one', 'session-a', status)]); await f.controller.syncSession(); await settle(); return f.get('ScanJobs').children[0].children[0].children; };
+  // The cards that a refresh takes away are no longer in the page.
+  const redraw = async (status) => { f.doc.activeElement.isConnected = false; return show(status); };
+  let [name] = await show('running');
+  assert.deepEqual([name.tag, name.type, name.textContent], ['button', 'button', 'https://one.example.com']);
+  name.focus();
+  let header = await redraw('running');
+  assert.notEqual(header[0], name);
+  assert.equal(f.doc.activeElement, header[0]);
+  header[2].focus();
+  header = await redraw('running');
+  assert.equal(f.doc.activeElement, header[2]);
+  assert.equal(header[2].textContent, 'Stop');
+  // It has no Stop once it ended.
+  header = await redraw('completed');
+  assert.equal(f.doc.activeElement, header[0]);
+  f.controller.dispose();
+});

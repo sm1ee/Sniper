@@ -228,7 +228,8 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
             };
         }
         return Err(
-            "This is no HAR file, API definition, GraphQL schema or Postman collection.".into(),
+            "This is no HAR file, Burp XML, API definition, GraphQL schema or Postman collection."
+                .into(),
         );
     };
     if requests.size > MAX_ROW_BYTES {
@@ -243,6 +244,15 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
     // Rows are numbered as they come in.
     requests.records.sort_by_key(|record| record.started_at);
     Ok(File::Requests(requests))
+}
+
+/// The requests of a file, for the test of what writes one.
+#[cfg(test)]
+pub(crate) fn requests_in(file: &[u8]) -> Vec<TransactionRecord> {
+    match read(file, 1 << 20, None) {
+        Ok(File::Requests(all)) if all.unread == 0 => all.records,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn none_of(unread: usize, what: &str) -> String {
@@ -548,11 +558,11 @@ mod tests {
             ),
             (
                 "{\"a\":1}",
-                "This is no HAR file, API definition, GraphQL schema or Postman collection.",
+                "This is no HAR file, Burp XML, API definition, GraphQL schema or Postman collection.",
             ),
             (
                 "Some notes.",
-                "This is no HAR file, API definition, GraphQL schema or Postman collection.",
+                "This is no HAR file, Burp XML, API definition, GraphQL schema or Postman collection.",
             ),
             ("\u{1}\0", "This file is neither XML, JSON nor YAML: "),
             (

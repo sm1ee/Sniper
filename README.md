@@ -132,15 +132,15 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 |---|---|
 | **Proxy** | HTTP forwarding, HTTPS MITM, gRPC calls, upstream HTTP/SOCKS5 proxy chain with login, persistent root CA, `https://sniper` certificate page. **Connect elsewhere** sends a host to another server and leaves its name in the request and in TLS |
 | **Browsers** | One click opens a browser wired to the proxy and CA, which an AI agent can also drive |
-| **Capture** | HTTP history, WebSocket sessions, intercept queue, Replace rules, HTML and image responses rendered in a sandbox. **hosts not read** lists the hosts whose HTTPS Sniper could not read, and why. **Import…** brings in a HAR file or requests saved from Burp |
+| **Capture** | HTTP history, WebSocket sessions whose frames you can search, intercept queue, Replace rules, HTML and image responses rendered in a sandbox. **hosts not read** lists the hosts whose HTTPS Sniper could not read, and why. **Import…** brings in a HAR file or requests saved from Burp, and **Save as HAR** writes one, with the sign-ins that Sniper knows hidden |
 | **TCP** | Relays for non-HTTP protocols: TCP or UDP listeners to a target, with TLS decryption and other devices if you allow them, plus CONNECT tunnels that carry no HTTP, decrypted where they are in TLS. Each connection reads as a conversation in Hex or Text, split into messages and searchable; Intercept holds, edits, forwards or drops reads, and Replay resends them ([guide](docs/guides/tcp-relay.md)) |
-| **Findings** | Passive checks for sensitive data, source code and files that a server gives out, errors and debug pages of each language, CORS, missing headers, JWT issues, and the management endpoints and backend addresses the Service Map names. One entry per issue per site, host, endpoint or value, and those of one issue on one host are one row that opens; **Rescan** re-checks captured traffic. **Check inputs…** in the menu of a request sends harmless signs in each of its values and lists the values that the server stumbles over. **Guess parameters…** tries about 1,450 names, or 104 headers, on a GET and lists those that change its answer. **Copy report** writes a finding up with its request, without what signs in |
+| **Findings** | Passive checks for sensitive data, source code and files that a server gives out, errors and debug pages of each language, CORS, missing headers, JWT issues, and the management endpoints and backend addresses the Service Map names. One entry per issue per site, host, endpoint or value, and those of one issue on one host are one row that opens; **Rescan** re-checks captured traffic. **Check inputs…** in the menu of a request sends harmless signs in each of its values and lists the values that the server stumbles over, also one that opens a file, redirects to another site, writes a header or is read as a database operator. **Guess parameters…** tries about 1,450 names, or 104 headers, on a GET and lists those that change its answer. **Add finding…** writes down one of your own. **Copy report** writes a finding up with its request, without what signs in |
 | **Scan ▸ Recon** | Endpoint discovery per session from a scoped crawler, urlscan and Wayback, with consent per external service and optional limits |
 | **Scan ▸ Active scan** | Nuclei community templates: turned-on templates check captured in-scope traffic without sending anything; a manual scan sends the ones you pick to targets you name |
-| **Scan ▸ Access** | **Check access…** in the menu of a request sends it, or one request for each endpoint in the list, as your other accounts and signed out, and says who gets the same data. Only GET, HEAD and GraphQL queries go out. **Through a cache** also asks whether a cache gives your page to anybody. **Try ways around…** on a 401 or 403 writes the address in up to 24 other ways and lists only those that get past it |
+| **Scan ▸ Access** | **Check access…** in the menu of a request sends it, or one request for each endpoint in the list, as your other accounts and signed out, and says who gets the same data. Only GET, HEAD and GraphQL queries go out. **Through a cache** also asks whether a cache gives your page to anybody. **Try ways around…** on a 401 or 403 writes the address in up to 24 other ways and lists only those that get past it. **Try as another site…** tells whether a page of another site can read an answer with your cookies. **Check token…** tells whether the server takes a JWT that nobody signed |
 | **Sign-ins** | **Save sign-in…** keeps the cookies and sign-in headers of a request under a name. Replay, Check access, `sniper-cli` and the agent use an account by that name |
 | **Known vulnerabilities** | Advisories for detected front-end library versions, from retire.js, CISA KEV and FIRST EPSS files fetched once a day and matched locally: Info findings and Service Map badges, leads to confirm |
-| **Replay** | Edit and resend any captured request, override host and port, render the response. Over HTTP/1.x every byte goes out as you wrote it. **Changes** marks what differs from the response before. Related tabs go in groups that fold. **Send at once…**, in the menu beside Send, sends a request up to 50 times so that all arrive at the same moment, or each tab of a group once. **Check change…** there sends a write once as another account, and says whether its owner is given something else after it. **Fields** reads Protobuf (without a schema), MessagePack, CBOR, gRPC and gRPC-Web bodies and edits Protobuf, MessagePack and CBOR request fields. **GraphQL** shows the query of a request with its line breaks, and the variables, and writes an edit back. A body that is not text, such as a file upload, is edited one character per byte, as in Burp's Raw view, and bytes left alone are sent unchanged. Text in a charset that its type names, such as EUC-KR, is edited as text and sent in that charset. **Import cURL** reads `-F` forms |
+| **Replay** | Edit and resend any captured request, override host and port, render the response. Over HTTP/1.x every byte goes out as you wrote it. **Changes** marks what differs from the response before. Related tabs go in groups that fold. **Send at once…**, in the menu beside Send, sends a request up to 50 times so that all arrive at the same moment, or each tab of a group once, and says what a page shows before and after them. **Check change…** there sends a write once as another account or as another site, and says whether its owner is given something else after it. **Also send** in it adds a field that the page shows, such as `role`, and says whether the server took it. **Fields** reads Protobuf (without a schema), MessagePack, CBOR, gRPC and gRPC-Web bodies and edits Protobuf, MessagePack and CBOR request fields. **GraphQL** shows the query of a request with its line breaks, and the variables, and writes an edit back. A body that is not text, such as a file upload, is edited one character per byte, as in Burp's Raw view, and bytes left alone are sent unchanged. Text in a charset that its type names, such as EUC-KR, is edited as text and sent in that charset. **Import cURL** reads `-F` forms |
 | **Fuzzer** | Payload lists sent at marked positions (Sniper, Battering ram, or Pitchfork with a list for each position), also inside a binary body such as a file upload, in the background with progress, Stop, a delay between requests and a stop on matching responses. Sort the results by Odd to see first those that answered unlike the others, or select a value in one response and show it for each result in a column |
 | **Tools** | Decode, encode, hash, read and sign JWTs, data transformations |
 | **Sessions** | Separate workspaces, each with its own records, scope and state, listed beside every tool: one click shows a session, and its row shows where it receives from, held requests and running or finished jobs. A session can capture through a proxy port of its own while the others capture too, with its own browser and TCP listeners. The list groups, pins and sorts sessions, and you choose what a row shows under the name: domains, last capture, created, requests |
@@ -159,14 +159,14 @@ to open.
 
 ## Screenshots
 
-All captured from Sniper v0.5.2 with synthetic example.com traffic.
+All captured from Sniper v0.5.3 with synthetic example.com traffic.
 
 ### Session
 
 A session's size, requests, findings, scope, pins, rules and scans on one page, with a table of every session on the tab beside it. The gear above the session list opens this screen.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-session.jpg" width="800" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, marked requests, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port" />
+  <img src="docs/assets/sniper-v0.5.3-session.jpg" width="800" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, marked requests, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port" />
 </p>
 
 ### Replay
@@ -174,7 +174,7 @@ A session's size, requests, findings, scope, pins, rules and scans on one page, 
 Edit a captured request, send it again and read the answer beside it. **Changes** marks what differs from the answer before.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-replay.jpg" width="800" alt="Replay with two tabs in a group named Orders and a tab that the agent opened: a POST /v1/cart request with another coupon on the left, and on the right its 201 JSON response with the two values that changed marked" />
+  <img src="docs/assets/sniper-v0.5.3-replay.jpg" width="800" alt="Replay with two tabs in a group named Orders and a tab that the agent opened: a POST /v1/cart request with another coupon on the left, and on the right its 201 JSON response with the two values that changed marked" />
 </p>
 
 ### Scan ▸ Active scan
@@ -182,7 +182,7 @@ Edit a captured request, send it again and read the answer beside it. **Changes*
 Run Nuclei templates against targets you name; a match opens with the exchange that proved it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-scan.jpg" width="800" alt="Scan, Active scan: a finished manual scan of admin.example.com with eight templates and four matches, and the matched /actuator/env request and response" />
+  <img src="docs/assets/sniper-v0.5.3-scan.jpg" width="800" alt="Scan, Active scan: a finished manual scan of admin.example.com with eight templates and four matches, and the matched /actuator/env request and response" />
 </p>
 
 ### Scan ▸ Access
@@ -190,7 +190,7 @@ Run Nuclei templates against targets you name; a match opens with the exchange t
 Send requests as your other accounts and signed out, and see who gets the same data.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-access.jpg" width="800" alt="Scan, Access: nine endpoints of Alice checked as Bob and signed out. Bob gets the same data for an order of Alice and its invoice, and both responses are open side by side" />
+  <img src="docs/assets/sniper-v0.5.3-access.jpg" width="800" alt="Scan, Access: nine endpoints of Alice checked as Bob and signed out. Bob gets the same data for an order of Alice and its invoice, and both responses are open side by side" />
 </p>
 
 ### Intercept
@@ -198,7 +198,7 @@ Send requests as your other accounts and signed out, and see who gets the same d
 Hold a request on its way out, edit it, then forward or drop it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-intercept.jpg" width="800" alt="Intercept holding three requests: POST /v1/cart is open with its headers and JSON body for editing, and Drop and Forward buttons" />
+  <img src="docs/assets/sniper-v0.5.3-intercept.jpg" width="800" alt="Intercept holding three requests: POST /v1/cart is open with its headers and JSON body for editing, and Drop and Forward buttons" />
 </p>
 
 ### Fuzzer
@@ -208,7 +208,7 @@ The [Fuzzer quick start (한국어)](docs/guides/fuzzer-assisted-workflow.ko.md)
 shows what to paste, how to mark a value and how to preview before sending.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-fuzzer.jpg" width="800" alt="The Fuzzer with a marked order number and its results sorted by Odd: an answer longer than the others first, then the 404s, with the customer of each order in a column" />
+  <img src="docs/assets/sniper-v0.5.3-fuzzer.jpg" width="800" alt="The Fuzzer with a marked order number and its results sorted by Odd: an answer longer than the others first, then the 404s, with the customer of each order in a column" />
 </p>
 
 ### Findings
@@ -218,7 +218,7 @@ of the agent can be sent again: **Retest** says whether it is still there
 ([how](docs/integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-findings.jpg" width="800" alt="Findings with the worst first: an issue found at three places is one row marked ×3, and a finding of the agent is open with “Reproduced 3 of 3” and the matched words highlighted in its response" />
+  <img src="docs/assets/sniper-v0.5.3-findings.jpg" width="800" alt="Findings with the worst first: an issue found at three places is one row marked ×3, and a finding of the agent is open with “Reproduced 3 of 3” and the matched words highlighted in its response" />
 </p>
 
 ### Map ▸ Flow
@@ -226,7 +226,7 @@ of the agent can be sent again: **Retest** says whether it is still there
 One origin's requests in time order, page load by page load.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-flow.jpg" width="800" alt="Map, Flow: the client, www.example.com, api.example.com, auth.example.org and static.example.net as lanes, with each page load's requests and redirects drawn in time order" />
+  <img src="docs/assets/sniper-v0.5.3-flow.jpg" width="800" alt="Map, Flow: the client, www.example.com, api.example.com, auth.example.org and static.example.net as lanes, with each page load's requests and redirects drawn in time order" />
 </p>
 
 ### Tools
@@ -234,7 +234,7 @@ One origin's requests in time order, page load by page load.
 A pasted JWT opens the JWT tool: header and claims decoded, the token signed with a key you enter, <code>alg: none</code> variants ready.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.2-tools.jpg" width="800" alt="Tools with a JWT pasted in: the decoded header and claims, the token signed with the key entered below, and alg none variants" />
+  <img src="docs/assets/sniper-v0.5.3-tools.jpg" width="800" alt="Tools with a JWT pasted in: the decoded header and claims, the token signed with the key entered below, and alg none variants" />
 </p>
 
 ## CLI and AI agents

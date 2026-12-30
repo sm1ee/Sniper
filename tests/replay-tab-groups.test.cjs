@@ -328,7 +328,10 @@ test("a tab's menu moves it, or all the selected, to a group, a new one or none"
   assert.deepEqual(opened.items, ["Move to admin", "Move to login", "New group…", "Remove from group", "Close 2 tabs", "Close others"]);
   assert.equal(opened.pick("New group…"), true, "the menu stays for the name");
   m.input.value = "  sign   up ";
-  m.input.handlers.keydown({ key: "Enter", stopPropagation() {} });
+  // Or the editor, which has the focus by then, gets a line break.
+  let isPrevented = false;
+  m.input.handlers.keydown({ key: "Enter", stopPropagation() {}, preventDefault() { isPrevented = true; } });
+  assert.ok(isPrevented);
   assert.deepEqual(plain(m.calls.find(([name]) => name === "move")), ["move", ["b", "a"], "sign up"]);
 });
 
@@ -373,7 +376,7 @@ test("no name, a composing Enter and Escape make no group", () => {
   const m = menu((context, event) => context.showReplayTabMenu(event, "a"));
   m.open({ replayTabs: [{ id: "a" }] }).pick("New group…");
   m.input.value = "   ";
-  m.input.handlers.keydown({ key: "Enter", stopPropagation() {} });
+  m.input.handlers.keydown({ key: "Enter", stopPropagation() {}, preventDefault() {} });
   m.input.value = "로그인";
   m.input.handlers.keydown({ key: "Enter", isComposing: true, stopPropagation() {} });
   m.input.handlers.keydown({ key: "Escape", stopPropagation() {} });
@@ -387,7 +390,7 @@ test("a group's menu renames it, ends it or closes its tabs", () => {
   opened.pick("Rename group");
   assert.match(opened.element.innerHTML, /value="login"/);
   m.input.value = "sign up";
-  m.input.handlers.keydown({ key: "Enter", stopPropagation() {} });
+  m.input.handlers.keydown({ key: "Enter", stopPropagation() {}, preventDefault() {} });
   opened.pick("Ungroup");
   opened.pick("Close group");
   assert.deepEqual(plain(m.calls.filter(([name]) => name !== "closed")), [["rename", "login", "sign up"], ["rename", "login", ""], ["close", "login"]]);

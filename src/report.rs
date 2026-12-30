@@ -15,7 +15,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    agent::hidden::{from_its_key, CUT},
+    access::inputs::{self, Secret},
+    agent::hidden::{from_its_key, Unseen, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
     model::{BodyEncoding, MessageRecord, TransactionRecord},
     scanner::{self, ScannerFinding},
@@ -24,14 +25,25 @@ use crate::{
     store::host_without_default_port,
 };
 
+/// Bytes of a body at most that is looked through for a file with whole ones.
+pub(crate) const TO_CLEAN: usize = 5_000_000;
 /// How many findings one report has.
 const MOST: usize = 100;
 /// The lines of a response around what shows the bug.
 const LINES: usize = 30;
+/// Those on either side of it, where a rule found it by itself.
+const BESIDE: usize = 2;
+/// Stands for lines that are left out.
+const CUT_OUT: &str = "[...]";
+/// Stands for a body that can have more secrets than anybody finds.
+const LEFT_OUT: &str = "[The body is left out: it can have passwords.]";
 /// Bytes of a line. A page can be one line.
 const LINE: usize = 400;
 /// Bytes of a request's body, and of a response's on either side of the bug.
 const BODY: usize = 16 * 1024;
+/// Bytes of a value at least that is hidden in the words of a finding too: a PIN or a year
+/// can be another number there.
+const A_VALUE: usize = 8;
 
 #[derive(Deserialize)]
 pub struct ReportQuery {
@@ -78,91 +90,322 @@ async fn markdown(
 ) -> String {
     // Zeros stand for what is hidden until the end. The first `head` bytes are
     // headers.
-    let hide = |text: String, head: usize| async move {
+    let mut titles = vec![finding.title.clone()];
+    let hide = async |text: String, head: usize, titles: &[String]| {
         let text = text.replace('\0', " ");
-        let shown = state.unseen_in(session, &text).await.blank(&text, head);
-        let mut shown = shown.into_bytes();
-        for secret in scanner::secrets_in(&text, &finding.title) {
-            shown[secret].fill(0);
+        let unseen = state.unseen_in(session, &text).await;
+        blanked(&text, head, titles, &unseen)
+    };
+    // A password that its page or its place tells, and no name.
+    let secrets = match &record {
+        Some(it) => {
+            let fields = inputs::password_fields(session, it).await;
+            inputs::secrets_to_hide(it, &fields)
         }
-        String::from_utf8(shown).expect("whole letters")
+        None => Vec::new(),
     };
     let title: Vec<_> = finding.title.split_whitespace().collect();
-    let title = without_tags(&hide(title.join(" "), 0).await);
-    let path = hide(finding.path.clone(), 0).await;
+    let mut title = hide(title.join(" "), 0, &titles).await;
+    let mut detail = hide(finding.detail.clone(), 0, &titles).await;
+    let path = hide(inputs::without(&finding.path, &secrets), 0, &titles).await;
     let host = host_without_default_port(&finding.host, &finding.scheme);
-    let mut head = format!(
-        "# {title}\n\nSeverity: {:?} · Host: {host} · Path: {}\n",
+    let mut place_of_it = format!(
+        "Severity: {:?} · Host: {host} · Path: {}\n",
         finding.severity,
         code(&cut_line(&path, 0)),
     );
     if !finding.also_at.is_empty() {
-        let also = hide(finding.also_at.join("\n"), 0).await;
+        let also = hide(finding.also_at.join("\n"), 0, &titles).await;
         let also: Vec<_> = also.lines().map(|at| code(&cut_line(at, 0))).collect();
-        head += &format!("\nAlso at: {}\n", also.join(", "));
+        place_of_it += &format!("\nAlso at: {}\n", also.join(", "));
     }
-    let [summary, impact, fix] = parts(&hide(finding.detail.clone(), 0).await);
-    head += &section("Summary", &summary);
 
-    let mut rest = String::new();
+    let (mut steps, mut rest) = (String::new(), String::new());
+    // What is hidden in the request and in its answer.
+    let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
     if let Some(mut record) = record {
-        // What the site answered, not what a rule made of it.
-        let was = record.original_response.take();
-        let is_changed = was.is_some();
-        if is_changed {
-            record.response = was;
-            record.status = record.original_status.or(record.status);
-        }
-        if scanner::response_is_snipers_own(&record) {
-            record.response = None;
-        }
+        let is_changed = as_the_site_answered(&mut record);
+        // What one finding of an answer hides, the report of each other does.
+        let also = scanner::scan_for_report(&record);
+        titles.extend(also.iter().map(|it| it.title.clone()));
+        titles.sort();
+        titles.dedup();
+        let size = record.response.as_ref().map_or(0, |it| it.body_size);
         let response = record.response.as_mut();
         // Whether the line of the finding is still that line. `&` reads both.
         let is_as_scanned =
             !read_body(&mut record.request) & !response.is_some_and(read_body) & !is_changed;
 
+        inputs::hide(&mut record, &secrets);
         let (mut text, start) = message(&record, true).unwrap_or_default();
         keep_around(&mut text, start, start);
-        let request = hide(text, start).await;
+        let request = hide(text.clone(), start, &titles).await;
+        hidden.extend(zeroed(&text, &request));
         let host = host_without_default_port(&record.host, &record.scheme);
-        head += &format!(
+        steps = format!(
             "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`:\n\n{}",
             record.scheme,
             fenced(&request),
         );
         if let Some((mut text, start)) = message(&record, false) {
-            let location = finding.location.clone().filter(|_| is_as_scanned);
-            let location = location
+            // Where the rule itself saw it.
+            let mut same = also.iter().filter(|it| {
+                is_as_scanned && it.title == finding.title && it.evidence == finding.evidence
+            });
+            let known = same.find_map(|it| it.location.clone());
+            let known = known.filter(|location| location.side == "response");
+            let location = (known.clone())
+                .or_else(|| finding.location.clone().filter(|_| is_as_scanned))
                 .or_else(|| scanner::infer_finding_location(&record, finding))
                 .filter(|location| location.side == "response");
             let line = location.as_ref().and_then(|location| location.line);
-            let at = place(&text, line.unwrap_or(1), finding);
-            let at = keep_around(&mut text, start, at);
-            // Of the file alone: a summary with the word "password" says none.
+            let mut shows = if location.is_some() { " shows it" } else { "" }.to_string();
+            // Nobody finds each secret of a file, so its report has no line of it.
+            let is_left_out = start < text.len()
+                && (scanner::can_have_passwords(finding)
+                    || also.iter().any(scanner::is_of_all_of_an_answer));
+            let was_at = place(&text, line.unwrap_or(1), finding);
+            // Of all of a body: its first line can say what a table has.
+            let secrets = scanner::named(&text[start..]);
+            hidden.extend(
+                secrets
+                    .iter()
+                    .map(|it| text[start..][it.clone()].to_string()),
+            );
+            let at = keep_around(&mut text, start, was_at);
+            let [from, to] = [text[start..].starts_with(CUT), text.ends_with(CUT)].map(|is_cut| {
+                if is_cut {
+                    CUT.len_utf8()
+                } else {
+                    0
+                }
+            });
+            let kept = start + from..text.len() - to;
             // As it was, or `hide` takes away the name that a value has.
-            let secrets = scanner::secrets_of_a_file(&text[start..], &finding.title);
-            let mut shown = hide(text, start).await.into_bytes();
+            let mut shown = hide(text.clone(), start, &titles).await.into_bytes();
             for secret in secrets {
-                shown[start..][secret].fill(0);
+                let place = |it: usize| (start + it + at).saturating_sub(was_at);
+                let from = place(secret.start).max(kept.start);
+                let to = place(secret.end).min(kept.end);
+                if from < to {
+                    shown[from..to].fill(0);
+                }
             }
             let shown = String::from_utf8(shown).expect("whole letters");
-            rest += &format!(
-                "\n2. The response{}:\n\n{}",
-                if location.is_some() { " shows it" } else { "" },
-                fenced(&around(&shown, at)),
-            );
+            hidden.extend(zeroed(&text, &shown));
+            let shown = if is_left_out {
+                let above = text[..start].matches('\n').count();
+                // Nothing else leads to it, so none that was only looked for.
+                let line = known.and_then(|location| location.line);
+                if let Some(line) = line.filter(|line| *line > above) {
+                    shows += &format!(" in line {} of its body", line - above);
+                }
+                shows += &format!(" ({size} bytes)");
+                format!("{}\n\n{LEFT_OUT}", beside(&shown[..start], start, 0))
+            } else if finding.outlives_rescan() {
+                around(&shown, at)
+            } else {
+                beside(&shown, start, at)
+            };
+            rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
         }
     }
     if let Some(last) = finding.check.as_ref().and_then(|check| check.last.as_ref()) {
         let at = last.at.format("%Y-%m-%d %H:%M");
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }
+    // Who writes a finding names the token that they have read.
+    for value in long_first(hidden) {
+        title = title.replace(&value, "\0");
+        detail = detail.replace(&value, "\0");
+    }
+    let [summary, impact, fix] = parts(&detail);
+    let mut head = format!("# {}\n\n{place_of_it}", without_tags(&title));
+    head += &section("Summary", &summary);
+    head += &steps;
     rest += &section("Impact", &impact);
     rest += &section("Fix", &fix);
-    if [&head, &rest].iter().any(|text| text.contains('\0')) {
-        head += "\nValues that sign in are replaced with `[hidden]`.\n";
+    let is_hidden = |text: &&String| text.contains('\0') || text.contains("[hidden]");
+    if [&head, &rest].iter().any(is_hidden) {
+        head += "\nValues whose name says that they sign in are replaced with `[hidden]`.\n";
     }
     printable(&(head + &rest))
+}
+
+/// Leaves in a row what the site answered, not what a rule or Intercept made of
+/// it, and says whether that was another answer.
+pub(crate) fn as_the_site_answered(record: &mut TransactionRecord) -> bool {
+    let was = record.original_response.take();
+    let is_changed = was.is_some();
+    if is_changed {
+        record.response = was;
+        record.status = record.original_status.or(record.status);
+    }
+    if scanner::response_is_snipers_own(record) {
+        record.response = None;
+    }
+    is_changed
+}
+
+/// A text with zeros for what is hidden in it. Its first `head` bytes are headers.
+fn blanked(text: &str, head: usize, titles: &[String], unseen: &Unseen) -> String {
+    let mut shown = unseen.blank(text, head).into_bytes();
+    for secret in titles.iter().flat_map(|it| scanner::secrets_in(text, it)) {
+        shown[secret].fill(0);
+    }
+    String::from_utf8(shown).expect("whole letters")
+}
+
+/// Hides in a whole row what its report hides, for a file that goes to other
+/// people. `unseen` has all that signs in to its session. Says why the body of
+/// the request, and that of the answer, is left out.
+pub(crate) fn clean(
+    record: &mut TransactionRecord,
+    secrets: &[Secret],
+    unseen: &Unseen,
+) -> [Option<&'static str>; 2] {
+    let mut why = [None; 2];
+    let mut as_they_were = [const { None }; 2];
+    let messages = [Some(&mut record.request), record.response.as_mut()];
+    for (side, message) in messages.into_iter().enumerate() {
+        let Some(message) = message else { continue };
+        let is_seen = message.text().is_some_and(|it| !it.contains('\0'));
+        let body = &mut message.body_preview;
+        if body.is_empty() {
+            continue;
+        }
+        if body.len() > TO_CLEAN {
+            why[side] = Some("it is too large to look for sign-ins in it");
+        } else if !is_seen && !is_media_without(message, unseen) {
+            why[side] = Some("nobody can look for sign-ins in it");
+        } else {
+            as_they_were[side] =
+                Some((message.body_preview.clone(), message.body_encoding.clone()));
+        }
+        if why[side].is_some() || !is_seen {
+            message.body_preview.clear();
+            message.body_encoding = BodyEncoding::Utf8;
+        }
+    }
+    let also = scanner::scan_for_report(record);
+    let mut titles: Vec<_> = also.iter().map(|it| it.title.clone()).collect();
+    titles.sort();
+    titles.dedup();
+    read_body(&mut record.request);
+    if let Some(response) = &mut record.response {
+        read_body(response);
+        if !response.body_preview.is_empty() && also.iter().any(scanner::is_of_all_of_an_answer) {
+            why[1] = Some("it can have passwords");
+            response.body_preview.clear();
+        }
+    }
+    let read = |record: &TransactionRecord| {
+        let answer = record.response.as_ref();
+        [&record.request, answer.unwrap_or(&record.request)].map(|it| it.body_preview.clone())
+    };
+    let was = read(record);
+    inputs::hide(record, secrets);
+    let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
+    for (side, is_request) in [(0, true), (1, false)] {
+        let Some((text, start)) = message(record, is_request) else {
+            continue;
+        };
+        let text = text.replace('\0', " ");
+        let mut shown = blanked(&text, start, &titles, &unseen.within(&text)).into_bytes();
+        if !is_request {
+            for secret in scanner::named(&text[start..]) {
+                shown[start..][secret].fill(0);
+            }
+        }
+        let shown = String::from_utf8(shown).expect("whole letters");
+        hidden.extend(zeroed(&text, &shown));
+        if is_request && !record.path.is_empty() {
+            let at = record.method.len() + 1;
+            record.path = marked(&shown[at..at + record.path.len()]);
+        }
+        let message = match is_request {
+            true => &mut record.request,
+            false => record.response.as_mut().expect("it has a text"),
+        };
+        // From the last one up, as the text can begin with a `Host` that the row lacks.
+        let mut end = if start < text.len() { start - 2 } else { start };
+        for header in message.headers.iter_mut().rev() {
+            let from = end - header.value.len();
+            end = from - ": ".len() - header.name.len() - 1;
+            header.value = marked(&shown[from..from + header.value.len()]);
+        }
+        let mut body = &shown[start..];
+        let mut read = &*was[side];
+        if message.preview_truncated {
+            body = body.strip_suffix(CUT).unwrap_or(body);
+            read = read.strip_suffix(CUT).unwrap_or(read);
+        }
+        message.body_preview = marked(body);
+        // Byte for byte, whatever its charset is.
+        if let Some((preview, encoding)) = as_they_were[side].take().filter(|_| body == read) {
+            (message.body_preview, message.body_encoding) = (preview, encoding);
+        }
+        if why[side].is_some() {
+            message.body_preview.clear();
+        }
+    }
+    if let Some(note) = &mut record.user_note {
+        *note = blanked(note, 0, &titles, &unseen.within(note));
+        for value in long_first(hidden) {
+            *note = note.replace(&value, "\0");
+        }
+        *note = marked(note);
+    }
+    why
+}
+
+/// Whether a body is a picture, a sound or a font, and no value that signs in
+/// stands in it.
+fn is_media_without(message: &MessageRecord, unseen: &Unseen) -> bool {
+    let kind = message.content_type.as_deref().unwrap_or_default();
+    let kind = kind.trim_start().to_ascii_lowercase();
+    let is_media = ["image/", "audio/", "video/", "font/"];
+    is_media.iter().any(|it| kind.starts_with(it)) && !message.is_still_compressed() && {
+        let bytes = message.body_bytes();
+        let text: String = bytes.iter().map(|it| char::from(*it)).collect();
+        unseen.within(&text).0.is_empty()
+    }
+}
+
+/// What a report takes out of the words of a finding too. A longer value comes
+/// first, or the end of it stays.
+fn long_first(mut hidden: Vec<String>) -> Vec<String> {
+    hidden.retain(|it| it.len() >= A_VALUE);
+    hidden.sort_unstable_by_key(|it| std::cmp::Reverse(it.len()));
+    hidden
+}
+
+/// Says where something is hidden.
+fn marked(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    let mut last = ' ';
+    for letter in text.chars() {
+        match letter {
+            '\0' if last == '\0' => {}
+            '\0' => shown += "[hidden]",
+            letter => shown.push(letter),
+        }
+        last = letter;
+    }
+    shown
+}
+
+/// The parts of a text that are zeros in what is shown of it.
+fn zeroed(text: &str, shown: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for part in shown.as_bytes().chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+        if part[0] == 0 {
+            parts.push(text[at..at + part.len()].to_string());
+        }
+        at += part.len();
+    }
+    parts
 }
 
 fn section(name: &str, text: &str) -> String {
@@ -182,9 +425,15 @@ fn parts(detail: &str) -> [String; 3] {
         .expect("a valid pattern")
     });
     let mut parts = [const { String::new() }; 3];
-    let (mut part, mut is_code) = (0, false);
+    let (mut part, mut is_code, mut fence) = (0, false, "");
     for mut line in detail.lines() {
-        let is_fence = line.trim_start().starts_with("```");
+        let start = line.trim_start();
+        let marks = &start[..start.len() - start.trim_start_matches('`').len()];
+        // Three do not end what four began.
+        let is_fence = marks.len() >= if is_code { fence.len() } else { 3 };
+        if is_fence && !is_code {
+            fence = marks;
+        }
         is_code ^= is_fence;
         if is_code || is_fence {
             parts[part] += line;
@@ -198,6 +447,10 @@ fn parts(detail: &str) -> [String; 3] {
             parts[part] += &without_tags(line);
         }
         parts[part].push('\n');
+    }
+    // Or all that comes after it is code.
+    if is_code {
+        parts[part] += fence;
     }
     parts
 }
@@ -303,6 +556,33 @@ fn around(text: &str, at: usize) -> String {
     shown.join("\n")
 }
 
+/// The status, the headers, and the lines of the body beside a place in it.
+fn beside(text: &str, body: usize, at: usize) -> String {
+    let head = text[..body].trim_end().split('\n');
+    let mut shown: Vec<_> = head.map(|line| cut_line(line, 0)).collect();
+    if body == text.len() {
+        return shown.join("\n");
+    }
+    shown.push(String::new());
+    let lines: Vec<_> = text[body..].lines().collect();
+    let place = text[body..at.max(body)].matches('\n').count();
+    let column = at - text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    // What stands in a header needs none of the body.
+    let (from, to) = match at < body {
+        true => (0, 0),
+        false => (
+            place.saturating_sub(BESIDE),
+            lines.len().min(place + BESIDE + 1),
+        ),
+    };
+    shown.extend((from > 0).then(|| CUT_OUT.into()));
+    for (index, line) in lines.iter().enumerate().take(to).skip(from) {
+        shown.push(cut_line(line, if index == place { column } else { 0 }));
+    }
+    shown.extend((to < lines.len()).then(|| CUT_OUT.into()));
+    shown.join("\n")
+}
+
 fn cut_line(line: &str, at: usize) -> String {
     if line.len() <= LINE {
         return line.into();
@@ -389,7 +669,7 @@ mod tests {
         (request, response): (MessageRecord, Option<MessageRecord>),
         finding: impl FnOnce(&mut ScannerFinding),
     ) -> Uuid {
-        let record = TransactionRecord::http(
+        let mut record = TransactionRecord::http(
             chrono::Utc::now(),
             "POST".into(),
             "https".into(),
@@ -419,9 +699,11 @@ mod tests {
             location: None,
             check: None,
             also_at: Vec::new(),
+            digest: String::new(),
             hidden: false,
         };
         finding(&mut found);
+        record.path = found.path.clone();
         session.store.insert(record).await;
         let id = found.id;
         assert!(session.scanner.push(found).await);
@@ -479,7 +761,9 @@ Check the owner."
             finding.check = Some(FindingCheck {
                 control_id: Uuid::new_v4(),
                 control: String::new(),
+                signed_id: None,
                 shows: vec![],
+                leads_to: None,
                 sign_in: None,
                 control_sign_in: None,
                 was_there: true,
@@ -489,6 +773,7 @@ Check the owner."
                     says: "Still there".into(),
                     sent: 3,
                     reproduced: 3,
+                    each_time: true,
                     sign_in: None,
                     attack_id: Uuid::new_v4(),
                     control_id: None,
@@ -529,7 +814,7 @@ content-type: application/json
 {\"note\":\"```\"}
 ````
 
-Values that sign in are replaced with `[hidden]`.
+Values whose name says that they sign in are replaced with `[hidden]`.
 "
         );
         let (response, rest) = response.split_once("\n```\n").unwrap();
@@ -614,144 +899,34 @@ Check the owner.
     async fn a_report_says_where_a_secret_is_and_not_the_secret() {
         let (state, session) = fixture().await;
         // Split so secret scanning does not take a test sample for a leaked key.
-        let github = concat!("ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
-        let slack = concat!("xoxb", "-112233445566-a1B2c3D4e5F6");
-        let line = "Qm9vCg7xYz3Kq8Lw".repeat(4);
-        let [begin, end] = ["BEGIN", "END"].map(|at| format!("-----{at} EC PRIVATE KEY-----"));
+        let github = concat!("ghp", "_zQWBuTSOoRi4A9spHcVY5ncnsDkxkJ0mLq17");
         let jwt = concat!(
             "eyJhbGciOiJIUzI1NiJ9",
             ".eyJzdWIiOiI3In0",
             ".c2lnbmF0dXJlLXRlc3Q"
         );
+        let left_out = |line: &str| {
+            format!("shows it{line} (SIZE bytes):\n\n```http\nHTTP/1.1 200\ncontent-type: text/plain\n\n{LEFT_OUT}\n```\n")
+        };
         for (title, evidence, page, shown) in [
             (
                 "GitHub Personal Access Token detected in response",
                 github,
-                format!("const a=1,t=\"{github}\";\nconst u='{slack}';"),
-                "const a=1,t=\"ghp_[hidden]\";\nconst u='xoxb[hidden]';".to_string(),
+                format!("const a=1;\nconst t=\"{github}\", b='kettle';"),
+                left_out(" in line 2 of its body"),
             ),
             // The agent writes one of its own, and can quote it.
             (
                 "The script has a token",
                 "const a",
-                format!("const a=1,t=\"{github}\";"),
-                "const a=1,t=\"ghp_[hidden]\";".to_string(),
-            ),
-            (
-                "Private Key detected in response",
-                &begin,
-                format!("one\n{begin}\n{line}\n{line}\n{end}\ntwo"),
-                format!("one\n{begin}\n[hidden]\n{end}\ntwo"),
-            ),
-            (
-                "Google Cloud service account key detected in response",
-                &begin,
-                format!("k(\"{begin}\\n{line}\\n{end}\")"),
-                format!("k(\"{begin}\\n[hidden]\\n{end}\")"),
-            ),
-            (
-                "Resident registration number in response",
-                "******-1******",
-                "<td>900101-1234568</td>\n<td>020202-3456789</td>".to_string(),
-                "<td>[hidden]-[hidden]</td>\n<td>[hidden]-[hidden]</td>".to_string(),
-            ),
-            (
-                "Connection string with password detected in response",
-                "Server=db",
-                "Server=db.example.com;User ID=sa;Password=Sunshine2Sunshine2;Encrypt=True"
-                    .to_string(),
-                "Server=db.example.com;User ID=sa;Password=[hidden];Encrypt=True".to_string(),
-            ),
-            (
-                "MongoDB connection string detected in response",
-                "mongodb://",
-                "uri: 'mongodb://app:pw@db.example.com/shop', pool: 5".to_string(),
-                "uri: 'mong[hidden]', pool: 5".to_string(),
-            ),
-            (
-                "Password detected in response",
-                "password",
-                "{\"password\":\"correct horse 9 battery\",\"id\":1}".to_string(),
-                "{\"password\":\"[hidden]\",\"id\":1}".to_string(),
-            ),
-            (
-                "Azure Storage/SAS Key detected in response",
-                "AccountKey",
-                format!("AccountName=shop;AccountKey={line};x"),
-                "AccountName=shop;AccountKey=Qm9v[hidden];x".to_string(),
+                format!("const a=1,t=\"{github}\", b='kettle';"),
+                left_out(""),
             ),
             (
                 "JWT without expiration",
                 jwt,
                 format!("{{\"access\":\"{jwt}\"}}"),
-                "{\"access\":\"eyJh[hidden]\"}".to_string(),
-            ),
-            (
-                "One-time code or reset link in the answer",
-                "\"otp\":\"",
-                format!(
-                    "{{\"otp\":\"482913\",\"smsCode\":482913,\"resetLink\":\"https://example.com/r/{}\"}}",
-                    &line[..20]
-                ),
-                "{\"otp\":\"[hidden]\",\"smsCode\":[hidden],\"resetLink\":\"[hidden]\"}"
-                    .to_string(),
-            ),
-            (
-                "Password hash in response",
-                "\"passwordHash\":\"$2b$",
-                format!(
-                    "[{{\"id\":7,\"passwordHash\":\"$2b$12${}\"}},{{\"password_hash\":\"{}\"}}]",
-                    &line[..53],
-                    "9f86d081".repeat(8)
-                ),
-                "[{\"id\":7,\"passwordHash\":\"[hidden]\"},{\"password_hash\":\"[hidden]\"}]"
-                    .to_string(),
-            ),
-            (
-                "Basic credentials in response",
-                "btoa(\"svc:",
-                "x=btoa(\"svc:Nq72kLm0xZ\");h['Authorization']='Basic c3ZjOk5xNzJrTG0weFo='"
-                    .to_string(),
-                "x=btoa(\"svc:[hidden]\");h['Authorization']='Basic [hidden]'".to_string(),
-            ),
-            // The other parts of an RSA key are enough to make `d`.
-            (
-                "Private key of a JWK in response",
-                "\"d\":\"Qm9v",
-                ["n", "d", "p", "q", "dp", "dq", "qi", "k"]
-                    .map(|part| format!("\"{part}\":\"{line}\""))
-                    .join(",\n"),
-                format!("\"n\":\"{line}\",\n")
-                    + &["d", "p", "q", "dp", "dq", "qi", "k"]
-                        .map(|part| format!("\"{part}\":\"[hidden]\""))
-                        .join(",\n"),
-            ),
-            (
-                "Azure link can change a whole container",
-                "sp=rwdl&sr=c&sig=",
-                format!(
-                    "{{\"href\":\"https://example.com/docs?sp=rwdl&sr=c&sig={}%3D&a=1\"}}",
-                    &line[..40]
-                ),
-                "{\"href\":\"https://example.com/docs?sp=rwdl&sr=c&sig=[hidden]&a=1\"}"
-                    .to_string(),
-            ),
-            // The policy works with its signature alone.
-            (
-                "Upload policy allows any file name",
-                "eyJleHBpcmF0aW9u",
-                format!(
-                    "{{\"policy\":\"eyJleHBpcmF0aW9u\",\"signature\":\"{line}\",\n\"x-amz-signature\": \"{line}\"}}<input name=\"signature\" value=\"{line}\">"
-                ),
-                "{\"policy\":\"eyJleHBpcmF0aW9u\",\"signature\":\"[hidden]\",\n\"x-amz-signature\": \"[hidden]\"}<input name=\"signature\" value=\"[hidden]\">"
-                    .to_string(),
-            ),
-            // It signs nobody in.
-            (
-                "Internal IP address detected in response",
-                "10.1.2.3",
-                "{\"host\":\"10.1.2.3\"}".to_string(),
-                "{\"host\":\"10.1.2.3\"}".to_string(),
+                "\n\n{\"access\":\"eyJh[hidden]\"}\n```\n".to_string(),
             ),
         ] {
             let answer = message(&[("content-type", "text/plain")], page.as_bytes());
@@ -762,80 +937,583 @@ Check the owner.
             })
             .await;
             let (_, report) = report_of(&state, &[id]).await;
-            let answer = format!("\ncontent-type: text/plain\n\n{shown}\n```\n");
-            assert!(report.contains(&answer), "{title}: {report}");
+            let shown = shown.replace("SIZE", &page.len().to_string());
+            assert!(report.contains(&shown), "{title}: {report}");
+            assert!(!report.contains("kettle"), "{title}: {report}");
             assert!(report.contains("It has `ghp_[hidden]`."), "{report}");
             assert!(report.contains("are replaced with `[hidden]`"), "{report}");
         }
     }
 
-    /// A file that a server gave out has passwords of each kind in it. What is
-    /// between the marks is none of the report's.
+    // The code of a reset link stands in the address of its page, which the form
+    // sends as its `Referer` and the answer leads back to.
     #[tokio::test]
-    async fn a_report_of_a_file_has_none_of_its_passwords() {
-        let (state, session) = fixture().await;
-        let long = "Qm9vCg7xYz3Kq8Lw".repeat(6);
-        let (php, env) = ("PHP source code in response", ".env file exposed");
-        for (title, page) in [
-            (php, "<?php\n$pass = '«made-up 9»';\n$db = [\"db_password\" => \"«made-up 9»\", 'port' => 3306];"),
-            (php, "<?php define( 'AUTH_KEY', '«made-up 9»' );\n$c = mysqli_connect(«'db01', 'shop', 'made-up'»);\n$p = $_POST['pass'];"),
-            // A name of one can stand where the value of another would.
-            (php, "<?php $a = ['password', '«secret»' => '«made-up»'];"),
-            (env, "{\"a\":\"password=«token=»'«made-up»'\"}"),
-            // As highlight_file prints it, in a string of JSON, and out of
-            // `php://filter`.
-            (php, "&lt;?php&nbsp;$pass</span><span style=\"color: #007700\">&nbsp;=&nbsp;</span><span style=\"color: #DD0000\">'«made-up»'</span>;"),
-            (php, "{\"text\":\"<?php\\n$pass = \\\"«made-up»\\\";\\n\"}"),
-            (php, "<div>Qm9vCg7xYz3Kq8LwQm9v«LONG»</div>"),
-            (php, "<?cuc\n$cnff = '«znqr-hc»';"),
-            (php, "<?php $pass = '«made-up»'; // <?cuc $cnff = '«znqr-hc»';"),
-            (php, "<?cuc $cnff = '«znqr-hc»'; // <?php $pass = '«made-up»';"),
-            (php, "{\"a\":\"<?php $pass = '«made-up»'; // <?cuc $cnff = '«znqr-hc»';\"}"),
-            (php, "{\"a\":\"<?cuc $cnff = '«znqr-hc»'; // <?php $pass = '«made-up»';\"}"),
-            ("Python source code in response", "SECRET_KEY = \"«made-up»\"\nURL = 'mysq«l://shop:made-up@db01/shop»'\ntoken = request.args.get('token')\ndb = sqlite3.connect('orders.db')"),
-            ("Shell source code in response", "export PGPASSWORD=«made-up»\nmysqldump -u shop -p«made-up» shop"),
-            (env, "DB_PASSWORD=«made-up 9»\nAPP_KEY=«base64:made+up/9=»\nDB_HOST=db01"),
-            (env, "DB_PASSWORD=\"«made-up 9»\"\nDB_PASS='«made-up 9»'\nDB_HOST=db01"),
-            ("Settings of a Spring app exposed", "    username: shop\n    password: «made-up»\n    port: 1"),
-            ("appsettings.json file exposed", "{\"a\":\"Server=db01;User Id=shop;Password=«made-up»;\"}"),
-            ("web.config file exposed", "<add key=\"ApiSecret\" value=\"«made-up»\" />\n<machineKey validationKey=\"«made-up»\" />"),
-            ("Login of a package registry exposed", "//npm.example.com/:_authToken=«made-up»"),
-            ("Login of a Docker registry exposed", "{\"auths\":{\"example.com\":{\"auth\":\"«LONG»\"}}}"),
-            ("Login of a Kubernetes cluster exposed", "- user:\n    client-key-data: «LONG»\n    token: «made-up»"),
-            ("Kubernetes secret exposed", "kind: Secret\nmetadata:\n  name: shop\ndata:\n  url: «bWFkZS11cA==»"),
-            ("Login of a Git server exposed", "https://shop:«made-up»@git.example.com"),
-            (".netrc file exposed", "machine example.com login shop password «made-up»"),
-            ("Login of a database exposed", "db01:5432:shop:shop:«made-up»"),
-            ("tomcat-users.xml file exposed", "<user username=\"a\" password=\"«made-up»\" roles=\"manager-gui\"/>"),
-            ("Terraform state exposed", "\"instance_class\": \"db.t3\",\n\"password\": \"«made-up»\","),
-            ("History of a shell exposed", "cd /srv\nmysql -u root -p«made-up» shop\ncurl -u shop:«made-up» https://example.com/"),
-            ("Password hash file exposed", "root:«$6$abcdefgh$LONG»:19000:0:99999:7:::\nadmin:«$apr1$abcdefgh$LONG»"),
-            ("Database dump exposed", "INSERT INTO users VALUES (1,'someone@example.com','«$2y$10$LONG»');"),
-            ("Environment of a process in response", "{\"text\":\"PATH=/bin\\u0000DB_PASSWORD=«made-up»\\u0000HOME=/root\"}"),
-            ("phpinfo() page exposed", "<tr><td class=\"e\">DB_PASSWORD </td><td class=\"v\">«made-up» </td></tr>"),
-            // It is about no file, and says so of itself.
-            ("Verbose answer", "password = 'made-up'"),
+    async fn a_report_does_not_show_the_code_of_a_reset_link() {
+        let hex = "0123456789abcdef".repeat(4);
+        let of_django = format!("c4x1ab-{}", &hex[..32]);
+        let page = format!("https://shop.example.com/password/reset/{hex}?email=a%40example.com");
+        let form = format!("token={hex}&email=a%40example.com&password=abc");
+        let back = format!("/password/reset/{hex}");
+        let asks = |path: String, referer: &str, body: &str, location: &str| {
+            let kind = "application/x-www-form-urlencoded";
+            let mut sent = vec![("host", "shop.example.com"), ("content-type", kind)];
+            sent.extend((!referer.is_empty()).then_some(("referer", referer)));
+            (
+                path,
+                message(&sent, body.as_bytes()),
+                message(&[("location", location)], b""),
+            )
+        };
+        let key = "9ent1FtGIrAcPd1bBr2i";
+        // Rails 8, whose own purpose stands in it, and django-allauth.
+        let of_rails = "eyJfcmFpbHMiOnsiZGF0YSI6WzcsIlprM3ZRMXhMOWEiXSwiZXhwIjoiMjAyNi0xMi0zMFQxMDo0NTowMC4wMDBaIiwicHVyIjoiVXNlclxucGFzc3dvcmRfcmVzZXRcbjkwMCJ9fQ--48168fa99cb7e014e77dbf4af79fc5b2a50caac8e820883ea7326f88bc713ac9";
+        let of_allauth = "Mg:1vZ3kq:p7Kx2mQv9Lr4Tb8Wn3Zc6Hd1Fj5Gs0Yt";
+        let own = "p7Kx2mQv9Lr4Tb8Wn3Zc6Hd1Fj5Gs0Yt";
+        let confirms = format!("https://shop.example.com/users/confirm/{own}");
+        for (what, code, (path, request, response)) in [
+            (
+                "WordPress",
+                key,
+                asks(
+                    format!("/wp-login.php?action=rp&key={key}&login=a"),
+                    "",
+                    "",
+                    "/wp-login.php?action=rp",
+                ),
+            ),
+            (
+                "Django",
+                &*of_django,
+                asks(
+                    format!("/reset/MQ/{of_django}/"),
+                    "",
+                    "",
+                    "/reset/MQ/set-password/",
+                ),
+            ),
+            (
+                "the form of Laravel",
+                &*hex,
+                asks("/password/reset".into(), &page, &form, &page),
+            ),
+            (
+                "a script of its page",
+                &*hex,
+                asks("/build/app.js".into(), &page, "", ""),
+            ),
+            (
+                "what leads to it",
+                &*hex,
+                asks("/r/7".into(), "", "", &back),
+            ),
+            (
+                "Rails 8",
+                of_rails,
+                asks(
+                    format!("/passwords/{of_rails}/edit"),
+                    "",
+                    "",
+                    "/passwords/new",
+                ),
+            ),
+            (
+                "django-allauth",
+                of_allauth,
+                asks(format!("/accounts/confirm-email/{of_allauth}/"), "", "", ""),
+            ),
+            (
+                "a link of its own",
+                own,
+                asks("/build/app.js".into(), &confirms, "", &confirms),
+            ),
         ] {
-            let page = page.replace("LONG", &long);
+            let (state, session) = fixture().await;
+            let id = found(&session, (request, Some(response)), |it| {
+                it.path = path.clone()
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(!report.contains(code), "{what}: {report}");
+            assert!(
+                report.contains("replaced with `[hidden]`"),
+                "{what}: {report}"
+            );
+        }
+        // An ordinary one keeps its path, and the page that it came from.
+        for path in [
+            "/items/key-features",
+            "/products?key=price",
+            "/products?key=price-low-to-high-by-name",
+            "/files?key=uploads/2024/12/photo-1234.jpg",
+            "/security/advisories/GHSA-jfh8-c2jp-5v3q",
+            "/help/reset/how-to-reset-iphone15-pro-max-in-2024",
+            "/orders/confirm/7",
+            "/passwords/7/edit",
+            "/confirm/assets/app-4ed993c7a1b2c3d4e5f60718.js",
+            "/shares/p7Kx2mQv9Lr4Tb8Wn3Zc6Hd1Fj5Gs0Yt",
+        ] {
+            let page = format!("https://shop.example.com{path}");
+            let (state, session) = fixture().await;
+            let (path, request, response) = asks(path.into(), &page, "", path);
+            let id = found(&session, (request, Some(response)), |it| {
+                it.path = path.clone()
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            for shown in [
+                format!("Path: `{path}`"),
+                format!("POST {path} HTTP/1.1"),
+                format!("referer: {page}\n"),
+                format!("location: {path}\n"),
+            ] {
+                assert!(report.contains(&shown), "{shown}: {report}");
+            }
+            assert!(!report.contains("[hidden]"), "{report}");
+        }
+    }
+
+    // `[hidden]` in the request and the token of somebody else in the summary above it.
+    #[tokio::test]
+    async fn the_words_of_a_finding_show_nothing_that_its_messages_hide() {
+        let (own, bobs) = ("Xq7Lm2Vt9Rk4Wz8N", "b0b5T0k3nQ7xL9mVr2Kd");
+        let password = "Gr33n-Kettle-77";
+        let answer = serde_json::json!({ "id": 2, "owner": "someone@example.com",
+            "access_token": bobs, "password": password, "pin": "48213" });
+        let page = |kind: &str, body: String| message(&[("content-type", kind)], body.as_bytes());
+        let ordinary = page("application/json", answer.to_string());
+        // Its body is left out.
+        let settings = format!("APP_ENV=prod\nDB_PASSWORD={password}\nAPI_TOKEN={bobs}\n");
+        let of_a_file = page("text/plain", settings);
+        let shown = format!(r#"{{"access_token":"{bobs}","secret":"{password}"}}"#);
+        let shown = page("application/json", shown);
+        for (path, response, is_left_out) in [
+            ("/api/users/2", ordinary, true),
+            ("/.env", of_a_file, true),
+            ("/api/users/2/keys", shown, false),
+        ] {
+            let (state, session) = fixture().await;
+            let cookie = format!("session={own}");
+            let request = message(&[("host", "shop.example.com"), ("cookie", &cookie)], b"");
+            let id = found(&session, (request, Some(response)), |it| {
+                it.path = path.into();
+                it.title = format!("Anna reads the token {bobs}");
+                it.detail = format!(
+                    "With {own} she gets `{bobs}` of someone@example.com, 비밀번호는 {password}입니다.\n\n\
+                     Impact: {bobs} signs in as Ben, whose pin is 48213.\n\nFix: end {bobs}."
+                );
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            for value in [own, bobs, password] {
+                assert!(!report.contains(value), "{path}, {value}: {report}");
+            }
+            for shown in [
+                "# Anna reads the token [hidden]\n",
+                "With [hidden] she gets `[hidden]` of someone@example.com, 비밀번호는 [hidden]입니다.",
+                "## Impact\n\n[hidden] signs in as Ben, whose pin is 48213.\n",
+                "## Fix\n\nend [hidden].\n",
+                "Values whose name says that they sign in are replaced with `[hidden]`.",
+            ] {
+                assert!(report.contains(shown), "{path}, {shown}: {report}");
+            }
+            assert_eq!(report.contains(LEFT_OUT), is_left_out, "{path}: {report}");
+        }
+    }
+
+    // All that comes after it was code.
+    #[tokio::test]
+    async fn a_fence_that_the_detail_leaves_open_ends_with_it() {
+        let (state, session) = fixture().await;
+        let sent = message(&[("host", "shop.example.com")], b"");
+        let id = found(&session, (sent, None), |it| {
+            it.detail = "Send it:\n\n````sh\n```\ncurl https://shop.example.com/".into()
+        })
+        .await;
+        let (_, report) = report_of(&state, &[id]).await;
+        assert!(
+            report.contains("curl https://shop.example.com/\n````\n\n## Steps"),
+            "{report}"
+        );
+    }
+
+    /// What a rule finds in an answer of 200, and what its report says of the
+    /// response.
+    async fn answers_of(path: &str, kind: &str, body: &[u8]) -> Vec<(String, String)> {
+        let (state, session) = fixture().await;
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            path.into(),
+            Some(200),
+            1,
+            message(&[], b""),
+            Some(message(&[("content-type", kind)], body)),
+            vec![],
+            None,
+            None,
+        );
+        session.store.insert(record.clone()).await;
+        let mut reports = Vec::new();
+        for found in scanner::scan_transaction(&record, &Default::default()) {
+            let (id, title) = (found.id, found.title.clone());
+            if ["cookie", "header", "misconfig"].contains(&&*found.category) {
+                continue;
+            }
+            session.scanner.push(found).await;
+            let (_, report) = report_of(&state, &[id]).await;
+            let (_, response) = report.split_once("\n2. The response").unwrap();
+            reports.push((title, response.into()));
+        }
+        reports
+    }
+
+    /// The response alone.
+    async fn reports_of(path: &str, kind: &str, body: &[u8]) -> Vec<(String, String)> {
+        let mut reports = answers_of(path, kind, body).await;
+        for (_, report) in &mut reports {
+            let (_, response) = report.split_once("```http\n").unwrap();
+            *report = response.split_once("\n```\n").unwrap().0.into();
+        }
+        reports
+    }
+
+    /// Nobody finds each password in a file that a server gave out, so what
+    /// stands between the marks is in no report of it.
+    #[tokio::test]
+    async fn a_report_of_what_can_have_passwords_has_nothing_of_the_body() {
+        for (title, path, kind, body) in [
+            (
+                ".env file exposed",
+                "/.env",
+                "text/plain",
+                "APP_ENV=production\nDB_PASSWORD=«kettleBirch»\nUNLOCK=«cedarCup»\nAPP_KEY=x\n",
+            ),
+            (
+                "Database dump exposed",
+                "/shop.sql",
+                "text/plain",
+                "-- PostgreSQL database dump\n\nCOPY public.users (id, name, password) FROM stdin;\n1\tann\t«cedarCup»\n\\.\nINSERT INTO users VALUES (1,'ann','«kettle»');\n",
+            ),
+            (
+                "Settings of a network device exposed",
+                "/router.cfg",
+                "text/plain",
+                "Current configuration : 1200 bytes\nversion 15.2\nhostname edge-r1\nenable password «kettle»\nsnmp-server community «private» RO\n",
+            ),
+            (
+                "Log file exposed",
+                "/logs/access.log",
+                "text/plain",
+                "203.0.113.7 - - [29/Dec/2026:08:00:00 +0000] \"GET /reset-password/«9f86d081884c7d659a2feaa0c55ad015» HTTP/1.1\" 200 12\n203.0.113.7 - - [29/Dec/2026:08:00:01 +0000] \"GET /login?user=ann&pw=«Vh7-Lantern-39» HTTP/1.1\" 200 12\n203.0.113.7 - - [29/Dec/2026:08:00:02 +0000] \"GET / HTTP/1.1\" 200 12\n",
+            ),
+            (
+                "ASP source code in response",
+                "/inc/db.asp.bak",
+                "text/plain",
+                "<%\nDim path, dbPass\npath = \"C:\\inetpub\\data\\\"\ndbPass = \"«Vh7-Lantern-39»\"\nSet conn = Server.CreateObject(\"ADODB.Connection\")\n%>",
+            ),
+            (
+                "Password in a setting in response",
+                "/api/variables",
+                "application/json",
+                "[{\"name\":\"DB_PASSWORD\",\"value\":\"«Made-Up-9»\"},{\"name\":\"UNLOCK\",\"value\":\"«kettle»\"}]",
+            ),
+            (
+                "Passwords in a table in response",
+                "/users.csv",
+                "text/csv",
+                "id,email,password,unlock\n1,ann@example.com,«Made-Up-7Q»,«kettle»\n",
+            ),
+            (
+                "Password of a command in response",
+                "/job/7/log",
+                "text/plain",
+                "+ docker login -u ci -p «Made-Up-7Q» r.example.com\n+ ./deploy «kettle»\n",
+            ),
+            (
+                "Server-side code in HTML comment",
+                "/a",
+                "text/html",
+                "<p>a</p><!-- $db = mysqli_connect(\"localhost\",\"shop\",\"«Vh7-Lantern-39»\",\"shop\"); --><p>b</p>",
+            ),
+            (
+                "SQL query in HTML comment",
+                "/a",
+                "text/html",
+                "<p>a</p><!-- INSERT INTO users (name, pw) VALUES ('admin', '«Vh7-Lantern-39»'); --><p>b</p>",
+            ),
+            (
+                "Internal IP address detected in response",
+                "/api/config",
+                "application/json",
+                "{\"host\":\"10.1.2.3\",\"unlock\":\"«kettleBirch»\"}",
+            ),
+            (
+                "Directory listing enabled",
+                "/dl/",
+                "text/html",
+                "<html><head><title>Index of /dl</title></head><body><h1>Index of /dl</h1><a href=\"?unlock=«kettleBirch»\">Name</a><a href=\"../\">Parent Directory</a></body></html>",
+            ),
+        ] {
+            let mut parts = body.split(['«', '»']).enumerate();
+            let secrets: Vec<_> = parts.clone().filter(|it| it.0 % 2 == 1).collect();
+            let body: String = parts.by_ref().map(|(_, part)| part).collect();
+            let reports = reports_of(path, kind, body.as_bytes()).await;
+            let (_, response) = (reports.iter().find(|it| it.0 == title))
+                .unwrap_or_else(|| panic!("{title}: {reports:?}"));
+            let due = format!("HTTP/1.1 200\ncontent-type: {kind}\n\n{LEFT_OUT}");
+            assert_eq!(*response, due, "{title}");
+            for (_, secret) in secrets {
+                assert!(!format!("{reports:?}").contains(secret), "{reports:?}");
+            }
+        }
+        // Nor has one of an archive.
+        let zip = b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x08\0\0\0shop.sql";
+        let reports = reports_of("/backup-2026-12-29.zip", "application/zip", zip).await;
+        let due = format!("HTTP/1.1 200\ncontent-type: application/zip\n\n{LEFT_OUT}");
+        assert_eq!(reports, [("Archive of the app exposed".into(), due)]);
+    }
+
+    /// Another word than those of a rule can be the password, in the comment and
+    /// beside it, and a login for a test can stand beside a form.
+    #[tokio::test]
+    async fn a_report_of_a_comment_or_a_form_leaves_the_page_out() {
+        let to = "http://shop.example.com/in";
+        let form = format!("<form action=\"{to}\"><input type=\"password\" name=\"word\"></form>");
+        for (title, page, line) in [
+            (
+                "HTML comment contains 'admin'",
+                "<p>Test login: ann / Vh7-Lantern-39</p>\n<!-- ann / Vh7-Lantern-39 (admin) -->",
+                " in line 2 of its body",
+            ),
+            (
+                "HTML comment contains 'todo'",
+                "<p>ann / Vh7-Lantern-39</p><!--\nTODO: out before production\n-->",
+                " in line 2 of its body",
+            ),
+            (
+                "Password form submits over HTTP",
+                &format!("<p>Test login: ann / Vh7-Lantern-39</p>\n{form}"),
+                "",
+            ),
+        ] {
+            let reports = answers_of("/a", "text/html", page.as_bytes()).await;
+            let (_, answer) = (reports.iter().find(|it| it.0 == title))
+                .unwrap_or_else(|| panic!("{title}: {reports:?}"));
+            let due = format!(" shows it{line} ({} bytes):\n", page.len());
+            assert!(answer.starts_with(&due), "{title}: {answer}");
+            assert!(answer.contains(LEFT_OUT), "{title}: {answer}");
+            assert!(!answer.contains("Lantern"), "{title}: {answer}");
+        }
+    }
+
+    /// The body has no line in a report, so whoever reads it looks at the one
+    /// that it names.
+    #[tokio::test]
+    async fn a_report_names_a_line_only_where_the_rule_knows_it() {
+        let php = "<?php\n$c = mysqli_connect('db01', 'shop', 'Vh7-Lantern-39');\n$b = 1;\n";
+        let (raw, json) = (
+            format!("\n\n\n{php}"),
+            serde_json::json!({ "content": php }),
+        );
+        for (title, path, kind, body, line) in [
+            (
+                "PHP source code in response",
+                "/a.php.bak",
+                "text/plain",
+                &*raw,
+                " in line 4 of its body",
+            ),
+            // Code in JSON has lines of its own.
+            (
+                "PHP source code in response",
+                "/api/file?name=../a.php",
+                "application/json",
+                &format!("{json:#}"),
+                "",
+            ),
+            (
+                "Python source code in response",
+                "/api/file?name=app.py",
+                "application/json",
+                &format!("{:#}", serde_json::json!({ "content": "import os\nfrom flask import Flask\napp = Flask(__name__)\n" })),
+                "",
+            ),
+            // The same name stands above it, and has no password there.
+            (
+                "Password of a command in response",
+                "/job/1/consoleText",
+                "text/plain",
+                "Started\n+ mysql -u root -p$DB_PASS shop\n+ ls\n+ mysql -u root -pVh7-Lantern-39 shop\n",
+                "",
+            ),
+            (
+                "Password in a form in response",
+                "/settings",
+                "text/html",
+                "<form>\n<input type=\"password\" name=\"smtp_password\" value=\"&#x2022;&#x2022;&#x2022;&#x2022;\">\n<input type=\"password\" name=\"smtp_password\" value=\"Vh7-Lantern-39\">\n</form>",
+                "",
+            ),
+            (
+                "Password in XML in response",
+                "/a.xml",
+                "application/xml",
+                "<a>\n<password></password>\n<password>Vh7-Lantern-39</password>\n</a>",
+                "",
+            ),
+        ] {
+            let reports = answers_of(path, kind, body.as_bytes()).await;
+            let (_, answer) = (reports.iter().find(|it| it.0 == title))
+                .unwrap_or_else(|| panic!("{title}: {reports:?}"));
+            let due = format!(" shows it{line} ({} bytes):\n", body.len());
+            assert!(answer.starts_with(&due), "{title}: {answer}");
+        }
+    }
+
+    /// What another rule finds is a line, and those beside it say where that is.
+    #[tokio::test]
+    async fn a_report_of_a_rule_shows_two_lines_on_either_side() {
+        let (state, session) = fixture().await;
+        let lines: Vec<_> = (1..=9).map(|line| format!("line {line}")).collect();
+        let page = lines
+            .join("\n")
+            .replace("line 3", "\"password\": \"kettle\"");
+        for (evidence, body) in [
+            (
+                "line 5",
+                "[...]\n\"password\": \"[hidden]\"\nline 4\nline 5\nline 6\nline 7\n[...]",
+            ),
+            (
+                "line 1",
+                "line 1\nline 2\n\"password\": \"[hidden]\"\n[...]",
+            ),
+            ("line 9", "[...]\nline 7\nline 8\nline 9"),
+            ("text/plain", "[...]"),
+        ] {
+            let answer = message(&[("content-type", "text/plain")], page.as_bytes());
+            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                finding.rule_id = "mine".into();
+                finding.category = "custom".into();
+                finding.evidence = evidence.into();
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            let shown = format!("```http\nHTTP/1.1 200\ncontent-type: text/plain\n\n{body}\n```\n");
+            assert!(report.contains(&shown), "{evidence}: {report}");
+        }
+    }
+
+    /// The agent and a person say what they found, and their report has the lines
+    /// around it. What a name tells for a secret is hidden there, whatever they
+    /// call their finding. What is between the marks is none of the report's.
+    #[tokio::test]
+    async fn a_report_of_an_agent_hides_what_stands_under_the_name_of_a_secret() {
+        let (state, session) = fixture().await;
+        for page in [
+            "{\"id\":7,\"db_password\":\"«kettle»\",\"dbpw\":\"«a»\",\"adminPassword\" : \"«a \\\"b»\",\"host\":\"db01\"}",
+            "{\"password\":«482913»,\"passwort\":\"«kettle»\",\"apiKey\":\"«x»\",\"text\":\"{\\\"token\\\":\\\"«kettle»\\\"}\"}",
+            "const a = { password: '«kettle»', user: 'ann' };\n$pass = '«made up»';\nif (password) {}",
+            "What runs there now:\nDB_HOST=db01\nDB_PASSWORD=«made-up 9»\nexport API_TOKEN=«made-up»\nAPP_KEY=«base64:made+up/9=»\nDB_PASS='«a»'",
+            "    username: shop\n    password: «made up»\n    port: 1",
+            "<tr><td class=\"e\">DB_PASSWORD </td><td class=\"v\">«made-up »</td></tr>",
+            "<table><tr><th>Name</th><th>Password</th><th>Role</th></tr>\n<tr><td>ann</td><td>«kettle»</td><td>admin</td></tr>\n<tr><td>bob</td><td>«<b>teapot</b>»</td><td>user</td></tr></table>",
+            "<table><tr><th>Password</th><td>«kettle»</td></tr><tr><th>Name</th><td>ann</td></tr></table>",
+            "<a><user>ann</user><password>«made up»</password><Token>«a»</Token></a>",
+            "<add key=\"ApiSecret\" value=\"«made-up»\" />\n<machineKey validationKey=\"«made-up»\" />",
+            "id,name,password\n1,Ann,«kettle»\n2,Bob,«sunshine»\n3,\"Carl, C\",\"«a,\"\"b»\"\n4,Dan,«1»\n5,Eve,\n6,Finn",
+            "login;pwd_hash;role\nann;«made up»;admin",
+            r#"[{"name":"DB_HOST","value":"db01"},{"name":"DB_PASS","value":"«kettle»"},{"value":"«a \"b»","type":"plain","key":"JWT_SECRET"},{"id":"token","value":""}]"#,
+            "The password is wrong.\nThe token: see below\nA key and a secret",
+        ] {
             let mut parts = page.split(['«', '»']).enumerate();
             let shown = parts.clone().map(|(at, part)| if at % 2 == 1 { "[hidden]" } else { part });
             let shown = format!("\ncontent-type: text/plain\n\n{}\n```\n", shown.collect::<String>());
             let body: String = parts.by_ref().map(|(_, part)| part).collect();
             let answer = message(&[("content-type", "text/plain")], body.as_bytes());
             let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
-                finding.title = title.into();
-                finding.detail = "It has the passwords of the server.".into();
+                finding.title = "Verbose answer".into();
                 // Two of one kind on a host are one finding.
                 finding.host = format!("{}.example.com", finding.id);
             })
             .await;
             let (_, report) = report_of(&state, &[id]).await;
-            assert!(report.contains(&shown), "{title}: {report}\nnot as {shown}");
-            // What Sniper says of it, and the request, are not the file.
-            let (says, _) = report.split_once("\n2. ").unwrap();
-            assert!(says.starts_with(&format!("# {title}\n")), "{says}");
-            assert!(says.contains("It has the passwords of the server."), "{says}");
-            assert!(says.contains("=[hidden] HTTP/1.1\n"), "{says}");
+            assert!(report.contains(&shown), "{report}\nnot as {shown}");
+        }
+    }
+
+    /// Whoever wrote the finding, its report has no more of a file than that of
+    /// a rule.
+    #[tokio::test]
+    async fn a_report_of_an_agent_on_a_file_does_not_show_the_file() {
+        let (state, session) = fixture().await;
+        for (path, page, is_left_out) in [
+            (
+                "/.env",
+                "APP_ENV=production\nDB_HOST=10.0.0.5\nUNLOCK=kettle-1\nDB_PASSWORD=kettle-2\n",
+                true,
+            ),
+            (
+                "/db.php.bak",
+                "<?php\n$unlock = 'kettle-1';\nmysqli_connect('db01', 'root', 'kettle-2');\n",
+                true,
+            ),
+            (
+                "/backup/sw1.cfg",
+                "version 15.2\nhostname sw1\nenable secret 5 kettle-1\nusername ann privilege 15 password 0 kettle-2\ninterface Vlan1\nline vty 0 4\nend\n",
+                true,
+            ),
+            (
+                "/api/orders/7",
+                "{\"id\":7,\"email\":\"ann@example.com\",\"unlock\":\"kettle-1\"}",
+                false,
+            ),
+        ] {
+            for rule in ["agent:claude", "agent:you", "nuclei:git-config", ""] {
+                let answer = message(&[("content-type", "text/plain")], page.as_bytes());
+                let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                    finding.title = "Settings of the server".into();
+                    finding.rule_id = rule.into();
+                    finding.evidence = page.lines().nth(2).unwrap_or(page).into();
+                    finding.host = format!("{}.example.com", finding.id);
+                    finding.path = path.into();
+                })
+                .await;
+                let (_, report) = report_of(&state, &[id]).await;
+                let shown = match is_left_out {
+                    true => LEFT_OUT,
+                    false => page,
+                };
+                let shown = format!("content-type: text/plain\n\n{shown}\n```");
+                assert!(report.contains(&shown), "{path} {rule}: {report}");
+                assert_ne!(report.contains("kettle"), is_left_out, "{report}");
+            }
+        }
+    }
+
+    /// The first line of a table says what its cells are, and a finding deep in
+    /// one shows the lines around it.
+    #[tokio::test]
+    async fn a_report_of_a_place_deep_in_a_table_has_none_of_its_passwords() {
+        let (state, session) = fixture().await;
+        let row = |at: usize| format!("{at},ann{at},kettle-{at}-ä,here\n");
+        let table = "id,name,password,note\n".to_string();
+        let table = table + &(1000..5000).map(row).collect::<String>();
+        for at in [1000, 1003, 1500, 3000, 4990, 4999] {
+            let table = table.replace(&format!("-{at}-ä,here"), &format!("-{at}-ä,needle"));
+            let answer = message(&[("content-type", "text/csv")], table.as_bytes());
+            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                finding.title = format!("Something at {at}");
+                finding.evidence = "needle".into();
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(
+                report.contains(&format!("{at},ann{at},[hidden],needle\n")),
+                "{report}"
+            );
+            assert!(!report.contains("kettle"), "{report}");
         }
     }
 

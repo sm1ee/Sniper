@@ -69,6 +69,8 @@ function fixture() {
   els.findingsDetailJump.dataset.recordId = record.id;
   els.findingsBody.querySelector = selector =>
     selector === ".history-row.selected" && selectedRow.classes.has("selected") ? selectedRow : null;
+  selectedRow.dataset.findingId = finding.id;
+  els.findingsBody.querySelectorAll = () => [selectedRow];
   for (const name of ["proxyAddr", "uiAddr", 
     "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath",
     "certificatePage", "dataDir"]) els[name] = element();

@@ -1580,7 +1580,7 @@ async fn an_answer_an_error_and_the_event_log_have_no_value() {
         let path = format!("/api/transactions/{row}/sign-in?session_id={id}");
         let (_, carried) = app.call("GET", &path, Value::Null).await;
         let expected = json!({
-            "name": name, "host": "https://shop.example.com",
+            "name": name, "owner": name, "host": "https://shop.example.com",
             "signs_in": signs_in, "signed_out": signed_out,
         });
         assert_eq!(serde_json::from_str::<Value>(&carried).unwrap(), expected);

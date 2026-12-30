@@ -24,7 +24,7 @@ function setup() {
     cloneReplayTabState: tab => plain(tab),
     scheduleWorkspaceStateSave: () => f.effects.push("save"),
     renderWsStatus: () => f.effects.push("status"), renderWsSetupQueue: () => f.effects.push("setup"),
-    renderWsFrameList: () => f.effects.push("frames"), resetWsReplayFrameTracking: () => f.effects.push("reset frames"),
+    renderWsFrameList: () => f.effects.push("frames"), startWsFrames: () => f.effects.push("reset frames"),
     startWsPoll: () => f.effects.push("poll"), stopWsPoll() {}, clearWsFrameListRender() {},
     refreshWsReplayFramesOnce: async () => {}, refreshWsReplayFramesUntilSettled: async () => {},
     runSetupQueue: async () => {},
@@ -167,12 +167,11 @@ test("a message goes out before the disconnect that follows it at once", async (
     if (source) vm.runInContext(source[0], f.context);
   }
   Object.assign(f.context, {
-    normalizeWsMessageType: (type) => type, wsReplayBodyForSend: (body) => body,
+    wsReplayBodyForSend: (body) => body,
     fetch: async (url, options) => { order.push([url, JSON.parse(options.body).body]); return { ok: true }; },
     disconnectWsReplayBackend: async () => { order.push(["disconnect"]); return { ok: true }; },
   });
-  Object.assign(f.els, { wsMessageEditor: { value: "last words" }, wsMessageType: { value: "text" } });
-  f.a.wsStatus = "connected"; f.a.wsSessionId = "session-a";
+  Object.assign(f.a, { wsStatus: "connected", wsSessionId: "session-a", wsMessageType: "text", wsEditorText: "last words" });
   const running = [f.context.wsSend(), f.context.wsDisconnect()];
   for (let turn = 0; turn < 10; turn += 1) { f.preflights.forEach((save) => save.resolve(10)); await settled(); }
   await Promise.all(running);
