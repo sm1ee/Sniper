@@ -959,6 +959,7 @@ impl SessionContext {
                 snapshot.findings_cleared_through,
                 &scanner_config,
                 max_entries,
+                |id| read_transaction_at(&storage_dir, *snapshot.transaction_locators.get(&id)?),
             )
         } else {
             snapshot.scanner_findings
@@ -2355,7 +2356,7 @@ fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnaps
 /// crash took. Rows up to `cleared_through` had theirs cleared; 0 is no clear.
 /// A saved finding stays the one of its issue. Where they are too many, the
 /// oldest go, but not those that no scan makes again: an agent's and an Active
-/// Scan's.
+/// Scan's. `saved` reads a row with its bodies from the file, if it is there.
 fn recover_missing_scanner_findings(
     session: Uuid,
     findings: Vec<ScannerFinding>,
@@ -2364,11 +2365,19 @@ fn recover_missing_scanner_findings(
     cleared_through: u64,
     config: &ScannerConfig,
     max_entries: usize,
+    saved: impl Fn(Uuid) -> Option<TransactionRecord>,
 ) -> Vec<ScannerFinding> {
     let covered_records: HashSet<Uuid> = findings.iter().map(|finding| finding.record_id).collect();
     let findings = crate::scanner::distinct_findings(findings);
+    let mut told = crate::access::inputs::Retested::default();
+    for finding in findings.iter().filter(|it| it.is_of_a_check()) {
+        let id = finding.record_id;
+        let replayed = || transactions.iter().find(|it| it.id == id).cloned();
+        told.add(finding.clone(), saved(id).or_else(replayed));
+    }
     let mut recovery = crate::scanner::Rescan::new(config.clone())
         .for_session(session)
+        .without(told)
         .beside(&findings);
     for record in transactions {
         if (cleared_through == 0 || record.sequence > cleared_through)
@@ -3302,6 +3311,7 @@ impl SessionRegistry {
                 snapshot.findings_cleared_through,
                 &snapshot.scanner_config,
                 self.max_entries,
+                |id| read_transaction_at(&storage_dir, *snapshot.transaction_locators.get(&id)?),
             );
         }
         let replayed_websocket_journal = snapshot.replayed_websocket_journal;
@@ -12790,6 +12800,7 @@ mod tests {
             0,
             &ScannerConfig::default(),
             100,
+            |_| None,
         );
 
         assert!(findings
@@ -12972,6 +12983,7 @@ mod tests {
                 0,
                 &config,
                 max_entries,
+                |_| None,
             )
             .iter()
             .map(|finding| finding.id)
@@ -12994,6 +13006,7 @@ mod tests {
             0,
             &config,
             issues.len() + 2,
+            |_| None,
         );
         assert_eq!(cut.len(), issues.len() + 2);
         assert!(cut[..issues.len()]
@@ -13073,6 +13086,7 @@ mod tests {
             0,
             &ScannerConfig::default(),
             1,
+            |_| None,
         );
 
         assert_eq!(findings.len(), 1);

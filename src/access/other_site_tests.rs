@@ -1586,6 +1586,23 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
     assert_eq!(site.findings().await.len(), 1);
 }
 
+/// The load of a journal scans its rows once more. Neither those of the check are
+/// to be told nor that of a Retest. What a page of the app sent is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_after_a_crash_lists_no_origin_of_the_check() {
+    let site = Site::with(|it| me(it, true)).await;
+    site.tried("/api/me", &[("cookie", ADA)], Some(NONE)).await;
+    let finding = site.findings().await.remove(0);
+    let checked = site.retested(finding.id).await;
+    assert_eq!(checked["result"], "still_there", "{checked}");
+    let told = site.app.listed_after_a_crash("CORS").await;
+    assert!(told.is_empty(), "{told:?}");
+    let other = ("origin", "https://partner.example.org");
+    site.captured("/api/orders", &[("cookie", ADA), other], None)
+        .await;
+    assert_eq!(site.app.listed_after_a_crash("CORS").await.len(), 1);
+}
+
 /// What HTTP says of a cookie can come later than the finding.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finding_has_what_is_known_of_the_cookie_now() {

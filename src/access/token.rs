@@ -67,7 +67,7 @@ use crate::{
 };
 
 /// The category of what it found, and the end of its rule.
-const TOKEN: &str = "token";
+pub(crate) const TOKEN: &str = "token";
 /// Those that forged ones go out for. The rest is named.
 const MOST_TOKENS: usize = 3;
 /// The key in both of its forms and its certificate, each with and without the last line
@@ -1568,31 +1568,21 @@ fn only_in(
     Some(one.as_str().to_string())
 }
 
-/// Takes out what the passive scan says of the tokens that this check made, by
-/// itself or in a Retest: the check says it.
-pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec<ScannerFinding>) {
-    let is_of_one = |it: &ScannerFinding| it.category == "jwt" && it.rule_id.is_empty();
-    let ids = findings.iter().filter(|it| is_of_one(it));
-    let ids: Vec<_> = ids.map(|it| Some(it.record_id)).collect();
-    if ids.is_empty() {
-        return;
+/// Whether the passive scan says this of a token that this check made, by itself or
+/// in a Retest: the check says it. `told` is what the checks found.
+pub(super) fn is_its_own(
+    one: &ScannerFinding,
+    record: &TransactionRecord,
+    told: &[ScannerFinding],
+) -> bool {
+    if one.category != "jwt" || !one.rule_id.is_empty() {
+        return false;
     }
-    let ours = |record: &TransactionRecord| {
-        let is_ours = record.notes.iter().any(|it| it == TOKEN_NOTE);
-        is_ours.then_some(record.id)
-    };
-    let ours = session.store.read_without_bodies(&ids, ours).await;
-    let ours: HashSet<Uuid> = ours.into_iter().flatten().collect();
-    let told = session.scanner.snapshot(None).await;
-    let is_told = |one: &ScannerFinding| {
-        let mut words = ["alg:none", "without a signature"].into_iter();
-        words.any(|it| one.title.contains(it))
-            && told
-                .iter()
-                .filter(|it| it.category == TOKEN)
-                .any(|it| (&it.host, &it.path) == (&one.host, &one.path))
-    };
-    findings.retain(|it| !(is_of_one(it) && (ours.contains(&it.record_id) || is_told(it))));
+    let mut words = ["alg:none", "without a signature"].into_iter();
+    let mut told = told.iter().filter(|it| it.category == TOKEN);
+    record.notes.iter().any(|it| it == TOKEN_NOTE)
+        || words.any(|it| one.title.contains(it))
+            && told.any(|it| (&it.host, &it.path) == (&one.host, &one.path))
 }
 
 /// Says what a check would send, or runs it and comes back with what it found.

@@ -6,6 +6,7 @@ use serde_json::json;
 use super::{
     super::{
         super::{
+            inputs::Retested,
             other_site,
             tests::{App, Stops, ADA, BOB},
         },
@@ -1176,7 +1177,7 @@ async fn an_origin_that_it_made_up_is_no_finding_of_its_own() {
     let mut found = crate::scanner::scan_transaction(write, &config);
     let of_cors = |all: &[ScannerFinding]| all.iter().any(|it| it.category == "cors");
     assert!(of_cors(&found));
-    other_site::without_its_own(session, &mut found).await;
+    Retested::of(session).await.leave_out(write, &mut found);
     assert!(!of_cors(&found), "{found:?}");
 }
 

@@ -17,7 +17,11 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::{
-    access::inputs::leads_to_made_up_site,
+    access::{
+        inputs::{leads_to_made_up_site, Retested},
+        other_site::OTHER_SITE,
+        token::TOKEN,
+    },
     model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE},
     recheck::{Checked, FindingCheck, Outcome},
     recon_sources::entity_decode,
@@ -393,6 +397,11 @@ impl ScannerFinding {
         [crate::templates::ACTIVE_RULE_PREFIX, AGENT_RULE_PREFIX]
             .iter()
             .any(|prefix| self.rule_id.starts_with(prefix))
+    }
+
+    /// Whether a check of Sniper wrote it that sends what the passive scan can see.
+    pub(crate) fn is_of_a_check(&self) -> bool {
+        [INPUTS, OTHER_SITE, TOKEN].contains(&&*self.category)
     }
 
     /// What the agent reads in place of the evidence. No name tells a password
@@ -847,12 +856,12 @@ impl ScannerStore {
             .collect()
     }
 
-    /// The requests that Check inputs has findings of. The live scan asks for them,
-    /// and a list can have 20,000 findings, too many to copy for a row.
-    pub(crate) async fn requests_of_inputs(&self) -> Vec<(Uuid, String)> {
+    /// What the checks found that the passive scan can see too. The live scan asks
+    /// for it, and a list can have 20,000 findings, too many to copy for a row.
+    pub(crate) async fn of_checks(&self) -> Vec<ScannerFinding> {
         let entries = self.entries.read().await;
-        let its = entries.iter().filter(|it| it.category == INPUTS);
-        its.map(|it| (it.record_id, it.title.clone())).collect()
+        let its = entries.iter().filter(|it| it.is_of_a_check());
+        its.cloned().collect()
     }
 }
 
@@ -1193,6 +1202,7 @@ pub struct Rescan {
     scanned: HashSet<Uuid>,
     jwt_secrets: jwt_secrets::Tried,
     history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+    told: Retested,
 }
 
 /// What a rescan asks of a record by itself, so that several are looked at at
@@ -1230,6 +1240,7 @@ impl Rescan {
             scanned: HashSet::new(),
             jwt_secrets: Default::default(),
             history: None,
+            told: Default::default(),
         }
     }
 
@@ -1267,6 +1278,12 @@ impl Rescan {
         history: Option<std::sync::Arc<crate::store::TransactionStore>>,
     ) -> Self {
         self.history = history;
+        self
+    }
+
+    /// Leaves out what the checks say of their own requests.
+    pub(crate) fn without(mut self, told: Retested) -> Self {
+        self.told = told;
         self
     }
 
@@ -1362,6 +1379,7 @@ impl Rescan {
                 found.extend(more);
             }
         }
+        self.told.leave_out(record, &mut found);
         for finding in found {
             let key = listed_key(&self.seen, &finding);
             match self.seen.entry(key) {

@@ -5945,18 +5945,14 @@ async fn rescan_findings(
         .with_templates(rescan_templates)
         .with_known_vulnerabilities(known)
         .with_history(Some(Arc::clone(&session.store)))
-        .with_scope(session.runtime.scope_lists().await);
+        .with_scope(session.runtime.scope_lists().await)
+        .without(crate::access::inputs::Retested::of(&session).await);
     let rules = rescan.rules();
-    let retested = crate::access::inputs::Retested::of(&session).await;
     let Some((rescan, unreadable)) = session
         .store
         .visit_records(
             rescan,
-            move |record| {
-                let mut found = rules.look(record)?;
-                retested.leave_out(record, &mut found);
-                Some(found)
-            },
+            move |record| rules.look(record),
             |rescan, record, found| rescan.add(record, found),
         )
         .await
@@ -5980,9 +5976,7 @@ async fn rescan_findings(
             .into_response();
     }
     let _mutation_guard = session.mutation_guard().await;
-    let (mut rescanned, scanned) = rescan.finish();
-    crate::access::other_site::without_its_own(&session, &mut rescanned).await;
-    crate::access::token::without_its_own(&session, &mut rescanned).await;
+    let (rescanned, scanned) = rescan.finish();
     let previous = session
         .scanner
         .snapshot(Some(state.config.max_entries))

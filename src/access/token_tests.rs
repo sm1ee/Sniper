@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::http::Method;
 use serde_json::json;
 
-use super::{super::tests::App, *};
+use super::{
+    super::{inputs::Retested, tests::App},
+    *,
+};
 use crate::model::MessageRecord;
 
 const SID: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
@@ -2366,6 +2369,9 @@ async fn the_scan_says_nothing_of_a_token_that_was_made_here() {
     nothing_twice().await;
     site.retested(&answer["finding"]).await;
     nothing_twice().await;
+    // Nor does the load of the journal, which scans its rows once more.
+    let told = site.app.listed_after_a_crash("JWT").await;
+    assert!(told.is_empty(), "{told:?}");
 }
 
 /// Nor does it repeat what the check said where the person tries such a token too.
@@ -2383,8 +2389,11 @@ async fn the_scan_does_not_repeat_what_the_check_said_of_an_address() {
         "application/json".parse().unwrap(),
     )]);
     for (path, count) in [("/api/me", 0), ("/api/you", 2)] {
-        let mut rescan = crate::scanner::Rescan::new(Default::default())
-            .with_history(Some(Arc::clone(&session.store)));
+        let rescan = || {
+            crate::scanner::Rescan::new(Default::default())
+                .with_history(Some(Arc::clone(&session.store)))
+        };
+        let (mut alone, mut beside) = (rescan(), rescan().without(Retested::of(session).await));
         for sent in [
             &[][..],
             &[own.clone()],
@@ -2400,18 +2409,23 @@ async fn the_scan_does_not_repeat_what_the_check_said_of_an_address() {
             let (body, long) = (DATA.as_bytes(), DATA.len());
             row.response = Some(MessageRecord::from_headers_and_body(&json, body, long));
             session.store.insert(row.clone()).await;
-            tokio::task::block_in_place(|| rescan.scan(&row));
+            tokio::task::block_in_place(|| {
+                alone.scan(&row);
+                beside.scan(&row);
+            });
         }
-        let (mut found, _) = rescan.finish();
-        found.retain(|it| it.category == "jwt");
-        let titles: Vec<_> = found.iter().rev().map(|it| &*it.title).collect();
+        let [alone, beside] = [alone, beside].map(|it| {
+            let (mut found, _) = it.finish();
+            found.retain(|it| it.category == "jwt");
+            found
+        });
+        let titles: Vec<_> = alone.iter().rev().map(|it| &*it.title).collect();
         let [accepted, same] = [
             "JWT accepted without a signature",
             "JWT without a signature gets the same answer",
         ];
         assert_eq!(titles, [accepted, same], "{path}");
-        without_its_own(session, &mut found).await;
-        assert_eq!(found.len(), count, "{path}");
+        assert_eq!(beside.len(), count, "{path}");
     }
 }
 

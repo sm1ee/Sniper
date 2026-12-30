@@ -7840,14 +7840,6 @@ fn scan_record_for_session(
         }
         let config = scanner.get_config().await;
         let mut findings = crate::scanner::scan_for_session(scan_session.id(), &record, &config);
-        let is_of_inputs = |it: &crate::scanner::ScannerFinding| {
-            crate::scanner::is_proved_by_inputs(it, &record)
-                || it.title == crate::scanner::OPEN_REDIRECT
-        };
-        if findings.iter().any(is_of_inputs) {
-            let retested = crate::access::inputs::Retested::of(&scan_session).await;
-            retested.leave_out(&record, &mut findings);
-        }
         if config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
             findings.extend(known_vulnerability_findings(&vulndata, &record).await);
         }
@@ -7863,11 +7855,19 @@ fn scan_record_for_session(
             let more = findings_in_history(&scan_session, &record, config.clone(), scope).await;
             crate::scanner::add_from_history(&mut findings, more);
         }
+        // What the checks found is looked up only for what they can have said.
+        let may_be_told = |it: &crate::scanner::ScannerFinding| {
+            crate::scanner::is_proved_by_inputs(it, &record)
+                || it.title == crate::scanner::OPEN_REDIRECT
+                || matches!(&*it.category, "cors" | "jwt")
+        };
+        if findings.iter().any(may_be_told) {
+            let retested = crate::access::inputs::Retested::of(&scan_session).await;
+            retested.leave_out(&record, &mut findings);
+        }
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
         }
-        crate::access::other_site::without_its_own(&scan_session, &mut findings).await;
-        crate::access::token::without_its_own(&scan_session, &mut findings).await;
         let mut accepted_findings = false;
         for finding in findings {
             accepted_findings |= scan_session

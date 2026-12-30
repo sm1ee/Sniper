@@ -949,6 +949,44 @@ async fn what_was_repaired_is_told_as_gone() {
     }
 }
 
+/// The load of a journal scans the row of a Retest once more, which has no note of
+/// the check. The row of the finding is in the file by then, and its body with it.
+#[tokio::test]
+async fn a_start_after_a_crash_lists_no_file_of_a_retest() {
+    const PATH: &str = r#"{"filter": {"q": "invoice.pdf"}}"#;
+    for in_a_body in [false, true] {
+        let app = serve(|q, _| open(&below(q), false)).await;
+        let id = match in_a_body {
+            true => post(&app, "POST", "application/json", PATH).await,
+            false => answered_by(&app, app.walk("/file?q=invoice.pdf", &[]).await).await,
+        };
+        run(&app, id, json!({ "can_change": true })).await.unwrap();
+        let found = listed(&app).await.remove(0);
+        app.session.persist().await.unwrap();
+        let shown = app.session.store.get(found.record_id).await.unwrap();
+        let send = |request| {
+            crate::proxy::try_send_replay_request_for_session(
+                Arc::clone(&app.state),
+                Arc::clone(&app.session),
+                request,
+                None,
+                None,
+                None,
+                crate::proxy::SentFrom::Replay,
+                &[],
+            )
+        };
+        send(shown.editable_request()).await.unwrap();
+        let told = app.listed_after_a_crash(" in response").await;
+        assert!(told.is_empty(), "{told:?} {}", found.title);
+        // What the person asks for elsewhere is told.
+        let mut other = shown.editable_request();
+        other.path = other.path.replacen('/', "/v2/", 1);
+        send(other).await.unwrap();
+        assert_eq!(app.listed_after_a_crash(" in response").await.len(), 1);
+    }
+}
+
 // An older version saved the text of the header and nothing else.
 #[tokio::test]
 async fn a_finding_of_an_older_version_keeps_its_condition() {

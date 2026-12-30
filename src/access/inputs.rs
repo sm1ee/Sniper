@@ -26,9 +26,9 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    ended_early, has_random_name, is_conditional, named, number_of,
+    ended_early, has_random_name, is_conditional, named, number_of, other_site,
     params::without_sent,
-    random_name, session_load_error,
+    random_name, session_load_error, token,
     verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
     wait_for, with_why, Sender, STOPPED,
 };
@@ -2217,28 +2217,40 @@ impl Run {
     }
 }
 
-/// The requests that the findings of this check are of. A Retest sends one again
-/// as the person or the agent, so its row has no note of this check, and the
-/// passive scan would say of it what the finding says.
+/// The requests that the findings of the checks are of. A Retest sends one again
+/// as the person or the agent, so its row has no note of a check, and the passive
+/// scan would say of it what the finding says. The live scan, a rescan and the load
+/// of a journal all ask here, also for what the rows with a note show.
+#[derive(Default)]
 pub(crate) struct Retested {
     asked: HashSet<[String; 5]>,
     /// The endpoints and the names of the values that lead to another site.
     leads: Vec<([String; 4], String)>,
+    /// What the other checks found.
+    others: Vec<ScannerFinding>,
 }
 
 impl Retested {
     pub(crate) async fn of(session: &SessionContext) -> Self {
-        let (mut asked, mut leads) = (HashSet::new(), Vec::new());
-        for (id, title) in session.scanner.requests_of_inputs().await {
-            let Some(record) = session.store.get(id).await else {
-                continue;
-            };
-            asked.insert(Self::asked(&record));
-            if let Some(name) = title.strip_suffix(LEADS_AWAY) {
-                leads.push((Self::endpoint(&record), name.to_lowercase()));
+        let mut all = Self::default();
+        for finding in session.scanner.of_checks().await {
+            let record = session.store.get(finding.record_id).await;
+            all.add(finding, record);
+        }
+        all
+    }
+
+    /// `record` is the row of the finding, with its body.
+    pub(crate) fn add(&mut self, finding: ScannerFinding, record: Option<TransactionRecord>) {
+        if finding.category != INPUTS {
+            self.others.push(finding);
+        } else if let Some(record) = record {
+            self.asked.insert(Self::asked(&record));
+            if let Some(name) = finding.title.strip_suffix(LEADS_AWAY) {
+                self.leads
+                    .push((Self::endpoint(&record), name.to_lowercase()));
             }
         }
-        Self { asked, leads }
     }
 
     fn endpoint(record: &TransactionRecord) -> [String; 4] {
@@ -2259,6 +2271,10 @@ impl Retested {
     }
 
     pub(crate) fn leave_out(&self, record: &TransactionRecord, found: &mut Vec<ScannerFinding>) {
+        found.retain(|it| {
+            !other_site::is_its_own(it, record, &self.others)
+                && !token::is_its_own(it, record, &self.others)
+        });
         let is_its_own = |it: &ScannerFinding| is_proved_by_inputs(it, record);
         if found.iter().any(is_its_own) && self.asked.contains(&Self::asked(record)) {
             found.retain(|it| !is_its_own(it));

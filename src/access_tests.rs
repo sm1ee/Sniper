@@ -8,7 +8,10 @@ use axum::{body::Bytes, http::Uri, response::IntoResponse};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::{config::AppConfig, model::MessageRecord, runtime::RuntimeSettingsUpdate};
+use crate::{
+    config::AppConfig, model::MessageRecord, runtime::RuntimeSettingsUpdate,
+    scanner::ScannerFinding,
+};
 
 // No key that a scanner of this repository could take for a real one.
 pub(super) const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
@@ -227,6 +230,24 @@ impl App {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the check did not end");
+    }
+
+    /// The titles with `of` in them that a start after a crash lists, without those
+    /// of the checks: the journal has the rows, and the file those of the last full
+    /// save.
+    pub(super) async fn listed_after_a_crash(&self, of: &str) -> Vec<String> {
+        self.session.persist_state_only().await.unwrap();
+        let (sessions, id) = (&self.state.sessions, self.session.id());
+        let read = sessions.load_context_read_only(id).unwrap();
+        let titles = |all: Vec<ScannerFinding>| {
+            let its = all.into_iter().filter(|it| !it.is_of_a_check());
+            let its = its.map(|it| it.title).filter(|it| it.contains(of));
+            its.collect::<Vec<_>>()
+        };
+        let read = titles(read.scanner.snapshot(None).await);
+        let opened = sessions.load_context(id).unwrap();
+        assert_eq!(titles(opened.scanner.snapshot(None).await), read);
+        read
     }
 
     /// The notes of the rows that were sent, and what each signed in with.

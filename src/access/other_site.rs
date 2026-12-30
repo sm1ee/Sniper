@@ -8,7 +8,7 @@
 //! server has to look at the origin itself: only its handshake goes out.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     sync::{Arc, LazyLock},
 };
 
@@ -1470,36 +1470,28 @@ pub(super) fn status(record: &TransactionRecord) -> String {
         .map_or("nothing".to_string(), |it| it.to_string())
 }
 
-/// Takes out what the passive scan says of the origins that this check sent, by
-/// itself or in a Retest, and Check change as another site: the check says it,
-/// and each run has other ones.
-pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec<ScannerFinding>) {
-    let is_of_one = |it: &ScannerFinding| it.category == "cors" && it.rule_id.is_empty();
-    let ids = findings.iter().filter(|it| is_of_one(it));
-    let ids: Vec<_> = ids.map(|it| Some(it.record_id)).collect();
-    if ids.is_empty() {
-        return;
+/// Whether the passive scan says this of an origin that this check sent, by itself
+/// or in a Retest, or Check change as another site: the check says it, and each run
+/// has other ones. `told` is what the checks found.
+pub(super) fn is_its_own(
+    one: &ScannerFinding,
+    record: &TransactionRecord,
+    told: &[ScannerFinding],
+) -> bool {
+    if one.category != "cors" || !one.rule_id.is_empty() {
+        return false;
     }
-    let ours = |record: &TransactionRecord| {
-        let has = |note: &str| record.notes.iter().any(|it| it == note);
-        let is_made_up = |it: &str| it == "null" || has_random_name(it);
-        let origin = record.request.header_value("origin");
-        let is_ours = has(OTHER_SITE_NOTE) || has(CHANGE_NOTE) && origin.is_some_and(is_made_up);
-        is_ours.then_some(record.id)
-    };
-    let ours = session.store.read_without_bodies(&ids, ours).await;
-    let ours: HashSet<Uuid> = ours.into_iter().flatten().collect();
-    let told = session.scanner.snapshot(None).await;
-    let is_told = |one: &ScannerFinding| {
-        told.iter()
-            .filter(|it| it.category == OTHER_SITE)
-            .any(|it| {
-                let origin = it.evidence.strip_prefix(ALLOWS);
-                origin.is_some_and(|origin| one.evidence == format!("ACAO: {origin}, ACAC: true"))
-                    && (&it.host, &it.path) == (&one.host, &one.path)
-            })
-    };
-    findings.retain(|it| !(is_of_one(it) && (ours.contains(&it.record_id) || is_told(it))));
+    let has = |note: &str| record.notes.iter().any(|it| it == note);
+    let is_made_up = |it: &str| it == "null" || has_random_name(it);
+    let origin = record.request.header_value("origin");
+    let is_ours = has(OTHER_SITE_NOTE) || has(CHANGE_NOTE) && origin.is_some_and(is_made_up);
+    let mut told = told.iter().filter(|it| it.category == OTHER_SITE);
+    is_ours
+        || told.any(|it| {
+            let origin = it.evidence.strip_prefix(ALLOWS);
+            origin.is_some_and(|origin| one.evidence == format!("ACAO: {origin}, ACAC: true"))
+                && (&it.host, &it.path) == (&one.host, &one.path)
+        })
 }
 
 /// Says what a check would send, or runs it and comes back with what it found.
