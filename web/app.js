@@ -38384,7 +38384,7 @@ function renderWsFrameList() {
     const isClient = frame.direction === "client_to_server";
     const way = isClient ? "To the server" : "From the server";
     const kind = frame.kind && frame.kind !== "text" ? `[${frame.kind}] ` : "";
-    const body = frame.body_encoding === "base64" ? "" : (frame.body || "").slice(0, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS);
+    const body = frame.body_encoding === "base64" ? renderFramePreview(frame) : (frame.body || "").slice(0, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS);
     const time = frame.captured_at
       ? new Date(frame.captured_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
       : "";
@@ -38469,8 +38469,12 @@ function renderWsFrameDetail() {
   els.wsFrameDetailPath.innerHTML = `<span class="${dirClass}">${dirLabel}</span> · ${escapeHtml(frame.kind || "")} · ${escapeHtml(sizeStr)}`;
   els.wsFrameDetailTitle.textContent = `Frame #${frame.index + 1}`;
 
-  let text = decodeWsFrameBody(frame);
+  if (frame.body_encoding === "base64") {
+    els.wsFrameDetailView.innerHTML = escapeHtml(renderBinaryFrameDetailText(frame));
+    return;
+  }
 
+  let text = frame.body || "";
   // Try to pretty-print JSON
   try {
     text = prettyJsonText(text);
@@ -38478,14 +38482,6 @@ function renderWsFrameDetail() {
   if (frame.preview_truncated) text += "\n\n[preview truncated]";
 
   els.wsFrameDetailView.innerHTML = renderCodeHtml(text, "pretty", "response");
-}
-
-function decodeWsFrameBody(frame) {
-  if (!frame || !frame.body) return "";
-  if (frame.body_encoding === "base64") {
-    return safeDecodeBase64(frame.body);
-  }
-  return frame.body;
 }
 
 function wsReplayMessageTypeForFrame(frame) {

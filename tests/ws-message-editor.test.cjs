@@ -6,7 +6,7 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { editorFixture, source, CM } = require("./replay-editor-fixture.cjs");
 const { openEditor } = require("./editor-view-fixture.cjs");
-const { appSource } = require("./frontend-test-helpers.cjs");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 const { plain } = require("./replay-workspace-fixture.cjs");
 
 const base64 = (bytes) => Buffer.from(bytes, "latin1").toString("base64");
@@ -41,7 +41,7 @@ function open(...messages) {
   });
   for (const name of ["UUID_PATTERN"]) f.context[name] = vm.runInContext(new RegExp(`^const ${name} = (.*);$`, "m").exec(appSource)[1], f.context);
   for (const name of ["renderReplay", "duplicateActiveReplayTab", "hydrateReplayTab", "snapshotWorkspaceState", "syncActiveWsReplayDraftFromDom",
-    "createWsReplayTab", "renderWsReplay", "renderWsSetupQueue", "renderWsFrameList", "renderWsStatus", "wsReplayRenderedFrameWindow", "formatWsFrameSize",
+    "createWsReplayTab", "renderWsReplay", "renderWsSetupQueue", "renderWsFrameList", "renderWsStatus", "wsReplayRenderedFrameWindow", "renderFramePreview", "formatWsFrameSize",
     "wsReplayDisplayHandshakeText", "wsReplayDisplayHandshakeHeaders", "wsReplayHostHeaderValue", "defaultWsPortForScheme", "joinAuthority", "isDefaultPortForScheme",
     "normalizeWsSetupItem", "limitWsSetupQueueItems", "appendWsSetupNotice", "truncateSetupLabel", "wsSetupItemFromCapturedFrame", "normalizeWsFrameKind",
     "normalizeWebsocketFrame", "normalizeWebsocketFrames", "getWsReplayFrames", "websocketFramesAreTruncated", "websocketFirstRetainedFrameIndex", "websocketRetainedFrameCount", "normalizeWebsocketCount", "normalizeWebsocketFrameIndex", "normalizeWsReplaySavedFrameIndex",
@@ -170,6 +170,21 @@ test("a message from the queue or the frames comes with its type and its bytes",
   page.openFrame(1);
   assert.equal(page.els.wsMessageType.value, "text");
   assert.deepEqual(await page.send(), ["text", SIP]);
+});
+
+test("a binary frame reads as in Capture", () => {
+  const els = { wsFrameDetail: {}, wsReplayFrameResizer: {}, wsFrameDetailPath: {}, wsFrameDetailTitle: {}, wsFrameDetailView: {}, frameDetailMeta: {}, frameDetailBody: {},
+    frameDetailResizer: { classList: { remove() {} } }, frameDetailPanel: { classList: { remove() {} } } };
+  for (const bytes of [BYTES, '{"a": 1}', "<b>\xff"]) {
+    const frame = { index: 0, direction: "client_to_server", kind: "binary", body: base64(bytes), body_preview: base64(bytes), body_size: bytes.length, body_encoding: "base64" };
+    const context = loadFunctions(["renderWsFrameDetail", "showFrameDetail", "renderBinaryFrameDetailText", "toHexDumpFromBytes", "base64ToBytes", "formatSize", "escapeHtml", "prettyJsonText"], {
+      els, getActiveReplayTab: () => ({ type: "websocket", wsSelectedFrameIndex: 0 }), getWsReplayFrames: () => [frame], formatWsFrameSize: String, renderCodeHtml: (text) => text,
+    });
+    context.renderWsFrameDetail();
+    context.showFrameDetail(frame);
+    assert.equal(els.wsFrameDetailView.innerHTML, els.frameDetailBody.innerHTML);
+    assert.ok(els.wsFrameDetailView.innerHTML.includes(base64(bytes)));
+  }
 });
 
 test("Undo stays in its tab and its reading, and brings a CR back", async () => {
