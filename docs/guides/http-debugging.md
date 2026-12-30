@@ -1018,7 +1018,7 @@ Right-click a GET or HEAD that a JWT signs in, in a header or a cookie, and choo
 **Check ▸ Check token…** to see whether the server looks at the signature. In Replay it is in the
 menu beside **Send**. The dialog says how many requests go out at most.
 
-**Try** sends the request as it is twice, without the token, and then with tokens that
+**Check** sends the request as it is twice, without the token, and then with tokens that
 nobody signed:
 
 | Token | Finding |

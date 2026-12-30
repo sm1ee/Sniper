@@ -10,7 +10,7 @@
   const fits = (row) => ["GET", "HEAD"].includes(row?.method) && row.status >= 200 && row.status < 300 && hasOne(row);
 
   const KIND = {
-    title: "Check token", path: "/api/access/token",
+    title: "Check token", start: "Check", path: "/api/access/token",
     line: ({ method, path }) => `${method} ${path}`,
     lines: () => [],
     next: root.SniperOtherSite.next,

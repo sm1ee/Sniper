@@ -5,6 +5,8 @@ const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 require("../web/at-once.js");
 const { finding, fits, open, wayLine } = require("../web/around.js");
+require("../web/other-site.js");
+const checkToken = require("../web/check-token.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -55,9 +57,9 @@ class Node {
   all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
 }
 
-async function dialog(answer, preview = () => plan) {
+async function dialog(answer, preview = () => plan, show = open) {
   const it = { asked: [], opened: [], found: [], runs: [], ids: 0, closes: 0 };
-  open({
+  show({
     document: { createElement: (tag) => new Node(tag) }, formatSize,
     sessionId: () => "s1",
     newId: () => `run-${it.ids += 1}`,
@@ -132,6 +134,15 @@ test("nothing is offered where nothing got through, and an error is said", async
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.lines()[1], "0 of at most 50 requests");
+});
+
+test("Check token has the word of its title on the button, as Check inputs has", async () => {
+  const it = await dialog(() => ({ ...plan, says: "Refused without a signature." }), () => plan, checkToken.open);
+  assert.deepEqual(it.buttons(), ["Cancel", "Check"]);
+  const run = it.submit();
+  assert.deepEqual(it.buttons(), ["Stop", "Check"]);
+  await run;
+  assert.deepEqual(it.buttons(), ["Check again", "Close"]);
 });
 
 test("Stop asks for what got through by then, and the window shows it", async () => {

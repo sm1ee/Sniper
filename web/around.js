@@ -30,7 +30,7 @@
   // What the dialog shows below the words of a result: a line for each request
   // that is worth a look, and what to do next.
   const AROUND = {
-    title: "Try ways around", path: "/api/access/around", line: refusalLine,
+    title: "Try ways around", start: "Try", path: "/api/access/around", line: refusalLine,
     lines: (result, app) => through(result).map((it) => [wayLine(it, app.formatSize), it.request]),
     next: (result, app) => through(result).slice(0, 1).map((it) => (
       ["Add finding…", () => app.askForFinding(it.request, finding(result, app.formatSize))])),
@@ -44,7 +44,7 @@
     says.setAttribute("role", "status");
     ways.hidden = true;
     body.append(what, says, ways);
-    const send = button("primary-action", "Try"), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
+    const send = button("primary-action", kind.start), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     send.disabled = true;
     footer.append(cancel, send);
@@ -97,7 +97,7 @@
       if (send.disabled) return;
       send.disabled = true;
       send.className = "primary-action";
-      send.textContent = "Try";
+      send.textContent = kind.start;
       ways.hidden = true;
       footer.replaceChildren(cancel, send);
       cancel.textContent = "Stop";
@@ -109,7 +109,7 @@
       cancel.textContent = "Close";
       send.disabled = false;
       send.className = "secondary-action run-again";
-      send.textContent = "Try again";
+      send.textContent = `${kind.start} again`;
       footer.replaceChildren(send, cancel);
       cancel.focus();
       if (result) draw(result);

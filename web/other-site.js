@@ -16,7 +16,7 @@
   }
 
   const KIND = {
-    title: "Try as another site", path: "/api/access/other-site",
+    title: "Try as another site", start: "Try", path: "/api/access/other-site",
     line: ({ method, path }) => `${method} ${path}`,
     lines: () => [],
     next,
