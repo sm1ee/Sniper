@@ -210,7 +210,8 @@ and `says` the same in words. `sent` counts all the requests that went out, and
 change something, such as a POST, needs `--once` and is sent once.
 
 The checks in the menu of a request have commands too. The links say what each one sends
-and what its results mean. `says` is the result in words, and `finding` one that it wrote:
+and what its results mean. Where an answer has `says`, that is the result in words, and
+`finding` is one that the check wrote:
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request) needs
   `--can-change` for a request that can change data, such as a POST. Each of `values` has
