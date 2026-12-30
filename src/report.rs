@@ -1,6 +1,6 @@
 //! Findings as a report in Markdown, ready to paste where a bug is told to the
-//! people who can fix it. It has only what the finding and its request say, and
-//! no value that signs in, nor the secret that a finding is about.
+//! people who can fix it. It has only what the finding, its request and its control
+//! say, and no value that signs in, nor the secret that a finding is about.
 
 use std::sync::{Arc, LazyLock};
 
@@ -18,9 +18,10 @@ use crate::{
     access::inputs::{self, Secret},
     agent::hidden::{from_its_key, Unseen, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
-    model::{BodyEncoding, MessageRecord, TransactionRecord},
+    model::{BodyEncoding, HeaderRecord, MessageRecord, TransactionRecord},
     scanner::{self, ScannerFinding},
     session::SessionContext,
+    sign_ins::may_sign_in,
     state::AppState,
     store::host_without_default_port,
 };
@@ -33,6 +34,8 @@ const MOST: usize = 100;
 const LINES: usize = 30;
 /// Those on either side of it, where a rule found it by itself.
 const BESIDE: usize = 2;
+/// Stands for a value that signs in, as `inputs` writes it.
+const HIDDEN: &str = "[hidden]";
 /// Stands for lines that are left out.
 const CUT_OUT: &str = "[...]";
 /// Stands for a body that can have more secrets than anybody finds.
@@ -123,6 +126,11 @@ async fn markdown(
     let (mut steps, mut rest) = (String::new(), String::new());
     // What is hidden in the request and in its answer.
     let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
+    let check = finding.check.as_ref();
+    let mut control = None;
+    if let Some(check) = check.filter(|_| record.is_some()) {
+        control = session.store.get(check.control_id).await.zip(Some(check));
+    }
     if let Some(mut record) = record {
         let is_changed = as_the_site_answered(&mut record);
         // What one finding of an answer hides, the report of each other does.
@@ -142,8 +150,22 @@ async fn markdown(
         let request = hide(text.clone(), start, &titles).await;
         hidden.extend(zeroed(&text, &request));
         let host = host_without_default_port(&record.host, &record.scheme);
+        // Whose a request is: by the name of its sign-in, or of nobody.
+        let whose = async |name: Option<&String>, headers: &[HeaderRecord], sent: &str| {
+            let is_open =
+                || !may_sign_in(headers) && !sent.contains('\0') && !sent.contains(HIDDEN);
+            match name {
+                Some(name) => format!(" as {}", without_tags(&hide(name.clone(), 0, &[]).await)),
+                None if is_open() => " signed out".to_string(),
+                None => String::new(),
+            }
+        };
+        let who = match &control {
+            Some((_, it)) => whose(it.sign_in.as_ref(), &record.request.headers, &path).await,
+            None => String::new(),
+        };
         steps = format!(
-            "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`:\n\n{}",
+            "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`{who}:\n\n{}",
             record.scheme,
             fenced(&request),
         );
@@ -209,8 +231,32 @@ async fn markdown(
             };
             rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
         }
+        if let Some((mut control, check)) = control {
+            as_the_site_answered(&mut control);
+            let fields = inputs::password_fields(session, &control).await;
+            let secrets = inputs::secrets_to_hide(&control, &fields);
+            let also = scanner::scan_for_report(&control);
+            titles.extend(also.into_iter().map(|it| it.title));
+            let sent = format!("{} {}", control.method, control.path);
+            let sent = inputs::without(&sent, &secrets);
+            let shown = hide(sent.clone(), 0, &titles).await;
+            hidden.extend(secrets.into_iter().map(|it| it.value));
+            hidden.extend(zeroed(&sent, &shown));
+            let shown = long_first(hidden.clone())
+                .iter()
+                .fold(shown, |shown, value| shown.replace(value, "\0"));
+            let headers = &control.request.headers;
+            let who = whose(check.control_sign_in.as_ref(), headers, &shown).await;
+            let answered = control.response.and(control.status);
+            let answered = answered.map_or("no answer".into(), |it| it.to_string());
+            rest += &format!(
+                "\n{}. What is normal: {}{who} gets {answered}.\n",
+                if rest.is_empty() { 2 } else { 3 },
+                code(&cut_line(&shown, 0)),
+            );
+        }
     }
-    if let Some(last) = finding.check.as_ref().and_then(|check| check.last.as_ref()) {
+    if let Some(last) = check.and_then(|check| check.last.as_ref()) {
         let at = last.at.format("%Y-%m-%d %H:%M");
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }
@@ -225,7 +271,7 @@ async fn markdown(
     head += &steps;
     rest += &section("Impact", &impact);
     rest += &section("Fix", &fix);
-    let is_hidden = |text: &&String| text.contains('\0') || text.contains("[hidden]");
+    let is_hidden = |text: &&String| text.contains('\0') || text.contains(HIDDEN);
     if [&head, &rest].iter().any(is_hidden) {
         head += "\nValues whose name says that they sign in are replaced with `[hidden]`.\n";
     }
@@ -845,6 +891,126 @@ Everybody reads every order.
 Check the owner.
 "
         );
+    }
+
+    /// Who reads one request alone cannot tell what is wrong with its answer.
+    #[tokio::test]
+    async fn a_report_says_what_is_normal() {
+        const OWN: &str = "Xq7Lm2Vt9Rk4Wz8N";
+        let answer = |body: &str| message(&[("content-type", "application/json")], body.as_bytes());
+        let cookie = format!("session={OWN}");
+        let (signed_in, out) = (&[("cookie", &*cookie)][..], &[][..]);
+        // Who sent each, the path of the control with its status, and what is said of the two.
+        for (who, sent, path, status, is_at, says) in [
+            (
+                [Some("sam"), Some("omar")],
+                [signed_in, signed_in],
+                format!("/orders/2001?access_token={OWN}"),
+                Some(403),
+                " as sam",
+                "`POST /orders/2001?access_token=[hidden]` as omar gets 403.",
+            ),
+            (
+                [Some("sam"), None],
+                [signed_in, out],
+                "/orders/1042".to_string(),
+                Some(401),
+                " as sam",
+                "`POST /orders/1042` signed out gets 401.",
+            ),
+            // Signed in by its address, which is the last that anybody would call signed out.
+            (
+                [Some("sam"), None],
+                [signed_in, out],
+                format!("/orders/1042?access_token={OWN}"),
+                Some(200),
+                " as sam",
+                "`POST /orders/1042?access_token=[hidden]` gets 200.",
+            ),
+            // Nobody knows whose it is, or it is of nobody and is given the data.
+            (
+                [None, None],
+                [out, signed_in],
+                format!("/reset/{TOKEN}"),
+                None,
+                " signed out",
+                "`POST /reset/[hidden]` gets no answer.",
+            ),
+        ] {
+            let (state, session) = fixture().await;
+            let mut control = TransactionRecord::http(
+                chrono::Utc::now(),
+                "POST".into(),
+                "https".into(),
+                "shop.example.com:443".into(),
+                path.clone(),
+                status,
+                1,
+                message(sent[1], b""),
+                status.map(|_| answer("{}")),
+                vec![],
+                None,
+                None,
+            );
+            // Not what a rule made of it.
+            if status.is_some() {
+                control.original_response = control.response.clone();
+                (control.original_status, control.status) = (status, Some(299));
+            }
+            let check = FindingCheck {
+                control_id: control.id,
+                control: format!("POST https://shop.example.com{path}"),
+                signed_id: None,
+                shows: vec![],
+                leads_to: None,
+                sign_in: who[0].map(Into::into),
+                control_sign_in: who[1].map(Into::into),
+                was_there: true,
+                last: None,
+            };
+            let request = || message(sent[0], b"");
+            let words = |it: &mut ScannerFinding| {
+                it.path = "/orders/1042".into();
+                it.detail = format!("Not as {path} is.");
+            };
+            let id = found(&session, (request(), Some(answer("{}"))), |it| {
+                words(it);
+                it.check = Some(check.clone());
+            })
+            .await;
+            // It is no longer in HTTP.
+            let (_, without) = report_of(&state, &[id]).await;
+            session.store.insert(control).await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(
+                report.contains(&format!(
+                    "1. Send this request to `https://shop.example.com`{is_at}:\n"
+                )),
+                "{report}"
+            );
+            assert!(
+                report.contains(&format!("\n```\n\n3. What is normal: {says}\n")),
+                "{report}"
+            );
+            for value in [OWN, TOKEN] {
+                assert!(!report.contains(value), "{value}: {report}");
+            }
+            assert!(!without.contains("What is normal"), "{without}");
+            assert!(
+                without.contains("to `https://shop.example.com`:\n"),
+                "{without}"
+            );
+
+            // Without an answer there is no step for it.
+            let id = found(&session, (request(), None), |it| {
+                words(it);
+                it.title = "Unanswered".into();
+                it.check = Some(check);
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(report.contains("\n\n2. What is normal: `"), "{report}");
+        }
     }
 
     #[tokio::test]

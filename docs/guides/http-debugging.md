@@ -527,7 +527,8 @@ findings** forgets them.
 
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
-shows it, and what the last retest said. On a closed row it takes all of them, up to
+shows it, and what the last retest said. A finding with a control has that too, with who
+sent which: "What is normal: `GET /orders/1042` as omar gets 404." On a closed row it takes all of them, up to
 100. Values whose name says that they sign in are replaced with `[hidden]`, and so is the
 code of a link that has `reset`, `verify`, `activate`, `confirm` or `password` before it in
 the path, also in `Referer` and `Location`. A code that does not look random is shown, and
