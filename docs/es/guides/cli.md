@@ -35,6 +35,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -46,6 +48,10 @@ sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` abre la petición en una pestaña de Replay y no envía nada;
+`replay send` la envía. En una plantilla del Fuzzer, `§` va a ambos lados de lo
+que sustituyen los payloads.
 
 El relé TCP y UDP está en `sniper-cli tcp`; consulta la
 [guía de relé TCP y UDP](../../guides/tcp-relay.md).
@@ -238,7 +244,8 @@ escribió la comprobación:
   que lleve la petición y qué no se prueba.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`
   contiene los nombres que hicieron algo, y `came` es `changes`, `comes_back` o
-  `unclear`.
+  `unclear`. `from_the_cache` es la fila en la que una caché dio a otros el
+  valor de una cabecera.
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) y
   [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run`
   cuenta lo que envían.

@@ -76,9 +76,9 @@ SNIPER_DATA_DIR=/tmp/sniper-test sniper-cli --output compact session list
 ```
 
 Si ninguna instancia usa ese directorio, la CLI sale con código `6` y
-`could not discover`. En macOS, el binario sin ventana `sniper` solo se obtiene
-compilando desde el código fuente; el paquete de la app incluye `sniper-desktop`
-y `sniper-cli`.
+`could not discover`. Una copia instalada también tiene el servidor sin ventana:
+`sniper-server` en macOS, dentro de la app y en tu `PATH` si la instalaste con
+Homebrew, y `sniper` en Windows y Linux.
 
 `--api http://127.0.0.1:PORT`, o `SNIPER_API_ADDR` con el mismo valor, omite la
 detección y consulta esa dirección directamente. Indica el puerto a Claude Code
@@ -114,8 +114,11 @@ sniper-cli --output compact capture intercept forward --id <uuid> --yes
 
 `intercept_scope_only` es `true` por defecto, así que una petición fuera del
 Scope pasa de largo sin error. Configura primero el Scope para tu objetivo.
-`capture intercept off` reenvía lo que siga retenido, igual que el interruptor
-en la UI.
+Después queda retenida la respuesta a la petición que reenvíes. Déjala pasar con
+`capture response-intercept list` y
+`capture response-intercept forward --id <uuid> --yes`, o apaga la retención:
+`capture intercept off --yes` reenvía lo que siga retenido, igual que el
+interruptor en la UI.
 
 **«Reenvía ese 404 y dime si se repite.»**
 

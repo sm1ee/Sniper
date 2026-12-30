@@ -27,6 +27,12 @@ mismo directorio sale con
 siguientes en una instancia temporal con su propio directorio y puertos, no en
 tu sesión habitual. Su interfaz está en `http://127.0.0.1:18901`.
 
+Los comandos usan una compilación release: ejecuta antes
+`cargo build --release --bins` en una copia del repositorio. Con una copia
+instalada, escribe `sniper-cli` en lugar de `./target/release/sniper-cli`, y en
+lugar de `./target/release/sniper`, `sniper-server` en macOS y `sniper` en los
+demás sistemas.
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-http \
 SNIPER_UI_ADDR=127.0.0.1:18901 \
@@ -564,7 +570,9 @@ contiene. **Rescan** no lo recupera. **⋯ ▸ Hidden** lista los ocultos, con
 
 **Copy report**, en el menú de una fila, redacta el hallazgo en Markdown para un
 programa de bug bounty: qué falla, la petición que hay que enviar, la parte de
-la respuesta que lo demuestra y el resultado del último **Retest**. En una fila
+la respuesta que lo demuestra y el resultado del último **Retest**. Si el
+hallazgo tiene un control, el informe también lo incluye, e indica quién envió
+cada petición: «What is normal: `GET /orders/1042` as omar gets 404.» En una fila
 plegada los incluye todos, hasta 100. Los valores cuyo nombre dice que inician
 sesión se sustituyen por `[hidden]`, igual que el código de un enlace que lleva
 antes `reset`, `verify`, `activate`, `confirm` o `password` en la ruta, también
@@ -614,7 +622,8 @@ from now** en **Filter**, y después haz clic en la página. La lista muestra so
 las peticiones que empezaron después de ese momento, junto a **Since 21:40**.
 Pulsa de nuevo para volver a empezar, y Esc o su × para terminar. Cada sesión
 conserva su propio momento hasta que se cierra la ventana. Desde la CLI,
-`capture http list --since` acepta una hora o `30s`.
+`capture http list --since` acepta `30s`, `1h` o una hora con su zona, como
+`2026-12-30T21:40:00+09:00`.
 
 ## Filtrar por Scope
 
@@ -694,9 +703,8 @@ mismo vale para `fuzzer set-template` y el Fuzzer.
 
 Una petición leída con `--request-file` o `--stdin` no tiene esquema propio.
 `--scheme`, o el esquema de una URL pasada a `--host`, lo fija y no cuenta como
-sobrescritura. Sin ninguno de los dos va por HTTPS, sea cual sea el puerto. Una
-petición así puede ir a `127.0.0.1` por HTTP en claro si `--host` y `--port`
-coinciden con su cabecera `Host:`.
+sobrescritura. Sin ninguno de los dos va por HTTPS, sea cual sea el puerto, así
+que pasa `--scheme http` para un servidor local por HTTP en claro.
 
 `--label` en `replay open` y `replay update` nombra la pestaña, para que un
 agente que envía varias peticiones marque qué prueba cada una:
@@ -757,8 +765,9 @@ que espera 10 segundos sale sin los demás.
 
 Las respuestas no demuestran una condición de carrera: veinte 200 son correctos
 en un «me gusta» que cuenta una sola vez. **Look at** es un GET que muestra lo
-que hacen las peticiones, como el saldo, o una consulta GraphQL. Sale dos veces
-antes que ellas y una vez dos segundos después, y el resultado dice lo que
+que hacen las peticiones, como el saldo, o una consulta GraphQL. Tiene que haberse
+capturado con una cookie u otro inicio de sesión y una respuesta 2xx. Sale dos
+veces antes que ellas y una vez dos segundos después, y el resultado dice lo que
 muestra: `10 of 10 gave 200. balance: 100 → -500.` Lo que difiere entre las dos
 primeras lecturas se omite, salvo un número:
 `stock: 497 → 96, by itself -1 each time`. Si la página vino de una caché, el
@@ -791,6 +800,23 @@ al navegador de esa sesión: cuando el navegador recibe un token nuevo, lo lleva
 la siguiente petición en la que Sniper pone ese inicio de sesión, también a
 mitad de un ataque del Fuzzer o de una comprobación. Cualquier otro inicio de
 sesión, y un valor que hayas reescrito tú, queda como está hasta que lo cambies.
+
+Una comprobación de un GET o HEAD antiguo sale con el token más reciente de la
+misma cuenta, y el diálogo nombra el inicio de sesión. El historial HTTP tiene
+que tener la respuesta que dio el token antiguo. Lo mismo hace **Retest** cuando
+el token del hallazgo ya caducó, si su control se autenticaba con ese mismo
+token: el resultado dice entonces `with a newer token`. Todo lo demás sale tal
+como se capturó: una petición que escribe o cierra la sesión, un token que se
+estaba probando, un hallazgo sobre un token y una petición que lleva su token
+también en la dirección. Si una comprobación termina con la sesión cerrada y el
+historial HTTP tiene un inicio de sesión más reciente, pero Sniper no puede
+saber si es de la misma cuenta, nombra la petición: mira de quién es y pulsa
+**Update**.
+
+Los tokens con un valor que es nuevo cada vez, como los de Entra ID y Keycloak,
+no permiten saber que son de una misma cuenta. Una petición antigua con uno de
+ellos sale tal como se capturó, y nada indica que haya uno más reciente: envíala
+con el inicio de sesión guardado y comprueba después esa petición nueva.
 
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
@@ -847,7 +873,9 @@ entreguen también sin sesión iniciada. Es solo una pista: puede que los datos
 sean para todos los usuarios. Si sin sesión iniciada también sale **Same**, o
 casi lo mismo, la página es pública. Si **Owner** no tiene nombre, mira de quién
 son los datos: pueden ser de una cuenta que marcaste. Cuando el dueño parece
-tener la sesión cerrada o no recibe un 2xx, no se prueba con nadie más.
+tener la sesión cerrada o no recibe un 2xx, no se prueba con nadie más. Las filas
+que destacan van primero y, entre ellas, las de lo que una cuenta rara vez
+recibe: un compañero recibe lo mismo en casi todas partes.
 
 Una sesión conserva sus últimas 20 comprobaciones, o menos si suman más de 5000
 endpoints. Las peticiones de esta comprobación, y las de todas las que se
@@ -992,6 +1020,10 @@ sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
 sniper-cli access change --tab-id <tab-id> --as-another-site --yes
 ```
 
+Sin `--look` usa un GET capturado de lo que cambia la petición. Si el historial
+HTTP no tiene ninguno, no sale nada: abre antes esa página en el navegador, o
+indica otro GET.
+
 <a id="trying-ways-around-a-403"></a>
 ### Probar formas de evitar un 403
 
@@ -1118,6 +1150,12 @@ La clave pública sale del historial HTTP: un JWKS, un certificado o un PEM del
 sitio o del emisor. Si el resultado dice que la clave no se probó, abre la
 dirección que la tiene, como el JWKS del emisor, y comprueba otra vez.
 
+Una comprobación es de una sola petición, y otra carpeta del host puede tener
+otro verificador. Debajo del resultado se indica dónde más tiene el historial
+HTTP un token de la misma cuenta, en tres sitios como máximo:
+`The same token also signs in /api/v1 (12 requests). Not checked there.` Pulsa
+esa línea para abrir una de estas peticiones.
+
 Qué no hace:
 
 - No envía ningún token a nombre de otra persona: una aplicación que no lee la
@@ -1159,7 +1197,8 @@ indica cuántas peticiones salen.
 Antes de pulsar **Check**:
 
 - **Puede cambiar datos.** Cada petición de un POST, PUT, PATCH o DELETE puede
-  hacerlo.
+  hacerlo. Lo que haya creado se queda en el servidor, y el resultado dice
+  cuántas respuestas fueron 201.
 - **Puede bloquear una cuenta.** Una contraseña, un PIN o un código de la
   petición sale tal como se capturó, una y otra vez, y puede que ya no sea
   correcto.
@@ -1239,7 +1278,8 @@ redirecciones y las cabeceras que ya se habían encontrado.
 plantilla, un archivo, una redirección y una cabecera. Para los demás, elige
 **Check inputs…** otra vez. De un POST solo sale la petición con el fallo, una
 vez, así que **Gone** puede ser una sesión terminada cuya respuesta se parece a
-la capturada, y **Still there**, un servidor que falla siempre.
+la capturada, y **Still there**, un servidor que falla siempre con la misma
+respuesta.
 
 Con `sniper-cli`, `--yes` también confirma que una contraseña puede volver a
 salir, y una petición que puede cambiar datos necesita `--can-change`. El agente
@@ -1355,8 +1395,11 @@ El directorio de datos contiene `certificates/`, `sessions/`,
 `runtime-state.json`, `startup-settings.json` y `ui-settings.json`. Cada
 directorio de sesión contiene `snapshot.json`, `state.json`, `workspace.json`, `fuzzer.json`,
 `transactions.ndjson`, `transactions.meta.ndjson` y dos archivos `.journal`.
-Sniper lee los cuerpos desde `transactions.ndjson` por desplazamiento en bytes,
-así que no edites estos archivos mientras Sniper esté en ejecución.
+Cuando se usan, los inicios de sesión guardados están en `sign-ins.json`, la
+conversación del panel Agent en `agent.json` y las conexiones del relé en
+`tcp-history/`. Sniper lee los cuerpos desde `transactions.ndjson` por
+desplazamiento en bytes, así que no edites estos archivos mientras Sniper esté
+en ejecución.
 
 ## Qué devuelve la CLI
 
@@ -1371,8 +1414,9 @@ cualquier proceso ejecutado con tu usuario puede leer la captura. Si
 necesitan el token inicial de un solo uso que Sniper imprime al arrancar.
 
 Sin `--api`, `sniper-cli` se conecta a la instancia indicada en
-`runtime-state.json` dentro del directorio de datos por defecto, que puede no
-ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
+`runtime-state.json` dentro del directorio de datos: `$SNIPER_DATA_DIR` si está
+definida y, si no, el directorio por defecto, cuya instancia puede no ser la que
+iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
 
 ## Qué no hace esto
 

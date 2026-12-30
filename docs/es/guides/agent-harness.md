@@ -49,6 +49,12 @@ directorio de datos. Sin su propio `SNIPER_DATA_DIR`, una instancia o bien se
 niega a arrancar (`another Sniper runtime is already using data dir ...`) o, si
 no hay nada más en marcha, se engancha a la sesión real del operador.
 
+Los comandos usan una compilación release: ejecuta antes
+`cargo build --release --bins` en una copia del repositorio. Con una copia
+instalada, escribe `sniper-cli` en lugar de `./target/release/sniper-cli`, y en
+lugar de `./target/release/sniper`, `sniper-server` en macOS y `sniper` en los
+demás sistemas.
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
 SNIPER_UI_ADDR=127.0.0.1:18927 \
@@ -101,7 +107,8 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 `api.body` es lo que envía la llamada. Un dry run no lee ningún archivo ni
 stdin, así que solo menciona las líneas que vienen de ahí, sin mostrarlas.
 `--pattern` y `--exclude` reemplazan cada uno su lista; un patrón que no nombra
-ningún host se rechaza antes de enviar nada.
+ningún host se rechaza antes de enviar nada. Un patrón no lleva puerto: este
+cubre todos los puertos de `127.0.0.1`, y la respuesta lo dice en `note`.
 
 En lugar de `--api`, la CLI acepta `SNIPER_API_ADDR=http://127.0.0.1:18927` o
 `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, con lo que localiza la instancia en
@@ -152,7 +159,8 @@ solo uso que Sniper imprime al arrancar.
 
 ## Límites
 
-- Usa el binario sin ventana `sniper` dentro de un harness.
+- Usa el binario sin ventana `sniper` (`sniper-server` en macOS) dentro de un
+  harness.
 - `sniper-cli` no arranca ninguna instancia. Sale con `API_UNAVAILABLE` si no
   hay nada escuchando.
 - Las instancias de harness en paralelo necesitan un directorio de datos y un
