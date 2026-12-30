@@ -75,10 +75,13 @@ const IF_IT_MOVES: usize = 5;
 /// there is room.
 const FOR_A_NAME: usize = 26;
 const NAMES_FOUND: usize = 8;
-/// And for a header that comes back, to see whether a cache gives it to others, with
-/// those that show before whether the cache looks at the names of an address.
+/// And for a header that comes back, to see whether a cache gives it to others.
 const FOR_THE_CACHE: usize = 3;
-const BEFORE_THE_CACHE: usize = 2;
+/// How often one address is asked for until a cache has it: some keep only what was asked
+/// for a few times, and several can answer in turn. Then so many others are asked for.
+const UNTIL_IT_IS_KEPT: usize = 6;
+const OTHER_ADDRESSES: usize = 4;
+const BEFORE_A_GUESS: usize = UNTIL_IT_IS_KEPT + 2 * OTHER_ADDRESSES;
 const ONE_ANSWER: &str = "a cache gives one answer whatever names the address has";
 /// How often a page may become another one within one group.
 const MOST_MOVES: usize = 2;
@@ -526,8 +529,9 @@ impl Plan {
     /// The most requests that go out.
     pub(crate) fn sends(&self) -> usize {
         let for_the_cache = match self.part {
-            Part::Query => 0,
-            Part::Headers => BEFORE_THE_CACHE + NAMES_FOUND * FOR_THE_CACHE,
+            Part::Query => BEFORE_A_GUESS,
+            // Once more for whoever is signed out.
+            Part::Headers => 2 * BEFORE_A_GUESS + NAMES_FOUND * FOR_THE_CACHE,
         };
         let for_lists: usize = self.lists.iter().map(List::sends).sum();
         let for_names = 3 + self.for_the_names() + NAMES_FOUND * FOR_A_NAME;
@@ -547,7 +551,12 @@ impl Plan {
 
     /// How many go out where no name does anything.
     fn usual(&self) -> usize {
-        3 + self.for_the_names() + self.lists.iter().map(List::usual).sum::<usize>()
+        let for_the_cache = match &self.captured {
+            Some(it) if cache_of(it).0 => UNTIL_IT_IS_KEPT,
+            _ => 0,
+        };
+        let for_lists = self.lists.iter().map(List::usual).sum::<usize>();
+        3 + for_the_cache + self.for_the_names() + for_lists
     }
 
     fn for_the_names(&self) -> usize {
@@ -890,6 +899,8 @@ struct Run {
     stirred: Option<News>,
     /// Whether names did something that none of them does alone.
     together: bool,
+    /// Whether a cache was seen to tell addresses with other names apart.
+    apart: bool,
     /// The bytes that the names of one request have.
     room: usize,
     found: Vec<(String, Does, Answer)>,
@@ -928,6 +939,7 @@ impl Run {
             still,
             stirred: None,
             together: false,
+            apart: false,
             found: Vec::new(),
             kept: Vec::new(),
             unclear: Vec::new(),
@@ -987,6 +999,10 @@ impl Run {
     }
 
     async fn guess(&mut self) -> Result<(), Ended> {
+        let captured = self.asker.captured.iter();
+        if captured.chain([&self.base]).any(|it| cache_of(it).0) {
+            self.apart = self.tells_apart(&self.plan.request.clone()).await?;
+        }
         self.look_in_lists().await?;
         self.fit().await?;
         for group in groups(&self.plan.names, self.room) {
@@ -1011,6 +1027,49 @@ impl Run {
         self.ask_the_cache().await
     }
 
+    /// Whether the cache tells addresses with other names apart, for whoever asks as this
+    /// request does. One that does not would give the answer to a guess to everybody, so it
+    /// is asked before any goes out. Nothing shows it where the cache keeps none of these.
+    async fn tells_apart(&mut self, asks: &AtOnceRequest) -> Result<bool, Ended> {
+        let kept = self.elsewhere(asks);
+        let mut is_kept = false;
+        for at in 0..UNTIL_IT_IS_KEPT {
+            if at == 1 {
+                // `Age: 0` does not say that it was kept.
+                a_second().await;
+            }
+            is_kept = self.is_from_the_cache(&kept).await?;
+            if is_kept {
+                break;
+            }
+        }
+        if !is_kept {
+            return Ok(false);
+        }
+        // One new address says little: it can have come to a cache that has nothing yet.
+        for _ in 0..OTHER_ADDRESSES {
+            if self.is_from_the_cache(&self.elsewhere(asks)).await? {
+                return Err(ONE_ANSWER.to_string());
+            }
+            if !self.is_from_the_cache(&kept).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The request at an address that nobody asked for before.
+    fn elsewhere(&self, asks: &AtOnceRequest) -> AtOnceRequest {
+        let mut asks = asks.clone();
+        asks.request.path = self.plan.with(&[]).0.request.path;
+        asks
+    }
+
+    async fn is_from_the_cache(&mut self, asks: &AtOnceRequest) -> Result<bool, Ended> {
+        let answer = self.asker.send(asks).await?;
+        Ok(answer.is_some_and(|it| cache_of(&it).1))
+    }
+
     /// Whether a cache gives a page with the value of a header to others. The header goes to
     /// an address that nobody else asks for, as each guess does, and then the same address
     /// is asked for without it and signed out: a value that comes back there was kept.
@@ -1030,20 +1089,16 @@ impl Run {
         let (sender, place) = (&self.asker.sender, &self.plan.place);
         let request = &mut others.request;
         put_as(&sender.state, &sender.session, request, None, place).await?;
-        let has_a_session = others.request.headers != own.request.headers;
-        // Many caches keep nothing of whoever has a session, so nothing has shown yet
-        // whether this one looks at the names of an address.
-        for _ in (0..BEFORE_THE_CACHE).filter(|_| has_a_session) {
-            let mut asks = others.clone();
-            asks.request.path = self.plan.with(&[]).0.request.path;
-            let answer = self.asker.send(&asks).await?;
-            if answer.is_some_and(|it| cache_of(&it).1) {
-                return Err(ONE_ANSWER.to_string());
-            }
-        }
+        let is_one = others.request.headers == own.request.headers;
+        // Many caches keep nothing of whoever has a session, so what they do for others has
+        // not shown yet. Some pages are there for whoever has a session alone.
+        let is_safe = match is_one {
+            true => self.apart,
+            false => self.tells_apart(&others).await?,
+        };
+        let who = [(&others, is_safe), (&own, self.apart && !is_one)];
         for name in names {
-            // Some pages are there for whoever has a session alone.
-            for who in std::iter::once(&others).chain(has_a_session.then_some(&own)) {
+            for (who, _) in who.iter().filter(|it| it.1) {
                 let (mut asks, pairs) = self.plan.with(std::slice::from_ref(&name));
                 let headers = who.request.headers.iter().cloned();
                 let old = ..own.request.headers.len();

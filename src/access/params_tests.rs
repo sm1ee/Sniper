@@ -1201,6 +1201,10 @@ struct Cached {
     says: [(&'static str, &'static str); 2],
     /// How often an address is asked for before it is kept.
     after: usize,
+    /// How many of them there are, each with what it keeps, that answer in turn.
+    caches: usize,
+    /// The captured request, which has a session or none.
+    has_a_session: bool,
     /// The page is there for whoever is signed in alone.
     is_private: bool,
     told: &'static str,
@@ -1229,6 +1233,8 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
         key,
         says: x_cache,
         after: 1,
+        caches: 1,
+        has_a_session: true,
         is_private: false,
         told,
         found,
@@ -1286,14 +1292,42 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
         },
         of("nothing is kept", |_| None, "1 name found.", &[BACK]),
         of("it does not look at the query", path, IGNORES, &[]),
-        // Some keep what was asked for a few times, or 17 times before the last two go out.
+        // Some keep what was asked for a few times, or so often that a guess is the first.
         Cached {
             after: 4,
             ..of("nor does this one, which begins late", path, IGNORES, &[])
         },
         Cached {
-            after: 17,
+            after: 23,
             ..of("nor this one, which begins at the end", path, IGNORES, &[BACK])
+        },
+        // The value then stood in the page of each visitor for as long as it was kept.
+        Cached {
+            after: 3,
+            ..of(
+                "it does not look at the query, begins late and keeps nothing of a session",
+                |it| path(it).filter(|_| !it.headers.contains_key("cookie")),
+                IGNORES,
+                &[BACK],
+            )
+        },
+        Cached {
+            caches: 3,
+            ..of(
+                "three in turn that do not look at the query, without a session alone",
+                |it| path(it).filter(|_| !it.headers.contains_key("cookie")),
+                IGNORES,
+                &[BACK],
+            )
+        },
+        Cached {
+            caches: 5,
+            has_a_session: false,
+            ..of("five in turn that do not look at the query", path, IGNORES, &[])
+        },
+        Cached {
+            caches: 3,
+            ..of("three in turn, by the address", address, "1 name found.", &[BACK])
         },
         // Nothing says that there is a cache.
         Cached {
@@ -1302,12 +1336,9 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
         },
     ];
     let app = serve(|_| page(SHOES)).await;
-    let id = app
-        .walk(
-            "/welcome",
-            &[("cookie", ADA), ("cache-control", "no-cache")],
-        )
-        .await;
+    let own = [("cache-control", "no-cache"), ("cookie", ADA)];
+    let signed_in = app.walk("/welcome", &own).await;
+    let signed_out = app.walk("/welcome", &own[..1]).await;
     for case in cases {
         let Cached {
             what,
@@ -1315,12 +1346,17 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             key,
             says,
             after,
+            caches,
+            has_a_session,
             is_private,
             ..
         } = case;
-        let kept = Arc::new(std::sync::Mutex::new(
-            HashMap::<String, (usize, String)>::new(),
-        ));
+        let id = if has_a_session { signed_in } else { signed_out };
+        let it_keeps_nothing = what == "nothing is kept";
+        let kept = Arc::new(std::sync::Mutex::new(HashMap::<
+            (usize, String),
+            (usize, String),
+        >::new()));
         let store = Arc::clone(&kept);
         let went = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&went);
@@ -1334,7 +1370,10 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             // It asks the app where the client says so.
             let is_fresh = asked.headers.contains_key("cache-control");
             let its = key(&asked).filter(|_| !is_fresh);
-            let its = its.map(|it| kept.entry(it).or_insert((0, value.clone())));
+            let its = its.map(|it| {
+                let its = kept.entry((asked.at % caches, it));
+                its.or_insert((0, value.clone()))
+            });
             let (is_kept, value) = match its {
                 Some((times, was)) => {
                     *times += 1;
@@ -1375,13 +1414,16 @@ async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
             let is_a_guess = headers.iter().any(|it| it == header);
             assert!(!is_a_guess || VALUES.is_match(address), "{what}: {address}");
         }
-        for (address, (_, value)) in kept.lock().unwrap().iter() {
-            let is_a_guess = VALUES.is_match(value) && after == 1;
+        // Nothing shows a cache that begins later than anybody asks.
+        for ((_, address), (_, value)) in kept.lock().unwrap().iter() {
+            let is_a_guess = VALUES.is_match(value) && after < UNTIL_IT_IS_KEPT;
             assert!(!is_a_guess || VALUES.is_match(address), "{what}: {address}");
         }
         let last = &went[went.len() - 2..];
-        let is_asked = last[0].0 == last[1].0 && last[0].0 != "/welcome";
-        let shows = says[0].0 != "server" && case.told == "1 name found.";
+        let has_it = last[0].1.iter().any(|it| it == header);
+        let is_asked = has_it && last[0].0 == last[1].0;
+        // Where nothing is ever kept, nothing shows that it is safe.
+        let shows = says[0].0 != "server" && case.told == "1 name found." && !it_keeps_nothing;
         assert_eq!(is_asked, shows, "{what}: {last:?}");
         if is_asked {
             assert!(last[0].1.iter().any(|it| it == header), "{last:?}");

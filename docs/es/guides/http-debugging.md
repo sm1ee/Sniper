@@ -1303,9 +1303,10 @@ Qué no indica:
   número. Si se mantiene igual menos de la mitad, solo se compara el estado.
 - Si un servidor rechaza todo nombre que no conoce, solo se pueden encontrar
   campos para una lista.
-- Si una caché da una sola respuesta sean cuales sean los nombres de la
-  dirección, la ejecución termina, para que ningún valor se quede en ella para
-  otros.
+- Si las respuestas muestran una caché, Sniper comprueba primero si distingue
+  los nombres de la dirección. Si no los distingue, la ejecución termina. Una
+  caché que guarda una página solo tras muchas peticiones, o varias que
+  responden por turnos, aún pueden dar a otros la respuesta a un intento.
 
 Un 429 o 503 termina la ejecución, igual que tres peticiones seguidas sin
 respuesta, o una página distinta de la de antes, como la de un firewall.

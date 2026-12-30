@@ -1193,8 +1193,9 @@ What it does not tell:
   half of it holds still, only the status is compared.
 - Where a server refuses each name that it does not know, only fields for a list can be
   found.
-- Where a cache gives one answer whatever names the address has, the run ends, so that no
-  value stays in it for others.
+- Where the answers show a cache, Sniper first asks whether it tells addresses with other
+  names apart, and the run ends if it does not. A cache that keeps a page only after many
+  requests, or several that answer in turn, can still give the answer to a guess to others.
 
 A 429 or 503 ends the run, as do three requests in a row without an answer, or another
 page than before, such as that of a firewall.
