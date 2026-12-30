@@ -1537,7 +1537,7 @@ impl StoreInner {
         }
     }
 
-    fn push(&mut self, record: TransactionRecord, summary: TransactionSummary) {
+    fn push(&mut self, record: TransactionRecord, summary: CachedSummary) {
         self.unread.note(&record);
         let Some(logical) = self.head_offset.checked_add(self.entries.len()) else {
             self.rebase_indices();
@@ -1546,7 +1546,7 @@ impl StoreInner {
             self.locators.remove(&record.id);
             self.body_generations.push_back(Uuid::new_v4());
             self.entries.push_back(Arc::new(record));
-            self.summaries.push_back(CachedSummary::new(summary));
+            self.summaries.push_back(summary);
             return;
         };
         self.by_id.insert(record.id, logical);
@@ -1554,7 +1554,7 @@ impl StoreInner {
         self.locators.remove(&record.id);
         self.body_generations.push_back(Uuid::new_v4());
         self.entries.push_back(Arc::new(record));
-        self.summaries.push_back(CachedSummary::new(summary));
+        self.summaries.push_back(summary);
     }
 
     fn trim_to_max_entries(&mut self, max_entries: usize) -> bool {
@@ -1804,6 +1804,10 @@ impl TransactionStore {
             listed: Some(listed),
         };
         drop(last);
+        // Before its turn: the rows behind it, and whoever reads the list, wait
+        // for what is left.
+        let summary = record.summary();
+        let cached = CachedSummary::new(summary.clone());
         let journal_fallback_required = match written {
             Some(written) => {
                 let written = written.await;
@@ -1818,7 +1822,6 @@ impl TransactionStore {
             None => true,
         };
         row.its_turn().await;
-        let summary = record.summary();
         let mut inner = self.inner.write().await;
         if let Some(index) = inner.index_of(&record.id) {
             inner.service_map_metadata_epoch = Uuid::new_v4();
@@ -1842,7 +1845,7 @@ impl TransactionStore {
                 .insert(record.id, self.latest_event_sequence());
         }
         let is_client_answer = is_answer_to_a_client(&record);
-        inner.push(record, summary.clone());
+        inner.push(record, cached);
         self.count_client_answer(is_client_answer);
         let mut retention_trimmed = false;
         if let Some(max_entries) = self.max_entries {
@@ -4782,6 +4785,7 @@ impl TransactionStore {
             ));
         }
         let summary = updated_record.summary();
+        let cached = CachedSummary::new(summary.clone());
         let mut inner = self.inner.write().await;
         let Some(index) = inner.index_of(&id) else {
             return Ok(None);
@@ -4797,7 +4801,7 @@ impl TransactionStore {
         self.count_client_answer(is_client_answer);
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.body_generations[index] = Uuid::new_v4();
-        inner.summaries[index] = CachedSummary::new(summary.clone());
+        inner.summaries[index] = cached;
         // Memory is now newer than the line on disk. Leaving the locator in place
         // makes the next persist copy that stale line byte for byte and throw this
         // update away — silently, because the bodies it carries still look right.
@@ -15627,7 +15631,7 @@ pub(crate) mod tests {
                 inner.trim_to_max_entries(1);
                 for host in ["c.example.com", "d.example.com"] {
                     let record = test_record(host);
-                    let summary = record.summary();
+                    let summary = CachedSummary::new(record.summary());
                     inner.push(record, summary);
                 }
                 drop(inner);
