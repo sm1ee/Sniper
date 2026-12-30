@@ -371,7 +371,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 `replay open` 返回新标签页的 `id` 以及从捕获记录取出的目标地址，UI 中会同步出现该标签页。每次发送都会在历史记录中新增一行。
 
-对于 multipart 文件上传等非文本正文，Replay 和 Intercept 会按每字节一个字符显示（与 Burp 的 Raw 视图一致）。原地修改 `filename="a.png"`，其余未动字节会原封不动发出。空白 Replay 标签页和标签菜单中的 **Import cURL** 支持解析 `-F` 表单；它不读取本地文件，因此 `@file` 或 `<file` 形式的分段内容会保持为空。
+对于 multipart 文件上传等非文本正文，Replay 和 Intercept 会按每字节一个字符显示（与 Burp 的 Raw 视图一致）。原地修改 `filename="a.png"`，其余未动字节会原封不动发出。空白 Replay 标签页和请求的右键菜单中的 **Import cURL** 支持解析 `-F` 表单；它不读取本地文件，因此 `@file` 或 `<file` 形式的分段内容会保持为空。
 
 `Content-Type` 注明了字符集的文本，例如 `text/plain; charset=euc-kr`，在 Replay、Intercept、Fuzzer 和 Sequence 中按文本显示，并以该字符集发送。字符集中没有的字符按 UTF-8 发送，并有提示指出是哪个字符。Fuzzer 的 payload 以 UTF-8 写入这类正文。
 

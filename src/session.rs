@@ -472,6 +472,9 @@ fn replace_rule_label(rule: &MatchReplaceRule) -> String {
         MatchReplaceScope::Request => "Request",
         MatchReplaceScope::Response => "Response",
     };
+    if rule.adds_header() {
+        return format!("New {} header", scope.to_lowercase());
+    }
     let target = match rule.target {
         MatchReplaceTarget::Any => "",
         MatchReplaceTarget::Path => " path",
@@ -17840,6 +17843,11 @@ mod tests {
             rule("Strip CSP", true, MatchReplaceTarget::HeaderName),
             rule("", true, MatchReplaceTarget::HeaderValue),
             rule("Off", false, MatchReplaceTarget::Body),
+            MatchReplaceRule {
+                search: String::new(),
+                replace: "X-Test: 1".into(),
+                ..rule("", true, MatchReplaceTarget::HeaderName)
+            },
         ];
         let at =
             |seconds: i64| DateTime::<Utc>::from_timestamp(1_800_000_000 + seconds, 0).unwrap();
@@ -17888,9 +17896,14 @@ mod tests {
         assert_eq!(overview.pinned_replay_count, 2);
         assert_eq!(
             overview.replace_rules,
-            ["Strip CSP", "Request header value rule"]
+            [
+                "Strip CSP",
+                "Request header value rule",
+                // As Replace names it.
+                "New request header"
+            ]
         );
-        assert_eq!(overview.replace_rule_count, 2);
+        assert_eq!(overview.replace_rule_count, 3);
         let activity: Vec<_> = overview
             .activity
             .iter()

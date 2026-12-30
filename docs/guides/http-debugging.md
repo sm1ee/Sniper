@@ -625,7 +625,7 @@ capture, and the UI shows the same tab. Each send adds a new row to the history.
 A body that is not text, such as a file in a multipart upload, shows one
 character per byte in Replay and Intercept, as Burp's Raw view shows it. Change
 `filename="a.png"` in place, and every byte you leave alone is sent as it was.
-**Import cURL**, in the empty Replay tab and the tab menu, reads `-F` forms. It
+**Import cURL**, in an empty Replay and in the menu of the request, reads `-F` forms. It
 does not read local files, so a part given as `@file` or `<file` stays empty.
 
 Text in a charset that `Content-Type` names, such as `text/plain; charset=euc-kr`,

@@ -234,6 +234,7 @@ function replayCopyFixture(action, options = {}) {
   const end = appSource.indexOf("  // Close on outside click\n", start);
   assert.ok(init >= 0 && start > init && end > start);
   vm.runInContext(appSource.slice(start, end), f.context);
+  vm.runInContext(appSource.match(/^function copiedAs\([^]*?^\}/m)[0], f.context);
   return { ...f, toasts, exports, urls, tab, click, closes: () => closes };
 }
 
@@ -261,7 +262,7 @@ for (const action of ["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fet
       await finishCopyTurn();
       const success = outcome.endsWith("success");
       assert.deepEqual(f.toasts, [success
-        ? [action === "copy-url" ? "Copied URL" : `Copied as ${action.replace("copy-as-", "")}`]
+        ? [action === "copy-url" ? "Copied URL" : f.context.copiedAs(action.replace("copy-as-", ""))]
         : ["Could not copy.", "error"]]);
       assert.equal(f.attached.size, 0);
       assert.equal(f.closes(), 1);
@@ -282,7 +283,7 @@ for (const action of ["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fet
     f.click(); await finishCopyTurn();
     assert.deepEqual(f.toasts, [
       ["Could not copy.", "error"],
-      [action === "copy-url" ? "Copied URL" : `Copied as ${action.replace("copy-as-", "")}`],
+      [action === "copy-url" ? "Copied URL" : f.context.copiedAs(action.replace("copy-as-", ""))],
     ]);
     assert.equal(f.closes(), 2); assert.equal(f.attached.size, 0);
   });

@@ -2,6 +2,7 @@
 // behind it.
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const vm = require("node:vm");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 // A field of the menu.
@@ -208,6 +209,18 @@ test("Shift+F10 in an editor opens its menu at the caret, and an editor without 
     c.onRowMenuKey(event);
     assert.deepEqual([opened.type, opened.bubbles, opened.cancelable, opened.clientX, opened.clientY, event.taken], ["contextmenu", true, true, 7, 40, has]);
   }
+});
+
+// It stayed over the rows that the person had coloured one of.
+test("a colour that is chosen closes the menu", () => {
+  const start = appSource.indexOf('els.contextMenu.querySelectorAll(".color-dot").forEach((dot) => {'), end = appSource.indexOf("\n});\n", start) + 5;
+  const did = [], dot = { dataset: { color: "red" }, classList: { toggle() {} }, addEventListener: (_, click) => { dot.click = click; } };
+  vm.runInNewContext(appSource.slice(start, end), {
+    els: { contextMenu: { querySelectorAll: () => [dot] } }, contextMenuTargetId: "r1", contextMenuSessionId: "s1", contextMenuSessionIsCurrent: () => true,
+    updateAnnotations: (id, change, session) => did.push([id, change.color_tag, session]), closeContextMenu: () => did.push("closed"),
+  });
+  dot.click();
+  assert.deepEqual(did, [["r1", "red", "s1"], "closed"]);
 });
 
 test("the arrows walk the menu of an editor, and stay in a field of the menu", () => {

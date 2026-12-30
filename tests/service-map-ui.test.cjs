@@ -3525,10 +3525,10 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   assert.equal(lists().length, read + 2);
   await list([`${originB}/js/2.js`], { getting: 5 });
 
-  runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come' }));
+  runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come.' }));
   await flush();
   await list([]);
-  assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come');
+  assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come.');
   assert.equal(timers.size, 0, 'and is left alone after it');
 
   // Stop asks for what came by then, and what was left is offered again.
@@ -3543,10 +3543,10 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   stop.resolve(response({ sent: 1, waits: false }));
   await flush();
   assert.equal(runs()[1].options.signal.aborted, false);
-  runs()[1].resolve(response({ says: '1 script read, 2 endpoints more. Stopped after 1 request' }));
+  runs()[1].resolve(response({ says: '1 script read, 2 endpoints more. Stopped after 1 request.' }));
   await flush();
   await list([`${originB}/js/2.js`]);
-  assert.match(words(), /^1 script read, 2 endpoints more\. Stopped after 1 request The app names 1 script .* Get it$/);
+  assert.match(words(), /^1 script read, 2 endpoints more\. Stopped after 1 request\. The app names 1 script .* Get it$/);
 
   // One that Sniper does not know ends when nobody waits for it.
   f.controller.setVisible(false); f.controller.setVisible(true, 'apis');

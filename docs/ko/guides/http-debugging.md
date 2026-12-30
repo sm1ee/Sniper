@@ -375,7 +375,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 `replay open`은 탭과 그 `id`, 캡처에서 가져온 대상을 돌려주고, UI에도 같은 탭이 나옵니다. 보낼 때마다 기록에 새 행이 생깁니다.
 
-멀티파트 업로드의 파일처럼 텍스트가 아닌 본문은 Replay와 Intercept에서 Burp의 Raw 뷰처럼 바이트마다 글자 하나로 보입니다. `filename="a.png"`을 그 자리에서 고쳐도 건드리지 않은 바이트는 그대로 나갑니다. 빈 Replay 탭과 탭 메뉴에 있는 **Import cURL**은 `-F` 폼을 읽습니다. 로컬 파일은 읽지 않으므로 `@file`이나 `<file`로 쓴 파트는 비어 있습니다.
+멀티파트 업로드의 파일처럼 텍스트가 아닌 본문은 Replay와 Intercept에서 Burp의 Raw 뷰처럼 바이트마다 글자 하나로 보입니다. `filename="a.png"`을 그 자리에서 고쳐도 건드리지 않은 바이트는 그대로 나갑니다. 빈 Replay 탭과 요청의 우클릭 메뉴에 있는 **Import cURL**은 `-F` 폼을 읽습니다. 로컬 파일은 읽지 않으므로 `@file`이나 `<file`로 쓴 파트는 비어 있습니다.
 
 `text/plain; charset=euc-kr`처럼 `Content-Type`에 문자 집합이 적힌 텍스트는 Replay, Intercept, Fuzzer, Sequence에서 텍스트로 보이고, 그 문자 집합으로 나갑니다. 그 문자 집합에 없는 글자는 UTF-8로 보내고, 어떤 글자인지 메시지로 알려 줍니다. Fuzzer payload는 이런 본문에도 UTF-8로 들어갑니다.
 

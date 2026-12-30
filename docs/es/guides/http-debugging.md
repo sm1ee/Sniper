@@ -655,7 +655,7 @@ y la UI muestra esa misma pestaña. Cada envío añade una nueva fila al histori
 Un cuerpo que no sea texto, como un archivo en una subida multipart, se muestra
 con un carácter por byte en Replay e Intercept, igual que la vista Raw de Burp.
 Cambia `filename="a.png"` en su sitio y todos los bytes que no toques se enviarán
-tal cual. **Import cURL**, en una pestaña Replay vacía y en el menú de pestaña,
+tal cual. **Import cURL**, en una pestaña Replay vacía y en el menú de la petición,
 lee formularios `-F`. No lee archivos locales, así que cualquier parte dada como
 `@file` o `<file` queda vacía.
 

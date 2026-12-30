@@ -52,7 +52,7 @@ function fixture(surface, { cached = false, fallbackResult = true } = {}) {
   const els = Object.fromEntries(["contextMenu", "interceptContextMenu", "requestView", "responseView", "requestViewCM", "responseViewCM"].map(name => [name, element()]));
   const pane = element(), document = element();
   const actions = new Map(["curl", "python", "fetch", "powershell"].map(format => [`copy-as-${format}`, element({ action: `copy-as-${format}`, interceptAction: `copy-as-${format}` })]));
-  actions.set("copy-url", element({ action: "copy-url" }));
+  for (const action of ["copy-url", "compare-set-base"]) actions.set(action, element({ action }));
   els.contextMenu.querySelectorAll = selector => selector === ".context-menu-item" ? [...actions.values()] : [];
   els.interceptContextMenu.querySelectorAll = selector => selector === "[data-intercept-action]" ? [...actions.values()] : [];
   document.getElementById = id => id === "paneContextMenu" ? pane : null;
@@ -69,7 +69,7 @@ function fixture(surface, { cached = false, fallbackResult = true } = {}) {
   const state = { activeSession: { id: "session-a" }, selectedId: "a", selectedRecord: cached ? record() : null, activeTool: "proxy" };
   // Load additions only when present so this same regression file runs red on
   // the exact pre-fix revision, through its original production callbacks.
-  const additions = ["createRecordClipboardOwner", "copyMenuTargetRecord"]
+  const additions = ["createRecordClipboardOwner", "copyMenuTargetRecord", "copiedAs"]
     .filter(name => appSource.includes(`function ${name}(`));
   const context = loadFunctions(["retireFindingActionProgress", ...functions, ...additions], {
     state, els, document, URL, TextEncoder,
@@ -129,6 +129,14 @@ async function pendingRead(f, stage) {
   };
 }
 
+// The menu closed, and only the next one showed that a base was set.
+test("history: a compare base says that it was set", () => {
+  const f = fixture("history"), base = [];
+  Object.assign(f.context, { setCompareBase: (id) => base.push(id), getHistoryItem: (id) => ({ ...record(id), sequence: 12 }) });
+  f.open(); f.click("compare-set-base");
+  assert.deepEqual([base.length, f.toasts], [1, [["Set #12 as compare base"]]]);
+});
+
 for (const surface of ["history", "pane"]) {
   for (const stage of ["fetch", "JSON"]) {
     test(`${surface}: explicit copy keeps the captured record and format after ${stage} and ordinary navigation`, async () => {
@@ -137,7 +145,7 @@ for (const surface of ["history", "pane"]) {
       assert.equal(f.writes.length, 1);
       assert.match(f.writes[0].text, /https:\/\/example\.com\/a/);
       assert.match(f.writes[0].text, /request-a/); assert.doesNotMatch(f.writes[0].text, /request-b/);
-      f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [["Copied as curl"]]);
+      f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [["Copied as cURL"]]);
       assert.equal(f.state.selectedId, "b");
     });
     for (const boundary of ["session switch", "session round trip"]) for (const outcome of ["success", "failure"]) {
@@ -181,7 +189,7 @@ for (const surface of ["history", "pane"]) {
       const f = fixture(surface); f.open(); f.click(`copy-as-${format}`); f.navigate();
       f.requests[0].resolve(response(record())); await tick();
       assert.equal(f.writes[0].text, f.context.recordToFormat(record(), format));
-      f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [[`Copied as ${format}`]]);
+      f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [[f.context.copiedAs(format)]]);
     });
   }
 }
@@ -192,7 +200,7 @@ for (const surface of ["history", "pane"]) {
       const f = fixture(surface, { cached: true, fallbackResult: copied }); f.open(); f.click(); await tick();
       f.writes[0].reject(new Error("Synthetic clipboard denial")); await tick();
       assert.equal(f.fallback.length, 1); assert.equal(f.attached.size, 0);
-      assert.deepEqual(f.toasts, copied ? [["Copied as curl"]] : [["Clipboard copy failed", "error"]]);
+      assert.deepEqual(f.toasts, copied ? [["Copied as cURL"]] : [["Clipboard copy failed", "error"]]);
     });
   }
   test(`${surface}: same-session workspace hydration preserves an explicit pending export`, async () => {
@@ -205,7 +213,7 @@ for (const surface of ["history", "pane"]) {
     f.context.applyWorkspaceState({ session_id: "session-a" });
     assert.equal(f.context.workspaceStateGeneration, 1);
     pending.succeed(); await tick(); assert.equal(f.writes.length, 1);
-    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [["Copied as curl"]]);
+    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [["Copied as cURL"]]);
   });
   for (const outcome of ["success", "failure"]) {
     test(`${surface}: URL copy keeps its original target through ordinary navigation (${outcome})`, async () => {
@@ -278,7 +286,7 @@ for (const stage of ["fetch", "JSON"]) {
     pending.succeed(); await tick();
     assert.equal(f.writes.length, 1); assert.match(f.writes[0].text, /https:\/\/example\.com\/a/);
     assert.match(f.writes[0].text, /request-a/); assert.doesNotMatch(f.writes[0].text, /request-b/);
-    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [["Copied as curl"]]);
+    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [["Copied as cURL"]]);
   });
   for (const roundTrip of [false, true]) for (const outcome of ["success", "failure"]) {
     test(`held request: cancels ${stage} ${outcome} after session change (round trip ${roundTrip})`, async () => {
@@ -303,7 +311,7 @@ for (const format of ["curl", "python", "fetch", "powershell"]) {
     const f = fixture("intercept"); f.open(); f.click(`copy-as-${format}`); f.navigate();
     f.requests[0].resolve(response(heldRecord())); await tick();
     assert.equal(f.writes[0].text, f.context.recordToFormat(record(), format));
-    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [[`Copied as ${format}`]]);
+    f.writes[0].resolve(); await tick(); assert.deepEqual(f.toasts, [[f.context.copiedAs(format)]]);
   });
 }
 for (const outcome of ["rejection", "HTTP error"]) {

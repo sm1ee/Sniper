@@ -371,7 +371,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 `replay open` はタブの `id` とキャプチャ元の接続先を返し、UIにも同じタブが表示されます。送信するたびに履歴へ新しい行が追加されます。
 
-マルチパートアップロードのファイルなど非テキストボディは、ReplayとInterceptでBurpのRawビューと同様に1バイト1文字として表示されます。`filename="a.png"` などを直接書き換えても、触れていないバイトはそのまま送信されます。空のReplayタブやタブメニューの **Import cURL** は `-F` フォームを読み取りますが、ローカルファイルは読まないため `@file` や `<file` で指定されたパートは空になります。
+マルチパートアップロードのファイルなど非テキストボディは、ReplayとInterceptでBurpのRawビューと同様に1バイト1文字として表示されます。`filename="a.png"` などを直接書き換えても、触れていないバイトはそのまま送信されます。空のReplayタブやリクエストの右クリックメニューの **Import cURL** は `-F` フォームを読み取りますが、ローカルファイルは読まないため `@file` や `<file` で指定されたパートは空になります。
 
 `Content-Type` に `text/plain; charset=euc-kr` のような文字セットの指定があるテキストは、Replay、Intercept、Fuzzer、Sequenceで文字として表示され、その文字セットで送信されます。その文字セットにない文字はUTF-8で送信し、どの文字かをメッセージで知らせます。このようなボディに入れるFuzzerのペイロードはUTF-8になります。
 

@@ -731,7 +731,9 @@ struct Missed {
 
 impl Missed {
     fn why(&self) -> String {
-        let why = self.why.as_ref().map(|why| format!(": {why}"));
+        // It can be a sentence of its own, and stands in one.
+        let why = self.why.as_ref();
+        let why = why.map(|why| format!(": {}", why.trim_end_matches('.')));
         why.unwrap_or_default()
     }
 }
@@ -776,7 +778,10 @@ impl Came {
         }
         let stopped = self.stopped.as_ref();
         says.extend(stopped.map(|when| format!("Stopped {when}")));
-        says.join(". ")
+        says.iter()
+            .map(|it| format!("{it}."))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -1401,7 +1406,7 @@ return"js/"+{36:"d84819f0"}[e]+".js"};n.p="/shop/";t("é")"#,
             .collect();
         let getting = session.scripts_left.begin().unwrap();
         let came = get(&state, &session, &maps, &getting, || true).await;
-        assert_eq!(came.says(), "1 of 3 source maps read. Stopped at 1 MB");
+        assert_eq!(came.says(), "1 of 3 source maps read. Stopped at 1 MB.");
         shop.abort();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -7913,6 +7913,11 @@ function createRecordClipboardOwner(sessionId = currentSessionId(), generation =
     && generation === (state._recordClipboardSessionGeneration || 0);
 }
 
+// As the menu writes it.
+function copiedAs(format) {
+  return `Copied as ${{ curl: "cURL", python: "Python", powershell: "PowerShell" }[format] || format}`;
+}
+
 async function copyMenuTargetRecord(target, action) {
   if (!target?.id) return;
   const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
@@ -7929,7 +7934,7 @@ async function copyMenuTargetRecord(target, action) {
     const text = recordToFormat(record, format);
     if (!text) return;
     await copyTextToClipboard(text, { isCurrent });
-    if (isCurrent()) showToast(`Copied as ${format}`);
+    if (isCurrent()) showToast(copiedAs(format));
   } catch (error) {
     if (isCurrent()) handleClipboardActionError(error);
   }
@@ -39326,7 +39331,7 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
         const text = recordToFormat(record, format);
         if (!text) return null;
         return copyTextToClipboard(text, { isCurrent: clipboardOwner })
-          .then(() => { if (clipboardOwner()) showToast(`Copied as ${format}`); });
+          .then(() => { if (clipboardOwner()) showToast(copiedAs(format)); });
       }
       return null;
     })
@@ -40158,11 +40163,8 @@ els.contextMenu.querySelectorAll(".color-dot").forEach((dot) => {
       closeContextMenu();
       return;
     }
-    const color = dot.dataset.color || null;
-    updateAnnotations(contextMenuTargetId, { color_tag: color }, contextMenuSessionId);
-    els.contextMenu.querySelectorAll(".color-dot").forEach((d) => {
-      d.classList.toggle("active", d.dataset.color === (color || ""));
-    });
+    updateAnnotations(contextMenuTargetId, { color_tag: dot.dataset.color || null }, contextMenuSessionId);
+    closeContextMenu();
   });
 });
 
@@ -40255,6 +40257,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       saveAsHar(params).catch(showSaveError);
     } else if (action === "compare-set-base") {
       setCompareBase(targetId);
+      const { sequence } = getHistoryItem(targetId) || {};
+      showToast(`Set ${sequence == null ? "" : `#${sequence} `}as compare base`);
     } else if (action === "compare-with-base") {
       openCompareModal(targetId).catch((error) => console.error(error));
     }
@@ -41746,7 +41750,7 @@ function initReplayContextMenu() {
         const format = action.replace("copy-as-", "");
         const text = replayRequestToFormat(format, tab);
         if (text) {
-          copyTextToClipboard(text).then(() => showToast(`Copied as ${format}`)).catch(() => showToast("Could not copy.", "error"));
+          copyTextToClipboard(text).then(() => showToast(copiedAs(format))).catch(() => showToast("Could not copy.", "error"));
         }
       } else if (action === "import-curl") {
         openCurlImportModal();
