@@ -1190,14 +1190,14 @@ fn summarize_records(entries: &[Arc<TransactionRecord>]) -> Vec<CachedSummary> {
             .chunks(entries.len().div_ceil(threads))
             .map(|chunk| scope.spawn(move || summarize(chunk)))
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
+        // `collect` would double the list as it comes, and could keep room for almost
+        // as many rows again. This has some for the next ones.
+        let mut all = Vec::with_capacity(entries.len() + entries.len() / 8);
+        for handle in handles {
+            let some = handle.join();
+            all.extend(some.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        all
     })
 }
 

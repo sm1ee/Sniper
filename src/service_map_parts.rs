@@ -36,7 +36,7 @@ pub(crate) struct RowParts {
 }
 
 /// Where the row went, and who sent it.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Sent {
     pub scope_host: String,
     pub origin: String,
@@ -52,14 +52,14 @@ pub(crate) struct Sent {
 }
 
 /// What it said of its page and of its user.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Asked {
     pub header_links: Vec<HeaderLinkSource>,
     pub initiated: bool,
     pub auth: Vec<AuthSignal>,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Answered {
     pub status: Option<u16>,
     pub content_type: Option<String>,
@@ -73,7 +73,7 @@ pub(crate) struct Answered {
 }
 
 /// What the server says of itself.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Server {
     pub technology_clues: Vec<HeaderClue>,
     pub technology_observations: Option<Vec<TechnologyObservation>>,
@@ -252,7 +252,7 @@ impl<T> Default for Kept<T> {
     }
 }
 
-impl<T: Eq + Hash> Kept<T> {
+impl<T: Clone + Eq + Hash> Kept<T> {
     fn at(&self, number: u32) -> Arc<T> {
         Arc::clone(&self.all[number as usize])
     }
@@ -268,6 +268,8 @@ impl<T: Eq + Hash> Kept<T> {
             return None;
         }
         let number = self.all.len() as u32;
+        // A copy has no room to grow in, and what was taken has as much as it needs.
+        *part = Arc::new(T::clone(part));
         self.all.push(Arc::clone(part));
         self.numbers.insert(Arc::clone(part), number);
         Some(number)
