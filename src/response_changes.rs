@@ -830,8 +830,9 @@ fn changes_by_itself(old: &str, new: &str) -> bool {
     words(old, new).iter().all(|word| word.noise)
 }
 
-/// A date with a time of day, and a UUID.
-static SHAPES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+/// A date with a time of day, a UUID, and a nonce, which is another one in each answer
+/// and too short to look random by itself: with a name in front, what is in brackets.
+static SHAPES: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     let time = r"\d\d:\d\d(?::\d\d(?:[.,]\d{1,9})?)?";
     let iso = format!(r"\d{{4}}-\d\d-\d\d(?:T|t| |%20){time}(?: ?(?:Z|z|[+-]\d\d:?\d\d|UTC|GMT))?");
     let http = format!(
@@ -840,6 +841,7 @@ static SHAPES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     [
         format!(r"\b(?:{iso}|{http})"),
         r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b".to_string(),
+        r#"(?i)nonce(?:-|["']?\s?[=:]\s?["']?)([a-z0-9+/_-]{8,})"#.to_string(),
     ]
     .map(|shape| Regex::new(&shape).expect("a valid pattern"))
 });
@@ -875,7 +877,8 @@ fn noise_around(
             to += 1;
         }
         shape
-            .find_iter(&text[from..to])
+            .captures_iter(&text[from..to])
+            .filter_map(|found| found.get(1).or(found.get(0)))
             .map(|found| from + found.start()..from + found.end())
             .find(|found| found.start <= change.start && change.end <= found.end)
     };
@@ -1400,6 +1403,23 @@ mod tests {
             ),
             ["~line 1: kX9v2Lq8+w4TzB7nYc3M/hJ5 > Zt3Wm7Np+Vx5CyA9bRq2/4Ls"]
         );
+        // A nonce is one by its name, as short as it is: this one has two words in it.
+        for (at, end) in [
+            ("<a nonce=\"", "\">"),
+            ("'nonce-", "'"),
+            (r#"{"nonce":""#, "\""),
+        ] {
+            let page = |value: &str| format!("<i>é</i> {at}{value}{end}");
+            assert_eq!(
+                in_text(
+                    &page("Rk+hello/VN/3+aZ4w9Q2="),
+                    &page("7x/QqP+world/m8N2vB1sA=")
+                ),
+                ["~line 1: Rk+hello/VN/3+aZ4w9Q2 > 7x/QqP+world/m8N2vB1sA"]
+            );
+        }
+        // And that of a transaction is a number.
+        assert_eq!(in_text("nonce=41&a=1", "nonce=42&a=1"), ["line 1: 41 > 42"]);
         // A value with something else in it is a change as a whole.
         let field = |who: &str, at: &str| format!(r#"{{"a":"{who} at {at}"}}"#);
         let told = in_json(
