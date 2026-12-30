@@ -29271,9 +29271,10 @@ function replayTabSend(tab) {
   };
 }
 
+// What a window says of the request. A long query filled it, and stands in the tab.
 function replaySendLine({ request, target }) {
   const host = target ? joinAuthority(target.host, target.port) : request.host;
-  return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}`;
+  return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path.split("?")[0]}`;
 }
 
 // What a dialog of Replay, or one like it, asks of the window.
