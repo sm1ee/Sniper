@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use url::Url;
 
 use super::{
-    is_binary_body, make_finding, next_char_boundary, previous_char_boundary, truncate_evidence,
+    is_binary_body, make_finding, next_char_boundary, percent_decode, previous_char_boundary,
+    truncate_evidence,
     words::{FirstWords, Of},
     ScannerFinding, Severity,
 };
@@ -267,16 +268,31 @@ fn is_of_a_page(link: &Url, is_own: bool) -> bool {
         })
 }
 
-/// `/7/view` and `/7/download` are of one file, and so are `/7.csv` and `/7.pdf`.
+/// Whether two paths are of two things. One document has several forms, such as
+/// `/a.csv` and `/a.en.pdf` or `/7/view` and `/7/download`, and pages and previews
+/// below its number, which the signature can well be of.
 fn are_two_files(one: &str, two: &str) -> bool {
     let named = |part: &str| part.contains(|it: char| it.is_ascii_digit() || it == '.');
-    let stem = |part: &str| part.rsplit_once('.').map_or(part.len(), |it| it.0.len());
+    let stem = |part: &str| part.find('.').unwrap_or(part.len());
+    let is_version = |part: &str| {
+        let number = part.strip_prefix('v').unwrap_or("");
+        !number.is_empty() && number.bytes().all(|it| it.is_ascii_digit())
+    };
+    let is_a_number =
+        |part: &str| part.contains(|it: char| it.is_ascii_digit()) && !is_version(part);
+    let (one, two) = (percent_decode(one), percent_decode(two));
     let (one, two): (Vec<_>, Vec<_>) = (one.split('/').collect(), two.split('/').collect());
+    let pairs = || one.iter().zip(&two);
     one.len() == two.len()
-        && one
-            .iter()
-            .zip(&two)
-            .any(|(one, two)| named(one) && named(two) && one[..stem(one)] != two[..stem(two)])
+        && !pairs()
+            .take_while(|(one, two)| one == two)
+            .any(|(one, _)| is_a_number(one))
+        && pairs().any(|(one, two)| {
+            named(one)
+                && named(two)
+                && !(is_version(one) && is_version(two))
+                && one[..stem(one)] != two[..stem(two)]
+        })
 }
 
 /// The policy of a form that uploads to S3 or Google Cloud Storage.
@@ -639,6 +655,46 @@ mod tests {
             (
                 "the person that the links are for",
                 signed("/o/a.pdf", "/o/b.pdf", "u=42&sig=SIGNED"),
+            ),
+            (
+                "one export as zip and tar.gz",
+                signed(
+                    "/exports/a/data.zip",
+                    "/exports/a/data.csv.zip",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "one report in two languages",
+                signed(
+                    "/r/report.en.pdf",
+                    "/r/report.ko.pdf",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "a document and its preview",
+                signed(
+                    "/documents/7/original.pdf",
+                    "/documents/7/preview.pdf",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "the pages of one document",
+                signed(
+                    "/documents/7/pages/1.pdf",
+                    "/documents/7/pages/2.pdf",
+                    "exp=1798700000&sig=SIGNED",
+                ),
+            ),
+            (
+                "one file in two versions of the API",
+                signed(
+                    "/api/v1/files/7.pdf",
+                    "/api/v2/files/7.pdf",
+                    "exp=1798700000&sig=SIGNED",
+                ),
             ),
         ] {
             let found = listed_as("application/json", &json!([a, b]).to_string());
