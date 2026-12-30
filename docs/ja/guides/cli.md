@@ -19,6 +19,7 @@ sniper-cli --output compact capture http get --id <id> --source src/api/orders.t
 sniper-cli capture browser open --yes
 sniper-cli capture http import traffic.har --dry-run
 sniper-cli capture http import openapi.yaml --base https://example.com/api --dry-run
+sniper-cli capture http export 128 131 --out orders.har
 sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
@@ -127,7 +128,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 
 `findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。`sent` は送ったリクエストの総数です。`--dry-run` を付けると、送信する最大件数が分かります。対象は、[対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きの検出結果です。POSTのようにデータを変える可能性があるリクエストには `--once` が必要で、1回だけ送ります。
 
-リクエストのメニューにある検査には、コマンドもあります。それぞれが何を送るかと、結果の意味は、リンク先を参照してください。`says` は結果を文で表したもの、`finding` は記録した検出結果です。
+リクエストのメニューにある検査には、コマンドもあります。それぞれが何を送るかと、結果の意味は、リンク先を参照してください。出力に `says` があれば、それが結果を文で表したものです。`finding` は、その検査が記録した検出結果です。
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。`values` の各項目に付く `came` は、`reacts`、`nothing`、`unclear` のどれかです。`tries` と `addresses` には、ほかに何を送るか、リクエスト内のパスワードにどのような危険があるか、何を試さないかが入ります。
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。
