@@ -204,7 +204,8 @@ agent drives `sniper-cli`.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,
-and `says` the same in words. It works for a finding with a
+and `says` the same in words. `sent` counts all the requests that went out, and
+`--dry-run` says how many can. It works for a finding with a
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
 

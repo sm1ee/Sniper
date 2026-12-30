@@ -9981,6 +9981,9 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
         notes.push("An omitted session_id is resolved once and pinned; writes also guard expected_active_session_id. Writes fetch a config_token and compare-and-swap once, preserving unrelated fields and custom rule order. Conflicts are not retried.");
         notes.push("Passive configuration only: regexes inspect captured response body previews or headers. Configuration changes do not send probes or rescan stored traffic.");
     }
+    if command.operation_name() == "findings.retest" {
+        notes.push("At most 6 requests go out: that of the finding three times and its control once, and two more for a finding of Try as another site or one for a finding of Check token. A request that can change something goes out once, without the control, and only with once.");
+    }
     if matches!(command, Command::Findings { .. } | Command::EventLog { .. }) {
         notes.push("Dry-run is offline. An omitted session_id is resolved once and pinned before the read; call output includes it in meta.session_id.");
     }
@@ -27809,7 +27812,9 @@ mod tests {
                 plan["api"]["path"],
                 format!("/api/findings/{id}/retest{query}")
             );
-            assert!(plan["notes"].to_string().contains("may send traffic"));
+            let notes = plan["notes"].to_string();
+            assert!(notes.contains("may send traffic"));
+            assert!(notes.contains("At most 6 requests go out"), "{notes}");
         }
     }
 

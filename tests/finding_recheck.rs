@@ -336,6 +336,11 @@ impl Fixture {
     }
 }
 
+/// The same for a value that is hidden from the agent, or it could try letters until
+/// one is right.
+const NOT_IN_IT: &str = "The response of the request does not show this. A value that signs in, \
+     such as a token, counts as not there.";
+
 // The control says that the condition tells the bug from what is normal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
@@ -355,16 +360,8 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
             attack,
             "The control request gives the same.",
         ),
-        (
-            json!([{ "text": "\"owner\":\"eve\"" }]),
-            control,
-            "The response of the request does not show this.",
-        ),
-        (
-            json!([bob.clone(), { "status": 500 }]),
-            control,
-            "The response of the request does not show this.",
-        ),
+        (json!([{ "text": "\"owner\":\"eve\"" }]), control, NOT_IN_IT),
+        (json!([bob.clone(), { "status": 500 }]), control, NOT_IN_IT),
         (
             json!([]),
             control,
@@ -943,7 +940,7 @@ async fn the_command_line_prints_what_came_of_it() {
         assert!(done.status.success(), "{done:?}");
         let told: Value = serde_json::from_slice(&done.stdout).unwrap();
         assert_eq!(told["result"], result, "{told}");
-        assert_eq!((&told["sent"], fixture.seen().len()), (&json!(3), 4));
+        assert_eq!((&told["sent"], fixture.seen().len()), (&json!(4), 4));
     }
     let finding = run(vec!["findings", "get", "--id", &id]).await;
     let finding: Value = serde_json::from_slice(&finding.stdout).unwrap();

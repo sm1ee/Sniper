@@ -3,7 +3,10 @@
 //! answers by the condition the finding was written with. The model never
 //! judges.
 
-use std::sync::{Arc, Weak};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Weak,
+};
 
 use axum::{
     extract::{Path, Query, State},
@@ -100,8 +103,12 @@ pub struct Checked {
     pub result: Outcome,
     /// The result in the words that everybody reads.
     pub says: String,
+    /// All that went out, the control too.
     pub sent: usize,
     pub reproduced: usize,
+    /// Whether each request of the attack showed it.
+    #[serde(skip)]
+    pub each_time: bool,
     /// The saved sign-in that the attack went out with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<String>,
@@ -137,6 +144,7 @@ impl Checked {
             says,
             sent: 1,
             reproduced: 1,
+            each_time: true,
             sign_in,
             attack_id,
             control_id,
@@ -185,7 +193,12 @@ impl FindingCheck {
             can_go.map_err(|why| format!("#{} cannot be sent again: {why}", record.sequence))?;
         }
         if !holds(state, session, &shows, attack).await {
-            return Err("The response of the request does not show this.".into());
+            // The same for each value, or an agent could try whether it knows a hidden one.
+            return Err(
+                "The response of the request does not show this. A value that signs in, such as \
+                 a token, counts as not there."
+                    .into(),
+            );
         }
         if holds(state, session, &shows, &control).await {
             return Err("The control request gives the same.".into());
@@ -522,6 +535,7 @@ async fn check(
 ) -> Result<Checked, String> {
     let known = plan.finding.check.as_ref().expect("a plan has a check");
     let from = agent.map_or(SentFrom::Replay, |(_, name)| SentFrom::Agent(name));
+    let count = &AtomicUsize::new(0);
     let send = |going: &Going| {
         let (request, source, version) = (
             going.request.clone(),
@@ -535,6 +549,7 @@ async fn check(
             if caller.strong_count() == 0 {
                 return Err("The program or window that started the check went away.".to_string());
             }
+            count.fetch_add(1, Ordering::Relaxed);
             let (state, session) = (state.clone(), session.clone());
             let sent = if proxy::is_websocket_upgrade_editable(&request) {
                 let note = agent.map_or(REPLAY_NOTE, |_| AGENT_NOTE);
@@ -647,8 +662,9 @@ async fn check(
         at: Utc::now(),
         result,
         says,
-        sent: plan.times,
+        sent: count.load(Ordering::Relaxed),
         reproduced,
+        each_time: reproduced == plan.times,
         sign_in: plan.attack.sign_in.clone(),
         attack_id,
         control_id: control.map(|(record, _)| record.id),

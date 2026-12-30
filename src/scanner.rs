@@ -686,7 +686,7 @@ impl ScannerStore {
         let Some(check) = listed.and_then(|it| it.check.as_mut()) else {
             return false;
         };
-        check.was_there |= checked.reproduced == checked.sent || checked.result == Outcome::Gone;
+        check.was_there |= checked.each_time || checked.result == Outcome::Gone;
         check.last = Some(checked);
         self.revision.store(next_revision(), Ordering::Relaxed);
         true

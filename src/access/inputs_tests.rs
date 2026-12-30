@@ -741,6 +741,7 @@ async fn a_fault_that_is_found_again_is_still_there() {
         says: "Gone (200)".to_string(),
         sent: 3,
         reproduced: 0,
+        each_time: false,
         sign_in: None,
         attack_id: id,
         control_id: None,

@@ -621,6 +621,7 @@ Check the owner."
                     says: "Still there".into(),
                     sent: 3,
                     reproduced: 3,
+                    each_time: true,
                     sign_in: None,
                     attack_id: Uuid::new_v4(),
                     control_id: None,
