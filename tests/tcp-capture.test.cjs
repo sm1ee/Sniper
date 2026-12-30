@@ -91,6 +91,7 @@ test("a connection that was open when Sniper was killed says so, not that it clo
   const f=fixture(), pending=f.controller.refresh();
   f.requests[0].resolve(status);f.requests[1].resolve([{id:"x",target:"127.0.0.1",peer:"127.0.0.1",status:"interrupted",client_bytes:200,server_bytes:0,capture_truncated:true,durable:false}]);await pending;
   assert.equal(f.get("tcpHistoryRows").children[0].children[4].textContent,"Interrupted · partial · Sniper ended");
+  assert.equal(f.get("tcpHistoryRows").children[0].children[4].title,"Interrupted · partial · Sniper ended", "the column is narrower than this");
 });
 test("a listener's switch turns it off for this session, and a late answer is ignored",async()=>{
   const f=fixture(), pending=f.controller.refresh();

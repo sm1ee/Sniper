@@ -440,6 +440,7 @@
         values.forEach((value, column) => {
           const cell = document.createElement("td");
           if (column === 4) cell.className = "tcp-status tcp-status-" + record.status;
+          if (column > 1 && column < 5) cell.title = value;
           if (column === 8) cell.title = formatTime(record.started_at);
           cell.textContent = String(value);
           row.append(cell);

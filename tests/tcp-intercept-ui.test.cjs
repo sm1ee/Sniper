@@ -191,6 +191,18 @@ test('TCP table scrolls sideways inside a keyboard-accessible area and keeps all
   assert.equal((panel.match(/<th\b/g) || []).length, 9, 'all columns remain');
 });
 
+// Time was cut beside the session list in a window of 1000, and more beside both panels.
+test('a narrow centre has fewer columns of the TCP table, and all of those in sight', () => {
+  const fs = require('node:fs'), path = require('node:path');
+  const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8').replace(/\r\n/g, '\n');
+  const at = (width) => css.split(`@container workspace (max-width: ${width}px) {\n`).slice(1).map((block) => block.slice(0, block.indexOf('\n}'))).filter((block) => /^  \.tcp-table/.test(block)).join('\n');
+  // 856 is what the columns need without it.
+  assert.match(at(870), /\.tcp-table \{ min-width: 0; \}\n  \.tcp-table tr > :nth-child\(8\) \{ display: none; \}/);
+  assert.match(at(700), /\.tcp-table tr > :is\(:nth-child\(6\), :nth-child\(7\)\) \{ display: none; \}/);
+  // The handle of the last column stands past the edge, and the table scrolls for it.
+  assert.match(at(560), /\.tcp-table tr > :is\(:nth-child\(4\), :nth-child\(9\)\),\n  \.tcp-table th:nth-child\(5\) \.table-col-resize \{ display: none; \}/);
+});
+
 test('truncated intercept history discloses missing events as well as missing byte previews', async () => {
   const f = fixture(); await ready(f);
   f.controller.setConnection({...connection,intercept_truncated:true,intercept_events:[]});
