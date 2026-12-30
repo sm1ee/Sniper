@@ -1,6 +1,9 @@
 use std::{collections::HashMap, sync::Mutex};
 
-use axum::http::{Method, Uri};
+use axum::{
+    body::Bytes,
+    http::{Method, Uri},
+};
 use serde_json::json;
 
 use super::{
@@ -24,6 +27,9 @@ async fn bank(
     method: Method,
     headers: HeaderMap,
     uri: Uri,
+    // With a part of it unread, the server closes the connection behind its answer, and
+    // Windows drops an answer that the client has not read by then.
+    _body: Bytes,
 ) -> Response {
     let path = uri.path().trim_end_matches("/do").to_string();
     let given = |body: Value| Json(body).into_response();

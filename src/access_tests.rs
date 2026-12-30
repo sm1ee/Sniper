@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use axum::{http::Uri, response::IntoResponse};
+use axum::{body::Bytes, http::Uri, response::IntoResponse};
 use serde_json::{json, Value};
 
 use super::*;
@@ -261,7 +261,7 @@ impl Stops {
         let state = Arc::new(std::sync::OnceLock::<Arc<AppState>>::new());
         let (its, count) = (Arc::clone(&state), Arc::new(AtomicUsize::new(0)));
         let then = Arc::clone(&was);
-        let router = axum::Router::new().fallback(move |method: Method, uri: Uri| {
+        let router = axum::Router::new().fallback(move |method: Method, uri: Uri, _body: Bytes| {
             let now = count.fetch_add(1, Ordering::SeqCst) + 1;
             let (its, then) = (Arc::clone(&its), Arc::clone(&then));
             async move {

@@ -310,16 +310,14 @@ async fn a_har_file_of_the_cli_comes_in_again() {
     assert_eq!(paths(&output["data"]), ["/one", "/three"]);
     let (_, output) = export(json!({"query":"/two"})).await;
     assert_eq!(paths(&output["data"]), ["/two?access_token=[hidden]"]);
-    let (ok, output) = export(json!({"requests":vec![ids[0]; 1_500]})).await;
+    // By number: Windows takes 32 KB in a command line, and the IDs are twice that.
+    let (ok, output) = export(json!({"requests":vec![1; 1_500]})).await;
     assert!(ok, "{output}");
     for (input, why) in [
         (json!({"requests":[1],"query":"/two"}), "not both"),
         (json!({"requests":[9]}), "no request #9"),
         (json!({"query":"/four"}), "no such request"),
-        (
-            json!({"requests":vec![ids[0]; 1_501]}),
-            "1,500 requests at most",
-        ),
+        (json!({"requests":vec![1; 1_501]}), "1,500 requests at most"),
     ] {
         let (ok, output) = export(input).await;
         assert!(!ok && output.to_string().contains(why), "{output}");
