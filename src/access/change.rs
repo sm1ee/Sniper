@@ -536,6 +536,16 @@ pub(crate) fn is_an_error(before: &TransactionRecord, after: &TransactionRecord)
         || !before.is_empty() && !before.keys().any(|name| after.contains_key(name))
 }
 
+/// Whether an answer says that something failed, whatever its status. That of a
+/// batch does when one of its answers does.
+pub(crate) fn says_an_error(record: &TransactionRecord) -> bool {
+    let says = |it: &Value| ["error", "errors"].iter().any(|name| is_told(it.get(name)));
+    // The scan asks this of each answer to a token: most need no reading as JSON.
+    let body = text(record.response.as_ref()).filter(|it| it.contains("\"error"));
+    let answer: Option<Value> = body.and_then(|it| serde_json::from_str(&it).ok());
+    answer.is_some_and(|it| says(&it) || it.as_array().is_some_and(|all| all.iter().any(says)))
+}
+
 /// Whether a field of an answer has an error in it.
 fn is_told(value: Option<&Value>) -> bool {
     let none = ["null", "false", "0", "[]", "{}", r#""""#, r#""0""#];

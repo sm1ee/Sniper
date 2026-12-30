@@ -96,7 +96,7 @@ token with a new signature.
 The list is tried once for a host, algorithm, key ID and issuer until Sniper
 restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
 the response counts, since a token in them can be one you signed. For the same reason
-a token does not count when the server refused it with 401 or 403.
+a token does not count when the server answered it with an error, or led to a sign-in.
 
 ## JWTs that nobody signed
 
