@@ -96,6 +96,22 @@ test("the caret stays where it was when a menu changes the request", () => {
   }
 });
 
+test("a switch between Raw and Pretty is nothing to undo, and leaves what there is to redo", () => {
+  for (const [from, to] of [["pretty", "raw"], ["raw", "pretty"]]) {
+    const captured = request("application/json", JSON_BODY), f = open(captured, { view: from });
+    f.state.replayMessageViews.request = to;
+    f.context.renderReplayViewContent("request");
+    assert.equal(f.undo(), false, `${from} to ${to}`);
+    f.type("3000", "9");
+    const edited = f.a.requestText;
+    f.undo();
+    assert.equal(f.undo(), false);
+    assert.equal(f.a.requestText, captured);
+    assert.equal(f.redo(), true);
+    assert.equal(f.a.requestText, edited);
+  }
+});
+
 // Raw shows what is sent, so a text that Pretty laid out cannot stay there.
 test("an edit made in Pretty and undone in Raw leaves the captured text in both", () => {
   const captured = request("application/json", JSON_BODY), f = open(captured);

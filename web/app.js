@@ -43311,10 +43311,16 @@ function updateCodePaneCM(key, container, text, options = {}) {
       onChange: previous._onChange, wired: previous._onChangeWired,
     } : previous._suspendedEditableState;
   }
+  // Raw and Pretty of one draft are no edit. With nothing to undo before it, the
+  // switch would be what Undo takes back, and what there is to redo would go.
+  const now = editable && previous?._editable && previous.view.state;
+  const isOnlyLaidOut = now && lineEndings.text(now) !== (text || "")
+    && (laidOutDraft.at(now) ?? lineEndings.text(now)) === (laidOutDraft.of(text) ?? text)
+    && !CM.undo({ state: now, dispatch() {} });
   // Undo history belongs to one document owner. Tab/session replacement must
   // retire it even when the new document has the same text or persisted ID.
   if (_cmViews[key] && (_cmViews[key]._hlMode !== mode || !!_cmViews[key]._editable !== editable
-    || _cmViews[key]._owner !== options.owner || _cmViews[key]._container && _cmViews[key]._container !== container)) {
+    || isOnlyLaidOut || _cmViews[key]._owner !== options.owner || _cmViews[key]._container && _cmViews[key]._container !== container)) {
     restoreFocus = _cmViews[key]._hlMode === mode && !!_cmViews[key]._editable === editable
       && _cmViews[key].view.hasFocus;
     _cmViews[key].destroy();
