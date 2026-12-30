@@ -15482,6 +15482,9 @@ function openTransactionRecordInReplay(record) {
     requestText: buildEditableRawRequest(request),
   });
   if (!tab) return false;
+  // For what goes by a row, such as Check token, until the request is another one.
+  const { id, method, status } = record;
+  tab.captured = { request, requestText: tab.requestText, row: { id, method, status, request: { headers: request.headers } } };
   state.replayTabs.push(tab);
   state.activeReplayTabId = tab.id;
   setActiveTool("replay");
@@ -29358,7 +29361,9 @@ function showReplaySendMenu(event) {
   // The document closes a menu on a click that reaches it.
   event.stopPropagation();
   const [method] = (tab.requestText || "").trimStart().split(/\s/, 1);
-  const sent = earlierReplaySend(tab) ? null : tab.responseRecord;
+  const { captured } = tab;
+  const sent = [!earlierReplaySend(tab) && tab.responseRecord, captured && replayTabIsAt(tab, captured) && captured.row]
+    .find((row) => SniperCheckToken.fits(row));
   showChoiceMenu(els.replaySendMenuButton, [{ rows: [
     { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
     ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
