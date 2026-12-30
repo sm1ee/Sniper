@@ -731,48 +731,42 @@ Requests that an earlier version captured have no name.
 
 ### Checking who else gets the same
 
-Walk through a service as one user, then right-click a request in HTTP history and
-choose **Check ▸ Check access…**, for it alone or for all that is shown. Pick the sign-ins
-saved for its hosts, **Signed out**, or both. The line below counts what would go out;
-nothing does before **Check**.
+**Check access** finds endpoints that give one user's data to another account, or to
+somebody signed out. Walk through a service as one user, then right-click a request in
+HTTP history and choose **Check ▸ Check access…**, for it alone or for all that is shown.
+Tick the sign-ins saved for its hosts, **Signed out**, or both. The dialog counts what
+goes out on **Check**.
 
-Each endpoint goes out once for each choice, and twice as it was captured. What
-differs between those two changes by itself and is not counted. **Scan ▸ Access**
-shows a column for each account:
+What it sends:
+
+- GET, HEAD and GraphQL queries to hosts in Scope, for at most 2,000 endpoints: the newest
+  request of each with a 2xx, twice as its owner and once for each choice.
+- No GraphQL mutation, no path that signs out, and no URL with a key or a one-time code.
+- No static file, WebSocket, request without a sign-in or GraphQL with only a hash of its
+  query, and nothing that Sniper itself tried without a 2xx.
+
+**Scan ▸ Access** has a column for each account:
 
 | Verdict | The answer |
 | --- | --- |
-| **Same** | The owner's, with the same status and nothing different that counts |
+| **Same** | The owner's data: the same status, and nothing different that counts |
 | **Different** | A 2xx with other data, such as `/me` gives |
-| **Refused** | 401, 403, a sign-in page, a 404 or 405 where the owner gets a 2xx, or a GraphQL error without data |
-| **Unclear** | Everything else: no answer, one cut off, too large, or with nothing in it |
+| **Refused** | 401, 403, 404, 405, a sign-in page, or a GraphQL error without data |
+| **Unclear** | Anything else: no answer, one cut off, or one with nothing in it |
 
-A row stands out when an account gets **Same** and signed out is not given the data:
-**Refused**, **Different**, or any redirect or 4xx other than 429. It is a lead: the
-data may be meant for every user. Where signed out gets **Same** too, or **Unclear**
-as nearly the same, the page is public: the links in its head change when somebody
-signs in. Press a cell to see both responses with the changes marked.
+What differs between the owner's own two answers does not count. Press a cell to see both
+responses with the changes marked.
 
-Only GET, HEAD and GraphQL queries go out, one request for each endpoint, the newest
-that was answered with a 2xx. Each GraphQL operation is an endpoint, whatever its
-variables. Where saved accounts asked for it too, the newest of each goes out. A
-value such as that of `route=` or `action=` chooses a page, so each one is an
-endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
-mutations and subscriptions, a POST of GraphQL without its text (a persisted query that
-sends only a hash), URLs with a key or a one-time code, hosts outside Scope, requests
-without a sign-in, what the Fuzzer, a template scan or a check of Sniper tried and got no
-2xx for, the random names of **Through a cache** (a request that you check by itself goes
-out all the same), and, with **Signed out** off, hosts that none of the accounts is saved
-for.
-The owner is not asked twice. Sniper knows a saved account by its values, by a part of
-them that no other saved account has, such as the cookie of a page without
-`Authorization`, or by a token (JWT) that names the same account, such as the one before a
-refresh. What it had before an **Update** counts where such a token stood beside it. A row
-without a name beside **Owner** can be of an account that you also ticked, so look at whose
-data it is.
-When the owner looks signed out, gets no 2xx or gets a GraphQL error, the row says so
-and nobody else is asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
-endpoints in all. The requests are in HTTP history.
+A row stands out when an account gets **Same** and somebody signed out is not given the
+data, or was not asked for. It is a lead: the data may be meant for every user. Where
+signed out gets **Same** too, or nearly the same, the page is public. Where **Owner** has
+no name, look at whose data it is: it can be of an account that you ticked. When the owner
+looks signed out or gets no 2xx, nobody else is asked.
+
+A session keeps its last 20 checks, or fewer with over 5,000 endpoints in all. The
+requests of this check and of those below are in HTTP history.
+
+With `sniper-cli`, or ask the [agent](../integrations/agent-panel.md#what-it-may-send):
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
@@ -780,32 +774,20 @@ sniper-cli access check --host app.example.com --as "user B" --signed-out --yes
 sniper-cli access show --id <check-id>
 ```
 
-Here `--dry-run` asks Sniper for the counts, the hosts and the accounts that fit.
+**Through a cache** asks whether a cache keeps the owner's page where anybody can read it,
+as when the app reads `/me;x.css` as `/me` and the CDN keeps what ends as a style sheet.
+The box is there only when a captured answer of the host has a header of a cache, such as
+`Age`, `X-Cache` or `CF-Cache-Status`.
 
-**Through a cache** asks whether a cache keeps the owner's page where anybody can read
-it. When the app reads `/me;x.css` as `/me` and the CDN keeps what ends as a style
-sheet, whoever follows such a link leaves their page there. The box is there only when a
-captured answer of the host has `Age`, `X-Cache`, `X-Cache-Status` or
-`CF-Cache-Status`. It asks signed out, for GET alone, and only where signed out did not
-get the data at the plain address:
+**A hit leaves a copy of the page in the cache under a random name, so use a test
+account.**
 
-1. As the owner, at a form of the address with a random name: `/me/<name>.css`, the same
-   with `;`, `%3b`, `%0a`, `%00`, `%23` or `%3f` before the name, and
-   `/share/%2f..%2fme?<name>` when captured hits show that the cache keeps `/share/`.
-2. Signed out, at the same address, when the owner's data came back.
-3. When that got the data too, signed out at a new name that the owner never asked for.
-
-The column **Cache** says **Same**, and the row stands out, only when the second gets
-the data and the third does not: "Anybody can read it at `/me;<name>.css`". When the third
-gets it too no cache is needed, so it is **Unclear**: "Open to anybody under this form".
-`X-Cache: HIT` proves nothing, as a sign-in page can be kept too. The first endpoint of
-each first part of the path takes up to 17 requests, and the others there get only the
-forms that it does not rule out: a form whose answer says too little to judge is asked
-again. Where all are ruled out, the pointer over the dash says so. The line in the dialog
-counts the most it can be.
-
-A hit leaves a copy of the page in the cache under its random name, so use a test
-account.
+For each GET that gave signed out no data it sends at most 17 requests: as the owner at a
+form of the address with a random name, such as `/me/<name>.css`, `/me;<name>.css` or
+`/me%0a<name>.css`, and then signed out at the same address. **Cache** says **Same**, and
+the row stands out, when that gets the data too: "Anybody can read it at
+`/me;<name>.css`". Where signed out gets it at a new name as well, no cache is needed, so
+it is **Unclear**.
 
 ```bash
 sniper-cli access check --host app.example.com --through-cache --dry-run
@@ -814,57 +796,44 @@ sniper-cli access check --host app.example.com --through-cache --yes
 
 ### Checking whether a change took effect
 
-A 200 does not prove that user B changed an order of user A: some servers ignore the
-write and say 200, and some do it and say 404. **Check change…**, in the menu beside
-**Send**, asks the owner. It is there for POST, PUT, PATCH and DELETE.
+A 200 does not prove that user B changed an order of user A: some servers ignore the write
+and say 200, others do it and say 404. **Check change…** asks the owner. It is in the menu
+beside **Send** in Replay, for POST, PUT, PATCH and DELETE.
 
-Type the values to send in the Replay tab. **Send as** is a sign-in saved for the
-host, **Signed out**, or **As written** for a field you added yourself, such as
-`is_admin`. **Look at** is a GET that shows the thing: the newest ones in HTTP of the
-same path, then of the path above. For a mutation of GraphQL it is a query of the same
-address, by its name. Those of the account in **Send as** are not listed:
-what it could see before says nothing of what is somebody else's. When there is none,
-as for a transfer whose effect is in `/me`, choose one of the host's other requests, or
-open the page that shows it.
+1. Type the values to send in the Replay tab.
+2. **Send as**: a sign-in saved for the host, **Signed out**, **As written** for a field
+   that you added yourself, or [**Another site**](#as-another-site).
+3. **Look at**: a GET or a GraphQL query that shows the thing. For a transfer whose effect
+   is in `/me`, choose that, or open its page first.
 
-**Send** looks twice as the owner, sends the write once, and looks again. Where that
-look shows no change, another one two seconds later has to agree before it says
-**Unchanged**. The write never goes out a second time, also when no answer comes. When the first look is no
-whole 2xx, or looks signed out, the write does not go out. A GET from before its owner
-signed in again goes out with the sign-in saved now, and the result says so.
+**Send** looks twice as the owner, sends the write, looks again, and once more two seconds
+later where nothing changed. The write goes out once, also when no answer comes, and not
+at all when a look before it fails or looks signed out. **The change stays**: the result
+names the old value, but Sniper does not put it back.
 
 | Verdict | What it means |
 | --- | --- |
-| **Changed** | The owner is given something else now, such as `status: "open" → "cancelled"`, or a 404 or 410. What the write answered does not count |
-| **Unchanged** | The write got a 2xx, and the owner is given the same |
-| **Refused** | The write got 401, 403, 404, 405, a sign-in page or a GraphQL error, and the owner is given the same |
-| **Unclear** | Nothing can be said, with the reason: only times differ, a list has another order, the last look failed or came from a cache, the write got a 202, so the server may do it later, or every value sent stood there before, also when the write was refused |
+| **Changed** | The owner gets something else now, such as `status: "open" → "cancelled"`, or a 404 or 410, whatever the write was answered |
+| **Unchanged** | The write got a 2xx, and the owner gets the same |
+| **Refused** | The write got 401, 403, 404, 405, a sign-in page or a GraphQL error, and the owner gets the same |
+| **Unclear** | The result has the reason: the write got a 202, 302 or 500, the last look failed, or every value sent stood there before |
 
-What differs between the first two looks, such as a view counter, is not counted. A
-number that then went much further is **Unclear**: `stock: 497 → 96, by itself -1 each
-time`.
-Changed names the old value, but Sniper does not put it back. **Add finding…** starts a
-finding with it. A value that signs somebody in is not shown. The requests are in HTTP
-history.
+What changes by itself, such as a view counter, is not counted, and a number that then
+went much further is **Unclear**. A value that signs somebody in is not shown. **Add
+finding…** starts a finding with the change.
 
-Some servers store whatever they are sent, also a role that no form of the app has.
-Open **Also send**: it lists the fields that the look shows of the same thing and the write does
-not have, such as `role` or `price`, or `user.role` where it goes into an object of the
-body. Type another value for one, and the write goes out once with it added beside the
-fields of the same thing: in its JSON, the input of its GraphQL mutation, its form (as
-`user[role]` beside `user[name]`), or as a step of its own in JSON Patch. A list goes into a
-form as the form writes one: `roles[]` for each item beside a `tags[]`, or `roles` for each
-beside a `tags` that is there twice. A form that shows neither is refused. **Look at** goes
-to a page of the account that sends the write, if HTTP has one: another account's shows
-nothing of what the sender got. The verdict is then about these fields alone:
+**Also send** adds a field that no form of the app has, as some servers store whatever
+they are sent. It lists the fields that the look shows and the write lacks, such as `role`
+or `price`. Type another value for one, and it goes out in the body of the write. A form
+takes a list only where it shows how it writes one. **Look at** goes to a page of the
+account that sends the write, and the verdict is about the added fields alone:
 
-| Verdict | What it means |
-| --- | --- |
-| **Changed** | The look has the very value you typed, in place of another one: `role: "member" → "admin"` |
-| **Unchanged** | The field has the value it had, and the look shows another value of the write, or is the sender's own page of the thing |
-| **Unclear** | The look does not show the field or nothing else of the write, the server made another value of it, the value stood there before, or only something new shows it, as a new order can be `open` by itself, or another place than that of the thing, as `requested.role` beside `role` |
-
-To add a field to a request of your own account choose **As written** in **Send as**.
+- **Changed**: the look has the very value you typed in place of another one:
+  `role: "member" → "admin"`.
+- **Unchanged**: the field has the value it had, and the look shows the rest of the write
+  or is the sender's own page.
+- **Unclear**: the look does not show the field, the server made another value of it, or
+  it stood there before or stands only in something new.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
@@ -872,48 +841,40 @@ sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 ```
 
-`--dry-run` lists the requests to look at. Without `--look` it is the first of them. With
-`--also` it says where each field goes, and with `--as-another-site` how the write goes.
+`--dry-run` lists the requests to look at, and without `--look` it is the first of them.
+The agent can do this too.
 
 #### As another site
 
-**Another site** in **Send as** shows what happens when a page of any site has the person's
-browser send the write (CSRF). It is there for a POST that a cookie signs in.
+**Another site** in **Send as** shows what happens when a page of any site has the
+person's browser send the write (CSRF). It is there for a POST that a cookie signs in.
 
-The write goes out once, as such a page can send it: with the cookies that a browser
-sends from there, an `Origin` of another site and no `Referer`. JSON goes as
-`text/plain`, with the same bytes: a server that reads only JSON sees an empty body. An
-`Authorization` of Basic, Digest, NTLM or Negotiate goes along, as a browser keeps it and
-sends it by itself with a form that opens the page. The query and the body go as you wrote
-them, with a token against forgery too: without a part of it, a delete can be one of all.
-Only the app's own headers stay behind. The dialog says all this before the write goes out.
+**The write goes out once, and what it changes stays.** It has the cookies that a browser
+sends from there, an `Origin` of another site and no `Referer`. The query and the body go
+as you wrote them, with a token against forgery too. JSON goes as `text/plain`, and the
+app's own headers stay behind.
 
 Nothing goes out for:
 
-- a PUT, PATCH or DELETE or a body of another type, since a browser asks the server first;
-- a cookie that HTTP has with `SameSite=Lax` or `Strict`;
-- a write with `Idempotency-Key` or another header against a second payment, `If-Match`,
-  `If-Unmodified-Since`, a header that changes the method, or one with which the server
-  only checks a form, as `X-Up-Validate`. Such a page cannot send them, and without them
-  the server can do more.
+- a PUT, PATCH or DELETE or a body of another type, as a browser asks the server first;
+- a sign-in cookie that HTTP has with `SameSite=Lax` or `Strict`;
+- a write with a header that such a page cannot send and without which the server can do
+  more, such as `Idempotency-Key`, `If-Match` or a method override.
 
 There is no verdict, and no finding by itself. The result says:
 
 - what the write was answered: `The write answers 302 to /account.`;
-- what changed, and is there two seconds later too: `email: ada@example.com →
-  eve@example.com`, or `Nothing changed in /account.` If that last look is stopped or
-  fails, the change that the one before it showed stays, beside the reason;
-- what such a page has to know or cannot send: `Another site has to know "_token". It went
-  without x-team.` It names each value that is no plain word, short number, address or date.
+- what changed, and is there two seconds later too:
+  `email: ada@example.com → eve@example.com`, or `Nothing changed in /account.`;
+- what such a page has to know or cannot send:
+  `Another site has to know "_token". It went without x-team.`
 
-A new value is shown where it is one that you sent. Of another one `(hidden)` stands there
-where it can be a secret, as new recovery codes are, or a number of more than three digits
-that is not near the one before. Open the look to see it. A part of an address that is no
-plain word or number, such as the secret of a link, is `(hidden)` too.
+A new value that can be a secret, such as a recovery code, is `(hidden)`. Open the look to
+see it.
 
-Where something changed, **Add finding…** starts a finding with all this, if any site can
-make the change, and you choose its severity. To see whether the server asks for a token,
-take it out of the request and send it again.
+When something changed and such a page has nothing secret to know, any site can make the
+change: **Add finding…** starts a finding, and you choose its severity. To see whether the
+server asks for a token, take it out of the request and send it again.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
@@ -922,38 +883,34 @@ sniper-cli access change --tab-id <tab-id> --as-another-site --yes
 
 ### Trying ways around a 403
 
-A 403 is often made by a proxy in front of the app. The two can read one address in
-two ways, and then the app answers what the proxy should have refused. Right-click a
-GET or HEAD that got 401 or 403, in HTTP history or in **Scan ▸ Access**, and choose
-**Check ▸ Try ways around…**. The dialog says how many requests go out at most, 52 or fewer.
+A 403 is often made by a proxy in front of the app, and the two can read one address in
+two ways. **Try ways around** tells whether the app answers what the proxy should have
+refused. Right-click a GET or HEAD that got 401 or 403, in HTTP history or in **Scan ▸
+Access**, and choose **Check ▸ Try ways around…**. The host has to be in Scope.
 
-**Try** sends the refused request, up to 24 ways to write it, and the refused request
-again, one after the other and with the same sign-in:
+**Try** sends the refused request and up to 24 ways to write it, one after the other and
+with the same sign-in, at most 52 requests:
 
-- The path: `/`, `/.`, `;`, `;.json`, `.json`, `%20` or `%09` at its end, `//`, `/./`,
-  `/x/..;/` or `/x/%2e%2e/` for a slash, a letter as `%61` or `%2561`, capital letters,
-  and `v1` where it has a later version.
+- The path: `/`, `;`, `.json` or `%20` at its end, `//`, `/./` or `/x/..;/` for a slash, a
+  letter as `%61`, capital letters, `v1` for a later version, and the like.
 - `X-Original-URL` and `X-Rewrite-URL` with the path, and a request for `/`.
-- The headers that name the client's address, such as `X-Forwarded-For`, with
-  `127.0.0.1`.
+- The headers that name the client's address, such as `X-Forwarded-For`, with `127.0.0.1`.
 
-The method, the host and the `Host` header stay as they are. A way that is answered
-with a 2xx goes out once more to a path that does not exist, and counts only when that
-one gets something else. For the two headers with the path, it goes out to that path
-once more: a page that is another one each time says nothing. So start pages and apps
-that say 200 to all are not listed.
+The method, the host and `Host` stay as they are. A 2xx counts only when a path that does
+not exist gets something else in the same way.
 
 | Result | What it means |
 | --- | --- |
 | **Same as #118** | The answer is what another sign-in was given in #118 |
-| Listed without it | It got through: a 2xx that no other path gets. Look at what it shows |
+| Listed without it | It got through. Look at what it shows, then **Add finding…** |
 | `3 answer so for any path` | A path that does not exist gets the same |
-| `2 unclear` | A 5xx, no answer, nothing in it, a page that is another one each time, or a text that says no with status 200. `sniper-cli` names them |
+| `2 unclear` | A 5xx, no answer, an empty one, a page that is another one each time, or a refusal with status 200. `sniper-cli` names them |
 
-When something got through, the refused request goes out up to eight times at the end:
-one server of several may refuse nothing. When one of them is not refused, there is no
-result: the refusal is gone by itself. A 429 ends the check, and so do three ways in a row without an answer.
-The requests are in HTTP history.
+When something got through, the refused request goes out up to eight times more. If it
+gets through too, the refusal is gone by itself and there is no result. A 429 ends the
+check, as do three ways in a row without an answer.
+
+With `sniper-cli`, or ask the agent:
 
 ```bash
 sniper-cli access around --request 12 --dry-run
@@ -962,53 +919,47 @@ sniper-cli access around --request 12 --yes
 
 ### Trying a request as another site
 
-A page of any site can make a browser send a request with the person's cookies. To see
-whether such a page can read the answer too, right-click a signed-in GET in HTTP history
-and choose **Check ▸ Try as another site…**. The dialog says how many requests go out at most.
+A page of any site can make a browser send a request with the person's cookies. **Try as
+another site** tells whether such a page can read the answer too (CORS), or open a
+WebSocket. Right-click a signed-in GET, or a WebSocket with status 101, in HTTP history
+and choose **Check ▸ Try as another site…**. The **⋯** menu of a CORS finding has it as
+well. The host has to be in Scope.
 
-**Try** sends the request as it is, signed out, and as a page of another site would send
-it: without the headers that the app adds, and with one of these origins at a time.
+**Try** sends at most 15 requests: the request as it is, signed out, and without the
+headers that the app adds, as a page of one of these would send it:
 
-| Origin | For a site at `https://app.example.com` |
-| --- | --- |
-| Any other site | `https://<random>.example.net` |
-| A frame in a sandbox | `null` |
-| Begins as the site | `https://app.example.com.<random>.example.net` |
-| Ends as the site | `https://<random>example.com` |
-| Any letter for a dot | `https://appxexample.com` |
-| Another subdomain | `https://<random>.example.com` |
-| Without TLS | `http://app.example.com` |
+- any other site, and a frame in a sandbox (`null`);
+- one that looks like the site: `https://app.example.com.<random>.example.net`,
+  `https://<random>example.com` or `https://appxexample.com`;
+- another subdomain, and the site itself over http.
 
-It is found when the answer allows that origin and credentials, is the person's own, and
-is not given to who is signed out. The finding can be retested. A subdomain and a page
-over http are Low, and so is an answer that differs signed out by a true or false alone.
+An answer that is a script, as JSONP or `var user = {…}`, is asked for as one too, since
+any page can run it. Of a WebSocket only the handshake goes out, and no frame; Sniper
+listens for one second.
 
-Any page can run a script, whoever allows its origin. An answer that calls a function,
-as JSONP does, or that sets a variable, as in `var user = {…}`, is therefore asked for as
-a script too, with a `Referer` of another site and without one. It counts for nothing
-where a browser would not run it: with `X-Content-Type-Options: nosniff` and a type such
-as JSON, or with `Cross-Origin-Resource-Policy`. A script that begins in another way, as
-with `var isLoggedIn = true;`, is not tried as one: where its cookie goes along, the
-result is unclear.
+It is a finding when such a page gets the person's own data and somebody signed out does
+not:
 
-A WebSocket is a row with status 101. Its server has to look at the origin itself: it is
-found when it opens for another site, and signed out it does not. Only the handshake goes
-out, and no frame. Sniper listens for a second behind it, because many servers look at
-the cookie and the origin only once it is open, and hang up then. One that does the same
-signed out is unclear: it is public, or it signs in by its address, its first message, or
-the cookie later on. So is one that says something else, or less, to the other site
-behind its first message: many servers refuse there.
+- **High** for any other site, also one that only looks like it.
+- **Medium** when HTTP history has no `Set-Cookie` of a cookie that the answer needs:
+  nobody knows then whether a browser sends it.
+- **Low** for a subdomain or a page over http, or when only a true or false differs signed
+  out.
 
-A browser has to send the cookies that the answer needs, too. Sniper reads that from
-their `Set-Cookie` in HTTP history: with `SameSite=Lax`, `Strict` or none, or
-`Partitioned`, a browser does not send one from another site. The request then goes out
-without it, and when the data does not come, at most a subdomain is left. When HTTP
-history has no `Set-Cookie` of a needed one, the result says so, and the finding is
-Medium.
+What it does not tell:
 
-A request that signs in by a header such as `Authorization` alone is not sent: a browser
-adds none by itself. A 429 or 503 ends the check. The **⋯** menu of a CORS finding has
-**Try as another site…** as well.
+- A cookie with `SameSite=Lax`, `Strict` or none, or `Partitioned`, stays out, as in a
+  browser. Where the answer needs it, at most a subdomain is found.
+- A WebSocket that opens signed out too is unclear: it is public, or it signs in later. So
+  is one that says something else, or less, to the other site.
+- A script that begins in another way, such as `var isLoggedIn = true;`, is not tried: the
+  result is unclear.
+- A request that signs in by `Authorization` alone is not sent: a browser adds none by
+  itself.
+
+A 429 or 503 ends the check. **Retest** works for the finding.
+
+With `sniper-cli`, or ask the agent:
 
 ```bash
 sniper-cli access other-site --request 12 --dry-run
@@ -1017,12 +968,12 @@ sniper-cli access other-site --request 12 --yes
 
 ### Checking the token of a request
 
-Right-click a GET or HEAD that a JWT signs in, in a header or a cookie, and choose
-**Check ▸ Check token…** to see whether the server looks at the signature. In Replay it is in the
-menu beside **Send**. The dialog says how many requests go out at most.
+**Check token** tells whether a server takes a JWT that nobody signed. Right-click a GET
+or HEAD that a JWT signs in, in a header or a cookie, and choose **Check ▸ Check token…**.
+In Replay it is in the menu beside **Send**. The host has to be in Scope. The dialog says
+how many requests go out at most.
 
-**Check** sends the request as it is twice, without the token, and then with tokens that
-nobody signed:
+**Check** sends the request as it is twice, without the token, and then with forged ones:
 
 | Token | Finding |
 | --- | --- |
@@ -1031,42 +982,32 @@ nobody signed:
 | RS, PS or ES signed as HS256 with the public key | JWT accepted with the public key as its secret (High) |
 | One more claim, beside the old signature | None |
 
-The public key is taken from HTTP history: a JWKS, a certificate or a PEM from the
-issuer of the token or from the site itself. Of a JWKS it is the key with the `kid` of
-the token. A key of RSA is tried as `PUBLIC KEY` and as `RSA PUBLIC KEY`. Without a key the
-result says that the public key was not tried.
+It is a finding when a forged token gets the same as the signed one, twice, and the
+request without a token does not. Where a broken signature is taken, the next two are not
+tried. Check then whether the answer has anything of the person's: a page that is the same
+for everybody who has a token does this too.
 
-It is a finding when such a token gives the same as the signed one, twice, and the request
-without a token does not. `alg` `none` and the public key are tried only where a broken
-signature is refused. Where it is taken, check whether the answer has anything of the
-person's: a page that is the same for everybody who has a token does this too. Sniper does
-not try whose the token is, as an app that reads no signature can make or change an
-account for another name.
+The public key comes from HTTP history: a JWKS, a certificate or a PEM of the site or the
+issuer. When the result says that it was not tried, open that address and check again.
 
-The result is unclear when only the token with one more claim gives the same, as a session
-that is kept by its signature does that too, and when the signed token is refused at the
-end. A 429 or 503 ends the check.
+What it does not do:
 
-A cookie or a header beside the token that may sign in too, or renew it, goes out in the
-request as it is and never beside a forged token. That is each value of eight signs or
-more that is no number and no date, but for the headers of browsers and usual libraries,
-the key of an app and the cookies of analytics and firewalls, whose names have no `sess`,
-`auth` or `token` in them. When the token does not sign in without it, or without another
-token, the result is unclear and no forged token goes out.
+- It does not try whose the token is: an app that reads no signature can make or change an
+  account for another name.
+- A cookie or header beside it that may sign in too, of eight signs or more, never goes
+  out with a forged token. When the answer needs it, the result is unclear.
+- Of several tokens it tries three at most, and names the others after "Not tried".
+- It does not start when the token has ended and something beside it may renew it, or when
+  the token stands in the address too.
 
-Of several tokens, the check tries the one that the answer needs, and then each other one
-that gets the answer by itself, three at most. One that ends later may renew the others:
-none goes out without it where the answer needs it, and it is not tried by itself. Where
-a token of the request got no forged one, the result names it after "Not tried" and is
-unclear.
+The result is unclear too when only the token with one more claim is taken, or the signed
+one is refused at the end. A 429 or 503 ends the check.
 
-The check does not start when a token has ended since and something beside it may renew it,
-when both are in one cookie, or when the token stands in the address too.
+When the token is signed with a known secret, such as a published example, the result says
+so without a request. A finding names the header or the cookie and the claims, and never
+has the token. **Retest** tells a repair from a token that has ended.
 
-When the token is signed with a known secret, such as a published example, the result
-says so, and nothing is sent for that. The finding names the header or the cookie and the
-claims, and never has the token. **Retest** sends the signed token too when the forged one
-is refused: that tells a repair from a token that has ended.
+With `sniper-cli`, or ask the agent:
 
 ```bash
 sniper-cli access token --request 12 --dry-run
@@ -1075,126 +1016,84 @@ sniper-cli access token --request 12 --yes
 
 ### Checking the values of a request
 
-Right-click a request in HTTP history and choose **Check ▸ Check inputs…** to see which of its
-values the server takes for more than text. The dialog names the values and says how
-many requests go out: three, or six where the page changes by itself or since it was
-captured, at most 22 for each value, and more for a value that is tried as a path, as an address or in a header. The
-host has to be in Scope.
+**Check inputs** tells which values of a request the server takes for more than text: in a
+query, a template, a path or an address. Right-click a request in HTTP history and choose
+**Check ▸ Check inputs…**. The host has to be in Scope. The dialog names the values and
+says how many requests go out.
 
-The captured answer is the measure. Where the request as it is gets another one by now, as
-for a link that was used, the check ends after one or five requests: capture it again.
+Before you press **Check**:
 
-The values are those of the query, of a form and of JSON, and the IDs in the path, at
-most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
-out by their names: a few wrong ones can lock an account. So is a field that a captured
-page has as `type=password` and, in a request that can change data, a number of four to eight digits
-under a name that does not say what it counts. Of a request that signs in, only the name
-of the user is tried. Numbers in JSON, XML and forms in parts are not tried either. The
-dialog and the result name what is left out: `Not tried: pin`.
+- **It can change data.** Each request of a POST, PUT, PATCH or DELETE can.
+- **It can lock an account.** A password, a PIN or a code in the request goes out as it
+  was captured, again and again, and may be wrong by now.
+- In a sign-in the other requests are failed ones. A server that counts them for your
+  address can lock that out, even with the right password.
 
-A password, a PIN or a code in the request goes out as it was captured, never another
-one. If it is wrong by now, the account can lock, so the dialog names it and says how
-often it goes out. Where the first request gets another answer than the captured one, the
-check ends there; behind `Authorization: Basic` the status alone tells. With a 4xx status
-in HTTP, nothing goes out.
+With a password, a PIN or a code, nothing goes out where HTTP has a 4xx, and the check
+ends when the first answer is not the captured one.
 
-In a request that can change data, names a user, or has a password, a code or a key, the
-request as it is goes out behind each two others: many servers lock an account at three
-wrong ones in a row. In a request that signs in, the others are failed sign-ins. A server
-that counts them for your address can lock that out, even with the right password.
+The values are those of the query, of a form and of JSON, and the IDs in the path, at most
+10. The dialog names what is not tried, as in `Not tried: pin`:
 
-For each value **Check** sends, one after the other:
+- cookies, headers, passwords, PINs, one-time codes, API keys and tokens;
+- in a sign-in, all but the name of the user;
+- in a request that can change data, a number of four to eight digits, unless its name
+  says that it counts something;
+- numbers in JSON, XML and multipart forms.
+
+The request as it is goes out three times, or six where the page changes by itself, and up
+to seven times more after a reaction. For each value at most 18 others go out, 22 in a
+sign-in with a password, and more where it is tried as a path (16), a redirect (11), a
+header (3) or an address at your OAST server (2). A request that can change data, names a
+user or has a password goes out as it is behind each two others too.
 
 | What goes out | What it finds |
 | --- | --- |
-| `'` and `''`, `"` and `""`, `\` and `\\` | The first is answered in another way, and the second is not: the value stands between quotes in a query or a script |
-| `/0` and `/1` behind a number | The server works the value out, as a query without quotes does |
-| `/*x*/` and `/x*/` behind any other value | The server steps over a comment, as in `ORDER BY` |
-| `x/../1002` for an ID | The value is put in the address of another request |
-| A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
-| `{"$eq":"bob"}` in place of `"bob"` in JSON, `name[$eq]=bob` in a query or a form, in a sign-in alone | A document database such as MongoDB reads it as an operator: it finds what `bob` does, and a wrong value does not |
-| `<`, `"` and `'`, and `</script` where the `<` stands in a string of a script | They come back in the page unescaped |
-| `/etc/passwd`, `win.ini` or `/proc/version` in place of a path | The server opens files outside the folder that is meant |
-| An address at another host in place of one that the answer leads to | A browser goes to whatever site the value names |
-| A line break and a header behind it | The header comes back as one of the answer |
-| An address at your OAST server, while OAST is on | The server opens the address, or looks up its host |
+| `'` and `''`, `"` and `""`, `\` and `\\` | Medium: the value stands between quotes in a query or a script |
+| `/0` and `/1` behind a number | High: the server works it out, as a query without quotes does |
+| `/*x*/` and `/x*/` behind any other value | High: the server steps over a comment, as in `ORDER BY` |
+| `x/../1002` for an ID | Medium: the value is put in the address of another request |
+| A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | High: a template engine works it out |
+| `{"$eq":"bob"}` or `name[$eq]=bob` for the user, in a sign-in with a password | High: a database such as MongoDB reads an operator, so `$ne` signs in without the name |
+| `<`, `"`, `'` and `</script` | They come back in the page unescaped |
+| `/etc/passwd`, `win.ini` or `/proc/version` in place of a path | High: the server opens files outside the folder that is meant |
+| An address at `example.com` in place of one that the answer leads to | Low, or Medium in a sign-in: a redirect to whatever site the value names |
+| A line break and a header behind it | Medium: the header comes back as one of the answer |
+| An address at your OAST server | High: the server opens it. Low: it only looks up the host |
 
-An app that answers a failed query as it answers no result shows no difference, so
-`Nothing reacted` does not say that a value is safe.
+The last four go out only where they fit:
 
-A value that reacts is asked again with other signs, and has to react in the same way
-each time. What comes back unescaped is seen in one answer. At the end the request goes
-out as it is once more, up to eight times after a reaction, and once in between where three
-answers in a row are the same new one. Where it gets another answer by then, as from a
-server that blocks or signs out the check, the values since are unclear and the check ends.
-In a sign-in, a value that the server refuses in another way than before, as with a 403
-behind a 401, gets no other sign, and is unclear. So is
-one where a 403 is another answer a second later, as from a limit that lets some requests
-pass.
-A value that reacted is then in
-**Findings**, and its line in the dialog opens it. Where the two answers have different
-statuses, **Retest** works too, and a later check that finds the fault again puts
-**Still there** in the place of what Retest said. A finding is **Gone** only where the
-harmless sign gets the captured answer still, or at least half of its text: the session can
-be over, or a filter can be in front. A POST is retested once and alone, so its own answer
-has to be like that one. `{"code":401,"message":"Login expired","data":[]}` has two of the
-three parts of `{"code":0,"message":"ok","data":[]}`, so there **Gone** can be wrong. So can
-**Still there** of a POST while the server answers 500 to every request.
-**Stop** ends the check, and nothing is written.
+- **A path**: the value looks like one, as `invoice.pdf`, or has a name such as `file`.
+  Where the request may change that file it gets `/proc/version`, which nothing can.
+- **A redirect** or **a header**: the captured answer leads the browser to the value, or
+  has it in a header. Sniper does not open the address.
+- **OAST** is on, and the value is an address or has a name such as `webhook`. The check
+  waits 10 seconds for callbacks. Later ones are in **Capture ▸ OAST**.
 
-An operator counts only where `$zz`, which no database knows, gets another answer, and
-`$eq` with a wrong value the same as that value. It goes out only in the name of the user
-in a sign-in with a password, by a path such as `/login`, and the finding is High, since an
-operator such as `$ne` signs in without the name. In no other request does Sniper try one:
-an app that wants a text can drop a filter that is none, and a request that closes one account
-closes all of them. To try it elsewhere, write `name[$eq]=bob` in Replay.
+An operator goes out in no other request, because an app can drop a filter that is no
+text: a request that closes one account then closes all. To try it, write `name[$eq]=bob`
+in Replay.
 
-A value that looks like a path, such as `invoice.pdf` or `mail/welcome`, or whose name
-says so, such as `file`, `lang` or `template`, is tried as one. First `./` and a made-up
-folder go in front of the name. Only where the server reads the value as a path does the
-check ask for `/etc/passwd`, and first for `win.ini` where a backslash parts folders too:
-with `../`, from the root, with `....//`, with `../` encoded once more, and with `file://`.
-That is at most 16 requests. Whatever may write, empty or delete the file that it names is
-asked for `/proc/version` instead, which nothing can change: each request but a GET, and a
-GET with a word such as `delete` or `save`. The text of the file in an answer is a High finding, unless a
-folder that does not exist gives it too. Without the file, the dialog says that the value
-is read as a path, and nothing is written.
+A value that reacts in the same way each time is in **Findings**, and its line in the
+dialog opens it. Other results:
 
-A value is tried as an address elsewhere where the answer in HTTP sends the browser to it:
-in the `Location` of a redirect, in `Refresh`, or in a meta refresh. The address has a
-made-up name under `example.com`, plain and in up to nine forms that get past a check,
-such as `//`, `/\`, `https:` without slashes, and the allowed site in front of `@`.
-Sniper reads the answer as a browser does and does not open the address. A redirect to
-another site is a Low finding, or a Medium one where people sign in. An address that only
-stands in the query of the redirect is none.
+| Result | What it means |
+| --- | --- |
+| `Nothing reacted` | The value can still be unsafe: an app can answer a failed query as it answers no result |
+| `2 values unclear` | Nothing is written, for example because too little of the page holds still or a filter answers for the app |
+| `Each request got 401`, or `the request as it is gets another answer now` | The session is over, the link was used or the server blocks the check. Capture it again |
+| `file is read as a path` | The server reads it as one, but gave no file outside its folder. Nothing is written |
 
-Where a header of that answer has the value, such as `Location` or `Set-Cookie`, the value
-goes out with a line break and a header with a made-up name behind it: as `%0D%0A`, and
-as `%E5%98%8D%E5%98%8A`, two characters that some servers cut down to a line break. It is a
-Medium finding when the answer has that header as one of its own.
+A 429 or 503 ends the check, as do three requests in a row without an answer. After
+**Stop**, only a file, a redirect or a header that was found by then is in **Findings**.
 
-An address goes out in place of a value that is a URL or a host name, or whose name
-says so, such as `url`, `imageUrl` or `webhook`. That is one request, or two where the
-name says so and the value is no URL, and one more for the check: it has an address where
-no app reads one, so that a filter which opens each address it sees counts for nothing.
-Then the check asks
-the OAST server for callbacks for 10 seconds. An HTTP callback is a High finding, and a
-DNS callback alone a Low one, since a proxy or a mail check looks up hosts too. A redirect
-to the address is none, and neither is a call that went through Sniper from this machine,
-as from a browser that shows the page. A callback that comes later is in **Capture ▸
-OAST**, with the request that caused it. **Retest** cannot check such a finding: choose
-**Check inputs…** again. While OAST is off, the dialog says which values were not tried.
+**Retest** works where the two answers had different statuses, and for a template, a file,
+a redirect and a header. For others choose **Check inputs…** again. A POST is retested
+once and alone, so **Gone** can be a session that is over, and **Still there** a server
+that fails each time.
 
-Where the page changes by itself, as with a new token each time, what differs between
-these requests as they are is left out: in JSON another value of a member, in a page its
-pieces, and in the `Location` of what each POST makes its number or ID. `2 values unclear`
-means that nothing is written, for example because too little of the page holds still. A 403 or 406 for a sign counts as a filter and not as the app.
-`Each request got 401, so nothing can be said` means that the server refused the request
-whatever the values were. A 429 or 503 ends the check, and so do three requests in a row
-without an answer.
-
-Each request of a POST, PUT, PATCH or DELETE can change data. The dialog says so, and how
-often it goes out, before you press **Check**.
+With `sniper-cli`, `--yes` also says that a password may go out again. The agent can check
+a GET or HEAD alone.
 
 ```bash
 sniper-cli findings check-inputs --request 12 --dry-run
@@ -1204,44 +1103,43 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 ### Guessing parameters
 
-An endpoint can take parameters that no page, script or answer shows, such as `debug` or
-`include_deleted`. Right-click a GET or HEAD in HTTP history and choose **Check ▸ Guess
-parameters…** to look for them. Choose **Query** or **Headers**: the dialog says how many
-names go out, and in how many requests. The host has to be in Scope.
+**Guess parameters** looks for names that an endpoint takes and that no page, script or
+answer shows, such as `debug` or `include_deleted`. Right-click a GET or HEAD in HTTP
+history, choose **Check ▸ Guess parameters…**, then **Query** or **Headers**. The host has
+to be in Scope. The dialog says how many names and requests go out.
 
-For **Query** the names of this session go first: parameters that other endpoints of the
-site take, and fields of its JSON answers. Then come some 1,450 that apps often have.
-**Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
-Names that sign in are left out, and so are those that say what to do, such as `delete`.
+- **Query** has names that this session knows from the site, then some 1,450 that apps
+  often have. 32 flags, such as `debug` and `is_admin`, go out with `1` and `true` too.
+- **Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
+  No cache keeps the answers for others.
+- Names that sign in are left out, and so are those that say what to do, such as `delete`.
 
-Many names go out in one request, each with a random value such as
-`7-k3f0a9c41b7d2e85`. Where the answer is another one, Sniper halves the group until one
-name is left. That name has to do the same five times, with a made-up name beside it
-that does nothing. The dialog then says one of two things:
+Many names go out in one request, each with a random value such as `7-k3f0a9c41b7d2e85`.
+An app can keep a name such as `lang` or `per_page` in your session. A password, a PIN or
+a code in the request goes out each time and can lock the account, as in [Check
+inputs](#checking-the-values-of-a-request).
 
-- `include_deleted changes the answer`, or `debug=1 changes the answer`: 32 names of
-  flags, such as `debug` and `is_admin`, go out with `1` and with `true` too
-- `lang comes back in the page`: its value stands there, so look at how it is escaped
+A name counts when it does the same five times and a made-up one beside it does nothing.
+Its line opens the request in HTTP history:
 
-A line opens the request in HTTP history. **Findings** has one Info finding for the
-endpoint with all the names, and one for its headers, which a later run replaces. When
-nothing is found, nothing is written. Names that do something only together are not named: the result says that
-there may be some.
+- `include_deleted changes the answer`, or `debug=1 changes the answer`.
+- `lang comes back in the page`: its value stands there, so look at how it is escaped.
 
-Where a page changes by itself, as with an ad or a list in random order, what changes and
-all numbers are left out, and the result says so. If less than half of the page holds
-still, only its status is compared. Where a server refuses each name that it does not
-know, nothing can be found. A page that repeats its address, or shows all that it was
-sent, is no obstacle: a value counts as coming back only when it stands there more often
-than that of a made-up name in the same request.
+**Findings** has one Info finding with all the names, and one for headers, which a later
+run replaces.
 
-A request for **Headers** has a random name in its address, so no cache keeps the answer
-for others. A 429 or 503 ends the run, and so do three requests in a row without an
-answer, but for those that find how long an address the server takes. It also ends when
-the request as it is gets another page than before, such as that of a filter in front:
-the result says how many names were asked for by then. **Stop** ends it too. An app can
-keep a name such as `lang` or `per_page` in your session. A request with a password, a PIN
-or a code is treated as in Check inputs.
+What it does not tell:
+
+- Names that do something only together are not named. The result says when there may be
+  some.
+- Where the page changes by itself, that part and all numbers are left out. When less than
+  half of it holds still, only the status is compared.
+- Where a server refuses each name that it does not know, nothing can be found.
+
+A 429 or 503 ends the run, as do three requests in a row without an answer, or another
+page than before, such as that of a filter.
+
+With `sniper-cli`, or ask the agent:
 
 ```bash
 sniper-cli findings guess-parameters --request 12 --dry-run
