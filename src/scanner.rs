@@ -9976,7 +9976,7 @@ mod tests {
         let text = vec![("content-type", "text/plain")];
         let site = "https://k3f9a8b7c6d5e4f3.example.com/";
         let to = |site| vec![("location", site)];
-        let signed = "/go?next=http://127.0.0.1:8080@k3f9a8b7c6d5e4f3.example.com/";
+        let signed = "/go?next=http://app.example.com:8080@k3f9a8b7c6d5e4f3.example.com/";
         let page = vec![("content-type", "text/html")];
         let script = "<script>location='https://k3f9a8b7c6d5e4f3.example.com/'</script>";
         let redirect = "Possible open redirect";
@@ -10014,7 +10014,7 @@ mod tests {
                 "",
                 302,
             ),
-            // The host with the port of its own server reads as a password.
+            // The port of a host reads as a password where its server has another name.
             ("Credentials in URL", true, signed, vec![], "no", 400),
             // The address of the OAST server, of which only the calls count.
             (
