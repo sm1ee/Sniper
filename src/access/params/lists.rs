@@ -334,7 +334,8 @@ impl Known {
                 // The name of somebody can stand in the place of an ID.
                 None => gone += 1,
                 Some(now) if now == was => {}
-                Some(now) if !own.contains(rows) && is_within(was, now) => {}
+                // A name that no row has can be one of a filter: the page can list these.
+                Some(now) if !own.is_empty() && !own.contains(rows) && is_within(was, now) => {}
                 Some(_) => return false,
             }
         }

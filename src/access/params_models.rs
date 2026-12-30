@@ -869,6 +869,23 @@ fn owned(at: usize, row: &mut Value) {
     row["owner"] = user(at);
 }
 
+/// Files of the kinds that are asked for, and what `mark` makes of each kind.
+fn by_kind(files: &Files, mark: impl Fn(usize, bool) -> Value) -> Value {
+    let all = [
+        json!({ "id": 1, "title": "Beach", "kind": "image", "bytes": 100 }),
+        json!({ "id": 2, "title": "Launch", "kind": "video", "bytes": 900 }),
+        json!({ "id": 3, "title": "Talk", "kind": "audio", "bytes": 300, "artist": "Ada" }),
+        json!({ "id": 4, "title": "Contract", "kind": "document", "bytes": 50, "pages": 12 }),
+    ];
+    let kind = |it: &Value| it["kind"].as_str().unwrap().to_string();
+    let marks = all
+        .iter()
+        .map(|it| (kind(it), mark(1, files.has(&kind(it)))));
+    let marks: serde_json::Map<_, _> = marks.collect();
+    let rows: Vec<_> = all.iter().filter(|it| files.has(&kind(it))).collect();
+    json!({ "items": rows, "facets": marks })
+}
+
 const FILES: [&str; 3] = ["tags", "uploader", "owner"];
 const EXPAND: &str = "/files?expand=tags,uploader";
 const OWNER: &str = "expand also takes owner: password_hash, totp_secret and 4 more fields";
@@ -976,7 +993,10 @@ const LISTS: &[ListModel] = &[
                 vec![json!({ "type": "tags", "id": 9, "attributes": { "name": "red" } })];
             if files.has("owner") {
                 let its = json!({ "email": "a", "password_hash": "b", "totp_secret": "c" });
-                beside.push(json!({ "type": "people", "id": 41, "attributes": its }));
+                for at in &files.rows {
+                    let its = json!({ "type": "people", "id": 40 + at, "attributes": its });
+                    beside.push(its);
+                }
             }
             of(json!({ "data": rows.collect::<Vec<_>>(), "included": beside }))
         },
@@ -1256,6 +1276,29 @@ const LISTS: &[ListModel] = &[
                     row["deleted"] = json!({ "at": "2026-01-02", "by": 7 });
                 }
             }))
+        },
+    ),
+    // The page has how many there are of each kind, so their names are fields of it.
+    list(
+        "any of the kinds, with how many there are of each",
+        "/files?kind=image,video",
+        NO_LIST,
+        40,
+        |it| of(by_kind(&Files::of(it, "kind"), |count, _| count.into())),
+    ),
+    list(
+        "any of the kinds, and it marks those that it was asked for",
+        "/files?kind=image,video",
+        NO_LIST,
+        40,
+        |it| {
+            of(by_kind(
+                &Files::of(it, "kind"),
+                |count, is_asked| match is_asked {
+                    true => json!({ "count": count, "since": "2026-01-02" }),
+                    false => json!({ "count": count }),
+                },
+            ))
         },
     ),
     // The first three by another order are other ones.
