@@ -4265,6 +4265,17 @@ input.switch-input:focus-visible {
 .history-row.selected .status-pill-row.info { color: color-mix(in srgb, var(--info) 40%, var(--text)); }
 .history-row.selected .status-pill-row.warn { color: color-mix(in srgb, var(--warning) 40%, var(--text)); }
 .history-row.selected .status-pill-row.error { color: color-mix(in srgb, var(--danger) 40%, var(--text)); }
+.history-row.selected .method-pill.is-get { color: color-mix(in srgb, var(--accent-strong) 40%, var(--text)); }
+.history-row.selected .method-pill.is-post { color: color-mix(in srgb, var(--warning) 40%, var(--text)); }
+.history-row.selected .method-pill.is-put,
+.history-row.selected .method-pill.is-patch { color: color-mix(in srgb, var(--info) 40%, var(--text)); }
+.history-row.selected .method-pill.is-delete { color: color-mix(in srgb, var(--danger) 40%, var(--text)); }
+.history-row.selected .note-more { color: color-mix(in srgb, var(--point-text, var(--point)) 40%, var(--text)); }
+.history-row.selected .severity-critical { color: color-mix(in srgb, var(--severity-critical) 30%, var(--text)); }
+.history-row.selected .severity-high { color: color-mix(in srgb, var(--severity-high) 40%, var(--text)); }
+.history-row.selected .severity-medium { color: color-mix(in srgb, var(--severity-medium) 40%, var(--text)); }
+.history-row.selected .tls-badge,
+.history-row.selected .status-pill-row { color: var(--text-dim); }
 
 .cell-host,
 .cell-narrow {
