@@ -5058,11 +5058,6 @@ fn copy_transactions_meta(
     path: &Path,
     locators: &HashMap<Uuid, BodyLocator>,
 ) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Line {
-        #[serde(rename = "o")]
-        offset: u64,
-    }
     let source_written = last_written(&transactions_path(storage_dir));
     let current = transactions_meta_paths(storage_dir)
         .into_iter()
@@ -5091,7 +5086,9 @@ fn copy_transactions_meta(
             break;
         }
         let row = trim_ascii_whitespace(&line);
-        if !row.is_empty() && offsets.contains(&serde_json::from_slice::<Line>(row)?.offset) {
+        if !row.is_empty()
+            && offsets.contains(&offset_in_meta_line(row).context("a line of another form")?)
+        {
             kept.push(BodyLocator {
                 offset: len,
                 len: u32::try_from(read)? - 1,
@@ -5112,6 +5109,17 @@ fn copy_transactions_meta(
         finalize_json,
     )
     .map_err(|failure| failure.error)
+}
+
+/// Where a `TransactionsMetaLine` says that its row is. That stands at its end:
+/// to read past the record before it took a third of the time of a delete.
+fn offset_in_meta_line(line: &[u8]) -> Option<u64> {
+    let end = &line[line.len().saturating_sub(64)..];
+    let at = end.windows(6).rposition(|part| part == br#"},"o":"#)? + 6;
+    let end = std::str::from_utf8(&end[at..]).ok()?;
+    let (offset, len) = end.strip_suffix('}')?.split_once(r#","l":"#)?;
+    len.parse::<u32>().ok()?;
+    offset.parse().ok()
 }
 
 /// Puts spaces for all but the lines at `kept`, which stay where they are. A load
@@ -14473,6 +14481,36 @@ mod tests {
         super::write_json(&dir.join("value.json"), &value).unwrap();
         written("a JSON file", len(&dir.join("value.json")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_line_of_the_metadata_says_where_its_row_is() {
+        let mut record = deletion_test_record(1);
+        for note in ["", r#"},"o":7,"l":8}"#, "\u{d55c}\u{ae00}"] {
+            record.notes = vec![note.repeat(9)];
+            for offset in [0, 6_133_040_000, u64::MAX] {
+                let line = super::TransactionsMetaLine {
+                    record: record.clone(),
+                    offset,
+                    len: u32::MAX,
+                };
+                let line = serde_json::to_vec(&line).unwrap();
+                assert_eq!(super::offset_in_meta_line(&line), Some(offset), "{note}");
+                assert_eq!(super::offset_in_meta_line(&line[..line.len() - 1]), None);
+            }
+        }
+        for other in [
+            "",
+            "{}",
+            r#"{"o":1,"l":2,"r":{}}"#,
+            r#"{"r":{},"o":1,"l":2,"x":3}"#,
+        ] {
+            assert_eq!(
+                super::offset_in_meta_line(other.as_bytes()),
+                None,
+                "{other}"
+            );
+        }
     }
 
     // Each delete wrote the whole history again, so an agent that deleted 100
