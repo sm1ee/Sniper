@@ -2020,9 +2020,8 @@ async fn it_signs_with_the_public_key_that_http_has() {
     let jwks = json!({ "keys": [jwk("one", 0xcd), jwk("two", 0xab)] }).to_string();
     let pem = as_the_server_has_it(0xab);
     let path = "/.well-known/jwks.json";
-    let found = |number: usize| {
-        format!("Accepted with the public key as its secret: HS256 with the public key of #{number} gives the same as the signed token, a broken one gives 401.")
-    };
+    // By an address, which others can open too.
+    let found = "Accepted with the public key as its secret: HS256 with the public key of {address} gives the same as the signed token, a broken one gives 401.".to_string();
     const NONE: &str = "No forged token in the authorization header is accepted, and a broken signature gives 401.";
     let untried = format!(
         "{NONE} The public key of the token in the authorization header was not tried as a secret, \
@@ -2030,14 +2029,14 @@ async fn it_signs_with_the_public_key_that_http_has() {
     );
     let bearer = format!("Bearer {}", rs256());
     for (name, shop, host, path, body, says) in [
-        ("a JWKS", two, "", path, &*jwks, found(2)),
+        ("a JWKS", two, "", path, &*jwks, found.clone()),
         (
             "the server has no line break at its end",
             trimmed,
             "",
             path,
             &jwks,
-            found(2),
+            found.clone(),
         ),
         (
             "the server has it as RSA PUBLIC KEY",
@@ -2045,7 +2044,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             path,
             &jwks,
-            found(2),
+            found.clone(),
         ),
         (
             "and HTTP as a PEM",
@@ -2053,7 +2052,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/public.pem",
             &pem,
-            found(2),
+            found.clone(),
         ),
         (
             "the issuer has it",
@@ -2061,7 +2060,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "keys.example.com",
             path,
             &jwks,
-            found(2),
+            found.clone(),
         ),
         (
             "the key as it stands",
@@ -2069,7 +2068,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/public.pem",
             &pem,
-            found(2),
+            found.clone(),
         ),
         (
             "keys by their names",
@@ -2077,7 +2076,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/certs",
             &json!({ "one": as_the_server_has_it(0xcd), "two": pem }).to_string(),
-            found(2),
+            found.clone(),
         ),
         (
             "HTTP has none",
@@ -2117,6 +2116,9 @@ async fn it_signs_with_the_public_key_that_http_has() {
         let answer = site
             .tried(&Method::GET, &[("authorization", &bearer)])
             .await;
+        let shop = site.app.shop.to_string();
+        let host = if host.is_empty() { &shop } else { host };
+        let says = says.replace("{address}", &format!("http://{host}{path}"));
         assert_eq!(answer["says"], says, "{name}");
         // The forms of the key go out only where HTTP has it.
         if says.starts_with(NONE) {

@@ -66,6 +66,7 @@ use crate::{
     session::SessionContext,
     sign_ins::{self, may_sign_in},
     state::AppState,
+    store::host_without_default_port,
     templates::dsl::hmac_sha256,
 };
 
@@ -291,8 +292,8 @@ enum Way {
     None(&'static str),
     /// The old signature, beside one more claim.
     Changed,
-    /// HS256, with the public key as its secret, which this row of HTTP has.
-    PublicKey(String, u64),
+    /// HS256, with the public key as its secret, which this address has.
+    PublicKey(String, String),
 }
 
 impl Way {
@@ -334,7 +335,7 @@ impl Way {
             Self::NoSignature => "an empty signature".to_string(),
             Self::None(alg) => format!("alg {alg}"),
             Self::Changed => "a changed payload".to_string(),
-            Self::PublicKey(_, from) => format!("HS256 with the public key of #{from}"),
+            Self::PublicKey(_, from) => format!("HS256 with the public key of {from}"),
         }
     }
 
@@ -348,7 +349,7 @@ impl Way {
 }
 
 /// What is tried where a broken signature is refused.
-fn ways(keys: Vec<(String, u64)>) -> Vec<Way> {
+fn ways(keys: Vec<(String, String)>) -> Vec<Way> {
     let mut ways = vec![Way::NoSignature];
     ways.extend(["none", "None", "NONE", "nOnE"].map(Way::None));
     ways.extend(
@@ -456,8 +457,9 @@ fn keys_in(body: &str, kid: Option<&str>) -> Vec<String> {
 }
 
 /// The texts that a server can have the public key of a token in, where HTTP has
-/// it: from the issuer of the token, or from the site that takes it.
-async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(String, u64)> {
+/// it: from the issuer of the token, or from the site that takes it. Each with
+/// its address, as a report goes to people who have no row of that number.
+async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(String, String)> {
     if !["RS", "PS", "ES"]
         .iter()
         .any(|it| token.alg().starts_with(it))
@@ -480,11 +482,14 @@ async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(Stri
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let rows = session.store.read_without_bodies(&ids, may_have_it).await;
     let kid = token.header.get("kid").and_then(Value::as_str);
-    let mut found: Vec<(String, u64)> = Vec::new();
+    let mut found: Vec<(String, String)> = Vec::new();
     for id in rows.into_iter().flatten().rev().take(MOST_KEY_ROWS) {
         let Some(row) = session.store.get(id).await else {
             continue;
         };
+        let host = host_without_default_port(&row.host, &row.scheme);
+        let path = row.path.split(['?', '#']).next().unwrap_or_default();
+        let address = format!("{}://{host}{path}", row.scheme);
         let its = keys_in(&text(row.response.as_ref()).unwrap_or_default(), kid);
         let its = its.into_iter().flat_map(|key| {
             let other = as_pkcs1(&key);
@@ -493,7 +498,7 @@ async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(Stri
         for key in its {
             for form in [key.clone(), key.trim_end().to_string()] {
                 if found.len() < MOST_KEYS && !found.iter().any(|it| it.0 == form) {
-                    found.push((form, row.sequence));
+                    found.push((form, address.clone()));
                 }
             }
         }
