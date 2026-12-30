@@ -845,7 +845,7 @@ finding with it. A value that signs somebody in is not shown. The requests are i
 history.
 
 Some servers store whatever they are sent, also a role that no form of the app has.
-**Also send** lists the fields that the look shows of the same thing and the write does
+Open **Also send**: it lists the fields that the look shows of the same thing and the write does
 not have, such as `role` or `price`, or `user.role` where it goes into an object of the
 body. Type another value for one, and the write goes out once with it added beside the
 fields of the same thing: in its JSON, the input of its GraphQL mutation, its form (as

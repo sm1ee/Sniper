@@ -227,7 +227,8 @@ test("another site is offered where a page of one can send it, and the person sa
       goes: asked.another_site ? "It goes without x-team." : null,
     }));
   const also = it.page.all("div").find((node) => node.className === "check-change-also");
-  const alsoField = it.page.all("div").find((node) => node.children.includes(also));
+  const [alsoField] = it.page.all("details");
+  assert.ok(alsoField.children.includes(also));
   assert.equal(alsoField.hidden, false);
   assert.deepEqual(it.choices(it.as), ["user A", "user B", "Signed out", "As written", "Another site"]);
   refuses = held;
@@ -286,12 +287,16 @@ test("fields that the look shows go with the write where they are ticked and hav
   };
   const said = () => rows().map(({ name, box, input }) => `${box.checked ? "x" : "-"} ${name}=${input.value}`);
   assert.deepEqual(said(), ["- is_admin=false", "- role=member", "- id=7"]);
+  // Few checks need them, and they made the window twice as tall.
+  const [fold] = it.page.all("details");
+  assert.deepEqual([fold.children[0].tag, fold.children[0].textContent, !!fold.open], ["summary", "Also send", false]);
 
   // The value that stands there would show nothing.
   rows()[1].box.checked = true;
   await it.submit();
   assert.equal(it.says().textContent, "Type another value for role.");
   assert.equal(Node.focused, rows()[1].input);
+  assert.equal(fold.open, true, "what it asks for is in view");
   assert.ok(it.asked.every(([, asked]) => asked.preview));
 
   // A script has no such number, and would send another one.
@@ -334,12 +339,15 @@ test("a ticked field is looked for on the own page of who sends it, unless anoth
   const [, , label, input] = it.page.all("div").find((node) => node.className === "check-change-also").children;
   const box = label.all("input")[0];
   const tick = (on) => { box.checked = on; box.listeners.change(); };
+  const fold = it.page.all("summary")[0];
   assert.equal(it.look.value, "r8");
   tick(true);
   assert.equal(it.look.value, "r5");
+  assert.equal(fold.textContent, "Also send: role", "what goes out is said also while it is folded");
   assert.ok(it.look.children.some((one) => one.value === "r5"));
   tick(false);
   assert.equal(it.look.value, "r8");
+  assert.equal(fold.textContent, "Also send");
   input.value = "admin";
   input.listeners.input();
   assert.equal(it.look.value, "r5");
@@ -386,8 +394,7 @@ test("a typed value keeps the kind of the one that is shown", () => {
 
 test("without such a field there is nothing to tick", async () => {
   const it = await dialog(() => changed);
-  const group = it.page.all("div").find((node) => node.children.some((child) => child.className === "check-change-also"));
-  assert.equal(group.hidden, true);
+  assert.equal(it.page.all("details")[0].hidden, true);
   await it.submit();
   assert.equal("also" in it.asked.at(-1)[1], false);
 });

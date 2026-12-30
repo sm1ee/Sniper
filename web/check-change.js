@@ -63,10 +63,8 @@
     };
     const [asField, as] = field("Send as"), [lookField, look] = field("Look at");
     const option = (value, text) => Object.assign(element("option", "", text), { value });
-    const alsoField = element("div", "settings-field"), also = element("div", "check-change-also");
-    alsoField.append(element("span", "", "Also send"), also);
-    alsoField.setAttribute("role", "group");
-    alsoField.setAttribute("aria-label", "Also send");
+    const alsoField = element("details", "settings-field"), also = element("div", "check-change-also"), alsoName = element("summary");
+    alsoField.append(alsoName, also);
     const says = element("p", "recon-help"), changes = element("ul", "check-change-list"), rows = element("div", "at-once-answers");
     says.setAttribute("role", "status");
     body.append(element("p", "recon-help at-once-what", summary), asField, lookField, alsoField, says, changes, rows);
@@ -194,6 +192,7 @@
     // to somebody else's on theirs.
     const isChosen = () => look.value !== ours;
     function chooseLook() {
+      nameFields();
       if (isChosen() || !plan) return;
       const own = fields.some((it) => it.box.checked) && plan.also_look;
       look.value = ours = own ? own.request : usual;
@@ -204,6 +203,12 @@
       if (!got) return;
       drawFields(got.answer?.fields);
       ready();
+    }
+
+    // What goes out is said also while it is folded.
+    function nameFields() {
+      const ticked = fields.filter((it) => it.box.checked).map((it) => it.at);
+      alsoName.textContent = ticked.length ? `Also send: ${ticked.join(", ")}` : "Also send";
     }
 
     // Another look keeps what was ticked, where it has the field too.
@@ -225,9 +230,10 @@
         });
         box.addEventListener("change", chooseLook);
         label.append(box, element("span", "", at));
-        return { name, value, was, box, input, label };
+        return { name, at, value, was, box, input, label };
       });
       also.replaceChildren(...fields.flatMap(({ label, input }) => [label, input]));
+      nameFields();
     }
 
     function ready() {
@@ -250,6 +256,7 @@
       const long = ticked[values.findIndex(([, value]) => Number.isInteger(value) && !Number.isSafeInteger(value))];
       if (same || long) {
         draw({ line: same ? `Type another value for ${same.name}.` : `${long.name} has too many digits. Send it with sniper-cli.`, warns: true });
+        alsoField.open = true;
         return (same || long).input.focus();
       }
       const got = await ask({ look: look.value, ...(values.length ? { also: Object.fromEntries(values) } : {}) });

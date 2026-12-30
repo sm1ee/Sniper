@@ -11702,7 +11702,9 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .at-once-answers .secondary-action { min-height: var(--control-h); padding: 0 12px; font-size: var(--font-xs); }
 .around-ways { flex-direction: column; align-items: flex-start; }
 .around-ways .secondary-action { max-width: 100%; height: auto; padding-block: 5px; font-family: var(--mono); text-align: left; white-space: normal; overflow-wrap: anywhere; }
-.check-change-also { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 8px 14px; align-items: center; max-height: 176px; margin: -3px; padding: 3px; overflow-y: auto; }
+.access-form details { display: block; }
+.access-form summary { color: var(--text-soft); font-size: var(--font-xs); overflow-wrap: anywhere; cursor: pointer; }
+.check-change-also { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 8px 14px; align-items: center; max-height: 176px; margin: 5px -3px -3px; padding: 3px; overflow-y: auto; }
 .check-change-also > input { min-width: 0; }
 .check-change-also .recon-check { overflow-wrap: anywhere; }
 .check-change-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font: var(--font-xs) / 1.5 var(--mono); overflow-wrap: anywhere; }
