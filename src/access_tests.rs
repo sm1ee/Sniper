@@ -362,6 +362,28 @@ pub(super) async fn renewing(
     (app, seen)
 }
 
+/// A shop where ada has the token of 301, and a request of her browser from before with
+/// one that nobody saved. Also the cookies that came.
+pub(super) async fn from_before(
+    shop: fn(&str) -> axum::response::Response,
+) -> (App, Uuid, Arc<Mutex<Vec<String>>>) {
+    let (app, seen) = renewing(0, shop).await;
+    let old = [("cookie", &*token(2))];
+    let id = app.walk("/orders/1001?q=shoe", &old).await;
+    app.save("ada", &token(301)).await;
+    (app, id, seen)
+}
+
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();
+    let (app, id, seen) = from_before(order).await;
+    let check = app.check(json!({ "requests": [id], "signed_out": true }));
+    assert_eq!(check.await.rows[0].owner.as_deref(), Some("ada"));
+    let new = token(301);
+    assert_eq!(*seen.lock().unwrap(), [new.clone(), String::new(), new]);
+}
+
 #[tokio::test]
 async fn the_owner_is_asked_with_the_token_that_the_browser_has_by_now() {
     let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();

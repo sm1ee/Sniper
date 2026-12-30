@@ -6,7 +6,7 @@
 
   const fits = (row) => ["GET", "HEAD"].includes(row?.method) && [401, 403].includes(row.status);
   const refusalLine = ({ method, path, status }) => `${method} ${path} answers ${status}.`;
-  const sendsLine = ({ planned }) => `At most ${planned} requests, one after the other.`;
+  const sendsLine = ({ planned, sign_in: name }) => `At most ${planned} requests, one after the other${name ? `, as ${name}` : ""}.`;
 
   // "//admin/users · 200 · 14 KB", for a way that got through.
   const wayLine = ({ way, status, response_bytes: bytes, same_as: same }, formatSize) => (

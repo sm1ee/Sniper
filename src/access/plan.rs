@@ -19,7 +19,7 @@ use crate::{
     service_map::{path_group, request_kind},
     service_map_auth::{has_key_in_url, names_a_session},
     session::SessionContext,
-    sign_ins::{may_sign_in, place_of, SignIns},
+    sign_ins::{may_sign_in, place_of, SignIns, Taken},
 };
 
 /// Why a request does not go out again.
@@ -132,14 +132,15 @@ impl Plan {
         // Each account's own: a request of the one that is asked for says
         // nothing of what it gets of another's.
         let mut best: HashMap<(Key, Option<String>), Candidate> = HashMap::new();
+        let taken = Taken::of(&session.store);
         for candidate in read {
             let out = match candidate.unwrap_or(Err(LeftOut::Gone)) {
                 Err(why) => why,
                 Ok(mut new) => {
                     let Endpoint { asks, place, .. } = &new.endpoint;
-                    let had = sign_ins.had(&asks.headers, place);
+                    let who = sign_ins.goes_on_as(asks, place, &taken).await;
                     let owner = sign_ins.owner(&asks.headers, place);
-                    new.endpoint.who = had.and_then(|name| sign_ins.id(&name, place));
+                    new.endpoint.who = who.and_then(|name| sign_ins.id(&name, place));
                     new.endpoint.owner = owner;
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {

@@ -772,7 +772,7 @@ impl CheckToken {
         state: &AppState,
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
-            to_send_again(session, state, &self.request).await?;
+            to_send_again(session, state, &self.request, true).await?;
         let is_read = matches!(&*captured.method, "GET" | "HEAD") && captured.status != Some(101);
         if !is_read {
             return Err("This is for a GET or HEAD.".to_string());
@@ -1707,6 +1707,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,

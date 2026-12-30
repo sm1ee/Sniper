@@ -2101,13 +2101,28 @@ async fn an_account_gets_its_own_header_against_forgery() {
 
 // ── Whose a request is ──
 
+/// When the rows below begin, so that no token of theirs had ended by then and each
+/// has since.
+static BEGAN: std::sync::LazyLock<DateTime<Utc>> =
+    std::sync::LazyLock::new(|| Utc::now() - chrono::Duration::hours(1));
+
 /// Headers in short: `K` is the key of an app, `S1` a cookie of a session, `D1`
 /// one of a device, `r1` one of another path, `17@1` a token of account 17 from
-/// time 1, and `at=17@1` one in a cookie.
+/// time 1, and `at=17@1` one in a cookie. Somebody made `17@1x`, with another
+/// signature, `17@1n`, with none, and `17@2k`, with that of `17@1`.
 fn in_short(text: &str) -> Vec<HeaderRecord> {
     let of = |text: &str| {
         let (sub, at) = text.split_once('@').unwrap();
-        token_of(sub, 1_760_000_000 + 300 * at.parse::<i64>().unwrap())
+        let real = |at: i64| token_of(sub, BEGAN.timestamp() + 300 * at);
+        let made = at.trim_end_matches(char::is_alphabetic);
+        let token = real(made.parse().unwrap());
+        let signed = |by: &str| format!("{}.{by}", token.rsplit_once('.').unwrap().0);
+        match &at[made.len()..] {
+            "x" => signed("b3RoZXI"),
+            "n" => signed(""),
+            "k" => signed(real(1).rsplit_once('.').unwrap().1),
+            _ => token,
+        }
     };
     let long = |number: &str| format!("{number}f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
     let (mut found, mut cookies) = (Vec::new(), Vec::new());
@@ -2130,21 +2145,40 @@ fn in_short(text: &str) -> Vec<HeaderRecord> {
 
 /// Who a request is of for each that asks, once `steps` came after `before`, in
 /// which it was sent: the owner, as whom it goes out, a retest, the Fuzzer, a run
-/// that began before the steps, and whose header against forgery it has.
+/// that began before the steps, whose header against forgery it has, and a check.
+/// `sniper` in front of it was sent by Sniper, `POST` is a write and `refused` was
+/// answered with 401.
 async fn whose(before: &str, request: &str, steps: &str) -> String {
     let (app, place) = (App::new(), "https://shop.example.com");
     let session = app.session("a").await;
-    let began = Utc::now() - chrono::Duration::hours(1);
-    let mut second = 0;
-    let mut sent = |host: &str, what: &str| {
+    let second = std::cell::Cell::new(0);
+    let sent = |host: &str, what: &str| {
         let url = format!("https://{host}.example.com/api/me");
         let mut record = row(&url, &[], 200, &[]);
-        record.request.headers = in_short(what);
-        second += 1;
-        record.started_at = began + chrono::Duration::seconds(second);
+        let is_header = |it: &&str| !matches!(*it, "sniper" | "POST" | "refused");
+        let how: Vec<_> = what.split(' ').take_while(|it| !is_header(it)).collect();
+        record.request.headers = in_short(
+            &what
+                .split(' ')
+                .filter(is_header)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        for how in how {
+            match how {
+                "sniper" => record.notes.push(REPLAY_NOTE.to_string()),
+                "POST" => record.method = how.to_string(),
+                _ => record.status = Some(401),
+            }
+        }
+        second.set(second.get() + 1);
+        record.started_at = *BEGAN + chrono::Duration::seconds(second.get());
         record
     };
+    // What comes in `before` was there first.
+    second.set(100);
     let mut captured = sent("shop", request);
+    second.set(0);
     let forgery = headers(&[("X-Csrf-Token", "of-this-request")]);
     captured.request.headers.extend(forgery.iter().cloned());
     let captured = (captured.id, session.store.insert(captured).await).0;
@@ -2167,7 +2201,14 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
             }
             "rename" => _ = sign_ins.rename(name, what).await.unwrap(),
             "remove" => sign_ins.remove(name).await.unwrap(),
+            "seen" => _ = session.store.insert(sent("shop", rest)).await,
+            "leaves" => {
+                let mut leaves = sent("shop", rest);
+                leaves.path = "/logout".to_string();
+                session.store.insert(leaves).await;
+            }
             _ => {
+                second.set(100);
                 let had = sign_ins.had(&own.headers, place);
                 let who = had.as_ref().and_then(|name| sign_ins.id(name, place));
                 kept = (sign_ins.carried(&own.headers, place), had, who);
@@ -2244,6 +2285,15 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
         true => "-".to_string(),
         false => its_own.join("+"),
     });
+
+    let mut checked = own.clone();
+    let taken = Taken::of(&session.store);
+    let name = sign_ins.goes_on_as(&own, place, &taken).await;
+    if let Some(name) = &name {
+        let renewed = renew_as(&app.state, name, place, &mut checked.headers);
+        renewed.await.unwrap();
+    }
+    told.push(who(name, Some(&checked.headers)));
     told.join(" ")
 }
 
@@ -2253,19 +2303,19 @@ async fn whose(before: &str, request: &str, steps: &str) -> String {
 #[tokio::test]
 async fn whose_a_request_is_whoever_asks() {
     let (ada, ada2, nobody, visitor) = (
-        "ada ada ada ada ada ada",
-        "ada2 ada2 ada2 ada2 ada2 ada2",
-        "- - - - - -",
-        "visitor visitor visitor visitor visitor visitor",
+        "ada ada ada ada ada ada ada",
+        "ada2 ada2 ada2 ada2 ada2 ada2 ada2",
+        "- - - - - - -",
+        "visitor visitor visitor visitor visitor visitor visitor",
     );
     // What was saved when it was sent; the request; what came after. Then the
-    // owner, as whom it goes out, a retest, the Fuzzer, a run, and the header.
+    // owner, as whom it goes out, a retest, the Fuzzer, a run, the header, and a check.
     let table = [
         // A token that names the account.
         ("save ada K 17@1", "K 17@1", "", ada),
         ("save ada K 17@1", "K 17@1", "update ada K 17@2", ada),
         ("save ada K 17@1", "K 17@1", "save ada K 17@2", ada),
-        ("save ada K 17@2", "K 17@1", "", "ada - - - - ada"),
+        ("save ada K 17@2", "K 17@1", "", "ada - - - - ada ada"),
         ("save ada K 17@2", "K 18@1", "", nobody),
         ("save ada K 17@1", "K 17@1", "save ada K 18@2", nobody),
         ("save ada K 17@1", "K 17@1", "rename ada ada2", ada2),
@@ -2273,20 +2323,20 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada K 17@1",
             "K 17@1",
             "rename ada ada2; update ada2 K 17@2",
-            "ada2 ada2 ada2 - ada2 ada2",
+            "ada2 ada2 ada2 - ada2 ada2 ada2",
         ),
         (
             "save ada K 17@1",
             "K 17@1",
             "rename ada ada2; update ada2 K 17@2; save ada K 18@2",
-            "ada2 ada2 ada2 - ada2 ada2",
+            "ada2 ada2 ada2 - ada2 ada2 ada2",
         ),
         ("save ada K 17@1", "K 17@1", "remove ada", nobody),
         (
             "save ada K 17@1",
             "K 17@1",
             "remove ada; save ada K 17@3",
-            "ada - ada - - ada",
+            "ada - ada - - ada ada",
         ),
         (
             "save ada K 17@1; elsewhere ada K 17@1",
@@ -2294,31 +2344,106 @@ async fn whose_a_request_is_whoever_asks() {
             "update ada K 17@2; elsewhere ada K 17@2",
             ada,
         ),
+        // One that no sign-in had, as those between two updates.
+        (
+            "save ada K 17@1",
+            "K 17@2",
+            "update ada K 17@3",
+            "ada - - - - ada ada",
+        ),
+        (
+            "save ada K 17@1; seen K 17@2",
+            "sniper K 17@2",
+            "update ada K 17@3",
+            "ada - - - - - ada",
+        ),
+        // That no client sent, that a server refused, or in a write.
+        (
+            "save ada K 17@1",
+            "sniper K 17@2",
+            "update ada K 17@3",
+            "ada - - - - - -",
+        ),
+        (
+            "save ada K 17@1",
+            "refused K 17@2",
+            "update ada K 17@3",
+            "ada - - - - - -",
+        ),
+        (
+            "save ada K 17@1",
+            "POST K 17@2",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        // Somebody made it to try the signature, and the server took it.
+        ("save ada K 17@2", "K 17@2x", "", "ada - - - - ada -"),
+        (
+            "save ada K 17@1; seen K 17@2",
+            "K 17@2x",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@2n",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        (
+            "save ada K 17@1",
+            "K 17@2k",
+            "update ada K 17@3",
+            "ada - - - - ada -",
+        ),
+        // An old one that still works is what such a finding can be about: its client
+        // had a newer one, had signed out, or it had ended by then.
+        (
+            "save ada K 17@1; seen K 17@3",
+            "K 17@2",
+            "",
+            "ada - - - - ada ada",
+        ),
+        (
+            "save ada K 17@1; seen K 17@2; leaves K 17@2",
+            "sniper K 17@2",
+            "update ada K 17@3",
+            "ada - - - - - ada",
+        ),
+        ("", "K 17@-2", "save ada K 17@1", "ada - - - - ada ada"),
+        // An admin who acts as the account, and a token that stands elsewhere now.
+        ("save ada 17@1", "17@2 at=1@2", "update ada 17@3", nobody),
+        (
+            "save ada at=17@1",
+            "17@2",
+            "update ada at=17@3",
+            "ada - - - - ada -",
+        ),
         // One more value, one less, and one of somebody else beside it.
         ("save ada K 17@1", "K 17@1", "update ada K 17@2 r2", ada),
         (
             "save ada K 17@1",
             "K 17@1 r1",
             "update ada K 17@2 r2",
-            "- - ada - ada -",
+            "- - ada - ada - -",
         ),
         (
             "save ada K 17@1 D1",
             "K 17@1 D1",
             "update ada K 17@2",
-            "ada ada ada ada ada -",
+            "ada ada ada ada ada - ada",
         ),
         (
             "save ada K 17@1",
             "K 17@1 at=18@1",
             "",
-            "ada ada ada ada ada -",
+            "ada ada ada ada ada - ada",
         ),
         (
             "save ada K 17@1",
             "K 17@1 at=18@1",
             "update ada K 17@2",
-            "ada ada ada ada ada -",
+            "ada ada ada ada ada - ada",
         ),
         (
             "save ada K 17@1; save bob K at=18@1",
@@ -2333,44 +2458,44 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada K S1",
             "K S1",
             "update ada K S2",
-            "- - ada - ada -",
+            "- - ada - ada - -",
         ),
-        ("save ada K S1", "K S1", "save ada K S2", "- - ada - - -"),
+        ("save ada K S1", "K S1", "save ada K S2", "- - ada - - - -"),
         (
             "save ada K S1",
             "K S1 r1",
             "update ada K S2 r2",
-            "- - ada - ada -",
+            "- - ada - ada - -",
         ),
         (
             "save ada K S1",
             "K S1 r1",
             "update ada K S2 r2; update ada K S3 r3",
-            "- - ada - ada -",
+            "- - ada - ada - -",
         ),
         (
             "save ada K S1 r1",
             "K S1 r1",
             "save ada K S2",
-            "- - ada - - -",
+            "- - ada - - - -",
         ),
         (
             "save ada K S1",
             "K S1",
             "rename ada ada2; update ada2 K S2",
-            "- - ada2 - ada2 -",
+            "- - ada2 - ada2 - -",
         ),
         (
             "save ada K S1",
             "K S1",
             "rename ada ada2; save ada2 K S2",
-            "- - - - - -",
+            "- - - - - - -",
         ),
         (
             "save ada K S1",
             "K S1",
             "rename ada ada2; update ada2 K S2; save ada K S3",
-            "- - ada2 - ada2 -",
+            "- - ada2 - ada2 - -",
         ),
         ("save ada K S1", "K S1", "remove ada; save ada K S3", nobody),
         (
@@ -2384,15 +2509,15 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada K S1; elsewhere ada K S1",
             "K S1",
             "update ada K S2; elsewhere ada K S2",
-            "- - ada - ada -",
+            "- - ada - ada - -",
         ),
-        ("save ada K1", "K1", "save ada K2", "- - ada - - -"),
+        ("save ada K1", "K1", "save ada K2", "- - ada - - - -"),
         // It was saved under a wrong name first.
         (
             "save bob K S1; save bob K S3; save ada K S1",
             "K S1",
             "update ada K S2",
-            "- - ada - ada -",
+            "- - ada - ada - -",
         ),
         (
             "save bob K S1; save bob K S3; save ada K S1",
@@ -2405,38 +2530,38 @@ async fn whose_a_request_is_whoever_asks() {
             "save ada S1 17@1",
             "S1 17@1",
             "update ada S2 17@2",
-            "ada - ada - ada -",
+            "ada - ada - ada - ada",
         ),
         (
             "save ada S1 17@2",
             "S1 17@1",
             "save ada S2 17@3",
-            "ada - - - - -",
+            "ada - - - - - ada",
         ),
         ("save ada S1 17@1", "S3 17@1", "", nobody),
-        ("save ada S1 17@1", "S1", "", "ada ada - ada ada -"),
+        ("save ada S1 17@1", "S1", "", "ada ada - ada ada - ada"),
         (
             "save ada S1 17@1",
             "S1",
             "update ada S2 17@2",
-            "ada - - - ada -",
+            "ada - - - ada - ada",
         ),
         ("save ada S1 17@1", "S1 D1", "", nobody),
         (
             "save ada D1 at=17@1 17@1",
             "D1 at=17@1",
             "update ada D1 at=17@2 17@2",
-            "ada ada - ada ada ada",
+            "ada ada - ada ada ada ada",
         ),
         ("save ada S1 17@1", "S1 18@2", "save ada S2 18@1", nobody),
         // Two accounts in one browser, or behind the key of one app.
-        ("save ada D1 17@1", "D1", "", "ada - - - - -"),
+        ("save ada D1 17@1", "D1", "", "ada - - - - - -"),
         ("save ada D1 S1 17@1; save bob D1 S2 18@1", "D1", "", nobody),
         (
             "save ada D1 S1 17@1; save bob D1 S2 18@1",
             "D1 S1",
             "",
-            "ada ada - ada ada -",
+            "ada ada - ada ada - ada",
         ),
         (
             "save ada D1 S1; save bob D1 S3",
@@ -2470,7 +2595,7 @@ async fn whose_a_request_is_whoever_asks() {
         ),
     ];
     let alone = [
-        ("save ada K S1", "K", "", "ada - - - - -"),
+        ("save ada K S1", "K", "", "ada - - - - - -"),
         ("save ada K S1; save visitor K", "K", "", visitor),
     ];
     // A visitor beside them who sends the key of the app alone.

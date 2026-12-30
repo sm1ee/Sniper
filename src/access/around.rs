@@ -36,7 +36,7 @@ use crate::{
     scanner::percent_decode,
     scope::is_host_in_scope,
     session::SessionContext,
-    sign_ins::{self, looks_signed_out, may_sign_in, place_of},
+    sign_ins::{self, looks_signed_out, may_sign_in, place_of, Taken},
     state::AppState,
 };
 
@@ -245,7 +245,8 @@ impl TryAround {
         let place = place_of(&captured)?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
-        let sign_in = state.sign_ins.had(&request.headers, &place);
+        let taken = Taken::of(&session.store);
+        let sign_in = state.sign_ins.goes_on_as(&request, &place, &taken).await;
         if let Some(name) = &sign_in {
             sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
         }
@@ -817,6 +818,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,

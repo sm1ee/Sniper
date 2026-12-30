@@ -444,7 +444,7 @@ impl GuessParameters {
         state: &AppState,
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, mut request) =
-            to_send_again(session, state, &self.request).await?;
+            to_send_again(session, state, &self.request, false).await?;
         if !matches!(&*captured.method, "GET" | "HEAD") {
             let method = &captured.method;
             return Err(format!(
@@ -1799,6 +1799,7 @@ async fn guessed(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,

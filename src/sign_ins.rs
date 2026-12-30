@@ -14,7 +14,7 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
 use crate::{
@@ -252,6 +252,48 @@ impl SignIns {
     /// so nothing may be renewed by this but a page that is only read.
     pub(crate) fn owner(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
         self.whose(headers, place, &[is_carried, was_carried, is_all_its_own])
+    }
+
+    /// As whom a check sends a request again: the sign-in that it had, or for one that
+    /// only reads the one whose account its own token names. Nobody saved that token, so
+    /// somebody can have made it to try it: in doubt it is None, and the request goes out
+    /// as it is. Not for a check of the token itself.
+    pub(crate) async fn goes_on_as(
+        &self,
+        request: &EditableRequest,
+        place: &str,
+        taken: &Taken<'_>,
+    ) -> Option<String> {
+        let headers = &request.headers;
+        let had = self.had(headers, place);
+        if had.is_some() || !only_reads(&request.method) {
+            return had;
+        }
+        let name = self.owner(headers, place)?;
+        let own = identity(headers);
+        let taken = taken.tokens().await;
+        let is_real = |host: &Host| {
+            let now = identity(&host.headers);
+            // `renew` puts a value in the place of the one with its name.
+            let has_its_kind =
+                |it: &Pair| now.iter().any(|now| now.0 == it.0 && head(now) == head(it));
+            let is_a_clients = |it: &Pair| {
+                let says = claims(it);
+                let mut here = taken.iter().filter(|((at, _), _)| at == place);
+                let mut saved = now.iter().chain(&host.earlier);
+                taken.contains_key(&(place.to_string(), it.clone()))
+                    && !here.any(|((_, known), of)| is_made_of(it, known, says == of.says))
+                    && !saved.any(|known| is_made_of(it, known, says == claims(known)))
+            };
+            let mut own = own.iter();
+            own.all(|it| {
+                now.contains(it)
+                    || host.earlier.contains(it)
+                    || has_its_kind(it) && is_a_clients(it)
+            })
+        };
+        let is_it = own.iter().any(is_session) && self.with_host(&name, place, is_real)?;
+        is_it.then_some(name)
     }
 
     /// Whose a request is that a finding was made of, when `name` was the sign-in
@@ -768,6 +810,60 @@ impl<'a> Known<'a> {
     /// account replaced.
     fn has_had(&self, it: &Pair) -> bool {
         self.now.contains(it) || self.named.contains(it) && self.host.earlier.contains(it)
+    }
+}
+
+/// The tokens that a server took from the clients of a session, by the place. What Sniper
+/// sent can have one that was made to try it.
+pub(crate) struct Taken<'a> {
+    history: &'a TransactionStore,
+    tokens: OnceCell<HashMap<(String, Pair), Token>>,
+}
+
+struct Token {
+    /// When it came first.
+    first: DateTime<Utc>,
+    says: Option<Claims>,
+}
+
+impl<'a> Taken<'a> {
+    pub(crate) fn of(history: &'a TransactionStore) -> Self {
+        Self {
+            history,
+            tokens: OnceCell::new(),
+        }
+    }
+
+    /// Reads all of the history, once and only when it is asked for.
+    async fn tokens(&self) -> &HashMap<(String, Pair), Token> {
+        let read = |record: &TransactionRecord| {
+            let is_taken = !record.is_sent_by_sniper()
+                && record.status.is_some_and(|it| it < 400)
+                && !looks_signed_out(record);
+            let mut own = is_taken.then(|| who(&by_client(record).headers))?;
+            own.retain(|it| account(it).is_some());
+            // A Replace rule can have made it.
+            let sent = record.original_request.as_ref();
+            let sent = sent.map(|_| who(&record.request.headers));
+            own.retain(|it| sent.as_ref().is_none_or(|sent| sent.contains(it)));
+            let place = (!own.is_empty()).then(|| place_of(record).ok())??;
+            Some((place, own, record.started_at))
+        };
+        let all = async {
+            let ids: Vec<_> = self.history.ids().await.into_iter().map(Some).collect();
+            let found = self.history.read_without_bodies(&ids, read).await;
+            let mut tokens = HashMap::new();
+            for (place, own, at) in found.into_iter().flatten() {
+                for token in own {
+                    let says = claims(&token);
+                    let known = tokens.entry((place.clone(), token));
+                    let known = known.or_insert(Token { first: at, says });
+                    known.first = at.min(known.first);
+                }
+            }
+            tokens
+        };
+        self.tokens.get_or_init(|| all).await
     }
 }
 
@@ -1415,7 +1511,7 @@ fn is_session((name, value): &Pair) -> bool {
 
 /// What a JSON Web Token says of its account: all that a new one for the same
 /// account has too. None when it names none.
-fn account(pair: &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn account(pair: &Pair) -> Option<Claims> {
     let mut claims = claims(pair)?;
     for name in ["iat", "exp", "nbf", "auth_time", "jti"] {
         claims.remove(name);
@@ -1442,15 +1538,37 @@ fn subjects(pairs: &BTreeSet<Pair>) -> BTreeSet<String> {
     subjects.map(|it| it.to_string()).collect()
 }
 
+type Claims = serde_json::Map<String, serde_json::Value>;
+
 /// What a JSON Web Token says.
-fn claims((_, value): &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn claims(token: &Pair) -> Option<Claims> {
+    let claims = URL_SAFE_NO_PAD.decode(parts(token)?[1]).ok()?;
+    serde_json::from_slice(&claims).ok()
+}
+
+/// The three parts of a JSON Web Token as they are written.
+fn parts((_, value): &Pair) -> Option<[&str; 3]> {
     let token = credentials(value).1.trim_matches('"');
     let parts: Vec<_> = token.split('.').collect();
-    let [_, claims, _] = parts[..] else {
-        return None;
+    parts.try_into().ok()
+}
+
+/// What a JSON Web Token says of its signature.
+fn head(token: &Pair) -> Option<&str> {
+    Some(parts(token)?[0])
+}
+
+/// Whether one of two tokens can be made of the other one: it has the signature of that
+/// one or none, or `says_the_same` under another one.
+fn is_made_of(token: &Pair, other: &Pair, says_the_same: bool) -> bool {
+    let (Some(one), Some(two)) = (parts(token), parts(other)) else {
+        return false;
     };
-    let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
-    serde_json::from_slice(&claims).ok()
+    one != two && (one[2].is_empty() || one[2] == two[2] || says_the_same)
+}
+
+fn only_reads(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
 }
 
 fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {

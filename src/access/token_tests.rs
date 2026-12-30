@@ -4,7 +4,10 @@ use axum::http::Method;
 use serde_json::json;
 
 use super::{
-    super::{inputs::Retested, tests::App},
+    super::{
+        inputs::Retested,
+        tests::{from_before, App},
+    },
     *,
 };
 use crate::model::MessageRecord;
@@ -2659,4 +2662,20 @@ async fn it_names_where_else_the_token_signs_in() {
         .unwrap()
         .get("elsewhere")
         .is_none());
+}
+
+// Another token in its place would be tried instead of it.
+#[tokio::test]
+async fn a_token_from_before_goes_out_as_it_is() {
+    let (app, id, seen) = from_before(|_| StatusCode::NO_CONTENT.into_response()).await;
+    let asked = CheckToken {
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["sign_in"], Value::Null);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty() && !seen.contains(&super::super::tests::token(301)));
 }

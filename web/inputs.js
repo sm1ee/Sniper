@@ -8,7 +8,8 @@
   // "GET /search: q, sort, page"
   const valuesLine = ({ method, path, values, left_out: more }) => (
     `${method} ${path.split("?")[0]}: ${values.join(", ")}${more ? `. ${more} more are left out` : ""}`);
-  const sendsLine = ({ usual, planned }) => `About ${usual} requests, at most ${planned}, one after the other.`;
+  const sendsLine = ({ usual, planned, sign_in: name }) => (
+    `About ${usual} requests, at most ${planned}, one after the other${name ? `, as ${name}` : ""}.`);
   // "GET /search: 1,462 names, 12 of them from this session"
   const namesLine = ({ method, path, in: place, names, of_the_session: own }) => {
     const count = names.toLocaleString("en-US"), what = place === "headers" ? "headers" : "names";

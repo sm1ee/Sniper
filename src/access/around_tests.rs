@@ -7,7 +7,7 @@ use axum::{http::Uri, response::Html};
 use serde_json::json;
 
 use super::{
-    super::tests::{renewing, token, App, Stops, ADA, BOB},
+    super::tests::{from_before, renewing, token, App, Stops, ADA, BOB},
     *,
 };
 use crate::{model::AROUND_NOTE, runtime::RuntimeSettingsUpdate};
@@ -261,6 +261,16 @@ async fn a_token_that_was_renewed_meanwhile_is_taken() {
     let (before, since) = seen.split_at(4);
     assert!(before.iter().all(|it| *it == token(1)));
     assert!(since.len() > 10 && since.iter().all(|it| *it == token(301)));
+}
+
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let (app, _, seen) = from_before(|_| forbidden()).await;
+    let request = refused(&app, PATH, 403, &[("cookie", &token(2))]).await;
+    let answer = run(&app, request, false).await.unwrap();
+    assert_eq!(answer["sign_in"], "ada", "{answer}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 10 && seen.iter().all(|it| *it == token(301)));
 }
 
 #[tokio::test]

@@ -685,7 +685,7 @@ impl TryOtherSite {
         state: &AppState,
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
-            to_send_again(session, state, &self.request).await?;
+            to_send_again(session, state, &self.request, false).await?;
         let is_socket = is_open(&captured);
         if captured.method != "GET" || !(is_socket || matches!(captured.status, Some(200..=299))) {
             return Err("This is for a GET or a WebSocket that got its answer.".to_string());
@@ -1521,6 +1521,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,

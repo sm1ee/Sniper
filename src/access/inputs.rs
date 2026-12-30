@@ -53,7 +53,7 @@ use crate::{
     service_map::path_group,
     service_map_auth::names_a_session,
     session::SessionContext,
-    sign_ins::{self, is_against_forgery, looks_signed_out, place_of, signs_in_on},
+    sign_ins::{self, is_against_forgery, looks_signed_out, place_of, signs_in_on, Taken},
     state::AppState,
 };
 
@@ -658,12 +658,14 @@ pub(crate) struct Plan {
 }
 
 /// The captured request with this id or number, as it goes out again, with the
-/// place that it goes to and the saved sign-in that it carries. The error is a
-/// sentence for whoever asked.
+/// place that it goes to and the saved sign-in that it goes out as. A check that is
+/// `of_its_token` sends no other one than it had. The error is a sentence for whoever
+/// asked.
 pub(super) async fn to_send_again(
     session: &SessionContext,
     state: &AppState,
     request: &str,
+    of_its_token: bool,
 ) -> Result<(TransactionRecord, String, Option<String>, AtOnceRequest), String> {
     let id = named(session, request).await?;
     let captured = session.store.get(id).await;
@@ -678,7 +680,13 @@ pub(super) async fn to_send_again(
     let place = place_of(&captured)?;
     let mut request = captured.editable_request();
     request.headers.retain(|header| !is_conditional(header));
-    let sign_in = state.sign_ins.had(&request.headers, &place);
+    let sign_in = match of_its_token {
+        true => state.sign_ins.had(&request.headers, &place),
+        false => {
+            let taken = Taken::of(&session.store);
+            state.sign_ins.goes_on_as(&request, &place, &taken).await
+        }
+    };
     if let Some(name) = &sign_in {
         sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
     }
@@ -710,7 +718,7 @@ impl CheckInputs {
         state: &AppState,
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
-            to_send_again(session, state, &self.request).await?;
+            to_send_again(session, state, &self.request, false).await?;
         let is_graphql = captured.graphql.is_some();
         let fields = password_fields(session, &captured).await;
         let Values {
@@ -2377,6 +2385,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,

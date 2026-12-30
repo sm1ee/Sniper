@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA},
+    super::tests::{from_before, App, ADA},
     *,
 };
 use crate::{
@@ -2675,4 +2675,20 @@ async fn a_handshake_has_the_guards_of_replay() {
     session.runtime.update(scope(false)).await.unwrap();
     assert_eq!(send(&request, false).await, Ok(Some(101)));
     assert_eq!(site.app.sent().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let (app, id, seen) = from_before(|_| "an order".into_response()).await;
+    let asked = TryOtherSite {
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["sign_in"], "ada");
+    let old = super::super::tests::token(2);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty() && !seen.contains(&old));
 }
