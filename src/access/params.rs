@@ -1277,7 +1277,11 @@ impl Run {
             if !self.moved(now).await? {
                 // Or whether there is any: a page can show that it has a query.
                 self.asker.request = self.plan.with(&many(0)).0;
-                let (base, still) = first(&mut self.asker, false).await?;
+                // The captured answer is that of the request without them.
+                let captured = self.asker.captured.take();
+                let first = first(&mut self.asker, false).await;
+                self.asker.captured = captured;
+                let (base, still) = first?;
                 if base.status != self.base.status {
                     return Err(why);
                 }

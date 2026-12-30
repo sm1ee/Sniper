@@ -1504,6 +1504,25 @@ async fn a_page_that_a_cache_gives_to_others_is_a_finding_of_its_own() {
     }
 }
 
+// "the request as it is answers 400 now", it said, where only one with a new name did.
+#[tokio::test]
+async fn a_server_that_refuses_each_unknown_name_still_answers_the_captured_request() {
+    let app = serve(|it| match it.names() {
+        1 => page(SHOES),
+        _ => status(400, "Unknown parameter"),
+    })
+    .await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    let answer = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"shoes", usize::MAX);
+    (record.id, record.status, record.response) = (Uuid::new_v4(), Some(200), Some(answer));
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let ran = run(&app, id, json!({})).await.unwrap();
+    let says = "Stopped: each unknown name is answered with 400.";
+    assert_eq!(ran["says"], says);
+}
+
 // The app takes a field of its answer in `expand` too, and says so to nobody.
 #[tokio::test]
 async fn a_list_that_takes_a_field_of_its_answer_is_told_without_its_values() {
