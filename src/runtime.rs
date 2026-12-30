@@ -1,4 +1,4 @@
-use std::{net::IpAddr, sync::LazyLock};
+use std::{collections::HashSet, net::IpAddr, sync::LazyLock};
 
 use anyhow::{bail, Result};
 use regex::Regex;
@@ -759,6 +759,19 @@ fn usable_scope_host(part: &str) -> Option<String> {
     usable.then_some(host)
 }
 
+/// The hosts that were given with a port, which a list of hosts does not keep.
+pub fn hosts_given_with_a_port(entries: &[String]) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for part in entries.iter().flat_map(|entry| scope_entry_parts(entry)) {
+        let authority = part.split_once("//").map_or(&*part, |it| it.1);
+        let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+        let has_port = host_without_port(authority) != authority && !authority.ends_with(']');
+        let host = normalize_scope_pattern(&part).filter(|it| has_port && !hosts.contains(it));
+        hosts.extend(host);
+    }
+    hosts
+}
+
 /// The host a scope pattern comes down to, or `None` when it has none: a blank,
 /// a path with no host, or a URL that carries a user.
 fn normalize_scope_pattern(pattern: &str) -> Option<String> {
@@ -792,7 +805,7 @@ fn load_scope_patterns(label: &str, saved: Vec<String>) -> Vec<String> {
     read(&parted).or_else(|_| read(&saved)).unwrap_or_default()
 }
 
-fn bounded_scope_patterns(label: &str, patterns: Vec<String>) -> Result<Vec<String>> {
+fn bounded_scope_patterns(label: &str, mut patterns: Vec<String>) -> Result<Vec<String>> {
     if patterns.len() > MAX_RUNTIME_PATTERN_ENTRIES {
         bail!("{label} list cannot exceed {MAX_RUNTIME_PATTERN_ENTRIES} entries");
     }
@@ -801,6 +814,9 @@ fn bounded_scope_patterns(label: &str, patterns: Vec<String>) -> Result<Vec<Stri
             bail!("{label} cannot exceed {MAX_RUNTIME_PATTERN_BYTES} bytes");
         }
     }
+    // Without their ports, several entries can be of one host.
+    let mut seen = HashSet::new();
+    patterns.retain(|it| seen.insert(it.clone()));
     Ok(patterns)
 }
 
@@ -1193,6 +1209,52 @@ mod tests {
         assert!(settings.is_in_scope("example.org.:9443").await);
         assert!(settings.is_passthrough("passthrough.test:443").await);
         assert!(settings.is_passthrough("passthrough.test.:443").await);
+    }
+
+    // An agent gave three ports of one host, and the host stood there three times.
+    #[tokio::test]
+    async fn a_scope_list_has_a_host_once() {
+        let of =
+            |entries: &[&str]| -> Vec<String> { entries.iter().map(|it| it.to_string()).collect() };
+        let ports = of(&[
+            "127.0.0.1:16560",
+            "127.0.0.1:16561",
+            "*.example.com",
+            "127.0.0.1",
+        ]);
+        let settings = RuntimeSettings::new();
+        let snapshot = settings
+            .update(RuntimeSettingsUpdate {
+                scope_patterns: Some(ports.clone()),
+                excluded_scope_patterns: Some(of(&["a.example.com", "A.example.com"])),
+                ..RuntimeSettingsUpdate::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot.scope_patterns, ["127.0.0.1", "*.example.com"]);
+        assert_eq!(snapshot.excluded_scope_patterns, ["a.example.com"]);
+        let saved = RuntimeSettingsSnapshot {
+            scope_patterns: of(&["127.0.0.1", "127.0.0.1"]),
+            ..RuntimeSettingsSnapshot::default()
+        };
+        assert_eq!(saved.sanitized_for_load().scope_patterns, ["127.0.0.1"]);
+        for (entries, hosts) in [
+            (&ports[..], &["127.0.0.1"][..]),
+            (
+                &of(&[
+                    "https://b.example.com:8443/x, [::1]:80",
+                    "https://a:1@c.example.com/y:2",
+                ]),
+                &["b.example.com", "::1"],
+            ),
+            (&of(&["*.example.com", "::1", "[::1]", "2001:db8::1"]), &[]),
+        ] {
+            assert_eq!(
+                super::hosts_given_with_a_port(entries),
+                hosts,
+                "{entries:?}"
+            );
+        }
     }
 
     // A line with a user in it was dropped and the save answered ok: alone in

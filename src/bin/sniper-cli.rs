@@ -5668,17 +5668,27 @@ struct ScopeOutput {
     scope_patterns: Vec<String>,
     excluded_scope_patterns: Vec<String>,
     block_out_of_scope: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 /// What `scope get-scope` and `scope set-scope` print: the two lists, whether
 /// the session blocks what is outside them, and the session they are of, so
-/// that the next command can name the same session.
-fn scope_output(runtime: RuntimeSettingsSnapshot, session_id: Option<Uuid>) -> Result<Value> {
+/// that the next command can name the same session. With a port in one of the
+/// entries `given`, it says what became of that.
+fn scope_output(
+    runtime: RuntimeSettingsSnapshot,
+    session_id: Option<Uuid>,
+    given: &[String],
+) -> Result<Value> {
+    let hosts = sniper::runtime::hosts_given_with_a_port(given).join(", ");
     json_value_with_session(
         &ScopeOutput {
             scope_patterns: runtime.scope_patterns,
             excluded_scope_patterns: runtime.excluded_scope_patterns,
             block_out_of_scope: runtime.block_out_of_scope,
+            note: (!hosts.is_empty())
+                .then(|| format!("A pattern has no port: every port of {hosts} is covered.")),
         },
         session_id,
     )
@@ -15839,7 +15849,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
             let path = session_query_path("/api/runtime", session_id);
             let runtime: RuntimeSettingsSnapshot = api.get_json(&path).await?;
-            print_json(&scope_output(runtime, session_id)?)
+            print_json(&scope_output(runtime, session_id, &[])?)
         }
         TargetCommand::SetScope(args) => {
             let (session_id, expected_active_session_id) =
@@ -15862,6 +15872,8 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             } else {
                 None
             };
+            let lists = [&scope_patterns, &excluded_scope_patterns];
+            let given: Vec<_> = lists.into_iter().flatten().flatten().cloned().collect();
             let runtime: RuntimeSettingsSnapshot = api
                 .post_json(
                     "/api/runtime",
@@ -15884,7 +15896,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             {
                 bail!("this Sniper cannot block requests outside scope; update the app");
             }
-            print_json(&scope_output(runtime, session_id)?)
+            print_json(&scope_output(runtime, session_id, &given)?)
         }
     }
 }
@@ -31670,14 +31682,22 @@ mod tests {
         }))
         .unwrap();
         let session_id = Uuid::from_u128(7);
+        let mut told = json!({
+            "scope_patterns": ["*.example.com"],
+            "excluded_scope_patterns": ["cdn.example.com"],
+            "block_out_of_scope": false,
+            "session_id": session_id,
+        });
         assert_eq!(
-            super::scope_output(runtime, Some(session_id)).unwrap(),
-            json!({
-                "scope_patterns": ["*.example.com"],
-                "excluded_scope_patterns": ["cdn.example.com"],
-                "block_out_of_scope": false,
-                "session_id": session_id,
-            })
+            super::scope_output(runtime.clone(), Some(session_id), &[]).unwrap(),
+            told
+        );
+        let ports = ["127.0.0.1:16560", "127.0.0.1:16561", "a.example.com:80"];
+        told["note"] =
+            json!("A pattern has no port: every port of 127.0.0.1, a.example.com is covered.");
+        assert_eq!(
+            super::scope_output(runtime, Some(session_id), &ports.map(String::from)).unwrap(),
+            told
         );
     }
 
