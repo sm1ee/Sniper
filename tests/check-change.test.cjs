@@ -141,6 +141,34 @@ test("it starts with another account than the request's, and with a look at what
   assert.equal(it.asked.at(-1)[1].signed_out, true);
 });
 
+// The list that was changed went off while the server counted, and the keyboard
+// was out of the window after each choice.
+test("the list in hand stays on while the requests are counted", async () => {
+  const waiting = [];
+  let first = 2;
+  const it = await dialog(() => changed, (asked) => (first-- > 0 ? plan(asked) : new Promise((done) => waiting.push(() => done(plan(asked))))));
+  const off = () => [it.as.disabled, it.look.disabled, it.button("Send").disabled];
+  const answers = async () => { while (waiting.length) { waiting.shift()(); await settle(); } };
+  assert.deepEqual(off(), [false, false, false]);
+  it.as.value = "signed-out";
+  it.as.listeners.change();
+  // Which looks there are is not known until then.
+  assert.deepEqual(off(), [false, true, true]);
+  await answers();
+  assert.deepEqual(off(), [false, false, false]);
+  it.look.value = "r7";
+  it.look.listeners.change();
+  assert.deepEqual(off(), [false, false, true]);
+  // Another choice meanwhile is the one that counts.
+  it.as.value = "written";
+  it.as.listeners.change();
+  waiting.shift()();
+  await settle();
+  assert.deepEqual(off(), [false, true, true]);
+  await answers();
+  assert.deepEqual([...off(), it.look.value], [false, false, false, "r7"]);
+});
+
 // All of GraphQL has one path.
 test("a query of GraphQL is offered by its name", async () => {
   const look = { request: "r5", number: 5, path: "/graphql", operation: "query Member", owner: "user A" };

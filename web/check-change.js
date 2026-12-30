@@ -74,7 +74,7 @@
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, run = null, plan = null, isDone = false, usual = "", ours = "", fields = [];
+    let going = null, run = null, plan = null, isSending = false, isDone = false, usual = "", ours = "", fields = [];
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
     const offered = () => {
@@ -82,8 +82,11 @@
       return own && !all.some((it) => it.request === own.request) ? [...all, own] : all;
     };
 
+    // The list that was just changed stays on while the server counts, or it
+    // loses the focus. Another choice ends that count.
     function lock() {
-      as.disabled = look.disabled = !!going || isDone;
+      as.disabled = isSending || isDone || !as.value;
+      look.disabled = isSending || isDone || !plan;
       for (const { box, input } of fields) box.disabled = input.disabled = !!going;
       send.disabled = !!going || !plan || !look.value;
     }
@@ -128,6 +131,7 @@
     async function ask(more) {
       going?.abort();
       const mine = going = new AbortController();
+      isSending = !more.preview;
       const path = "/api/access/change", body = { session_id: session, ...asked, ...whom(), ...more };
       if (more.preview) lock();
       else {
@@ -151,6 +155,7 @@
       }
       if (mine.signal.aborted) return null;
       going = run = null;
+      isSending = false;
       return { answer, error, status };
     }
 
