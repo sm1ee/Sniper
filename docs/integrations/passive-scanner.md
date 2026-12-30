@@ -72,11 +72,13 @@ them is in Scope.
 
 A password that stands beside its name, such as `"password":"…"`, is one finding
 for each password, **Password detected in response**, and its evidence has the
-password as it was captured. The passwords of a table, a list of settings, a form,
-XML, a command or a source map are one finding for all of them in an answer, on
-however many pages of the host they stand, and it keeps their name and not the
-password. The pages of an exported table are one finding. An address that answers
-with another password each time has at most three of either kind.
+password as it was captured. One that a page shows in a sample is **Low**, and is listed
+beside that of an API which gives the same one out. The passwords of a table, a
+list of settings, a form, XML, a command or a source map are one finding for all
+of them in an answer, on however many pages of the host they stand, and it keeps
+their name and not the password. The pages of an exported table are one finding.
+An address that answers with another password each time has at most three of
+either kind.
 
 A severity says what the captured traffic shows. What is only a hint, such as a
 missing header, an internal address or a JWT without `exp`, is **Info**.

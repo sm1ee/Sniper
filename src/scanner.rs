@@ -1062,6 +1062,10 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("jwt", ALG_NONE) if finding.severity == Severity::Low => {
             format!("sent\n{}", finding.evidence)
         }
+        // Nor the sample of a page that an API gives the same one out.
+        ("disclosure", PASSWORD) if finding.severity == Severity::Low => {
+            format!("sample\n{}", finding.evidence)
+        }
         ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
             Some((_, digest)) => digest.to_string(),
             None => finding.evidence.clone(),
@@ -18330,6 +18334,42 @@ mod tests {
         (earlier.digest, earlier.hidden) = (String::new(), true);
         let store = ScannerStore::from_findings(100, vec![earlier]);
         assert!(!store.push(kept.last().unwrap().clone()).await);
+    }
+
+    // A page that shows the login of its first administrator, and an API that gives it
+    // out: the sample hid the other one.
+    #[tokio::test]
+    async fn the_sample_of_a_page_hides_no_password_that_is_given_out() {
+        let login = r#""username":"admin","password":"Gr33n-Kettle-77""#;
+        let page = format!("<h1>Set up</h1><pre><code>{{{login}}}</code></pre>");
+        let html = vec![("content-type", "text/html")];
+        let of = |path: &str, answer: TransactionRecord| {
+            let found = found(&[at("www.example.com", path, answer)], PASSWORD);
+            assert_eq!(found.len(), 1, "{path}");
+            found.into_iter().next().unwrap()
+        };
+        let sample = of("/docs/setup", make_record(vec![], html.clone(), &page, 200));
+        let more = of("/docs/more", make_record(vec![], html, &page, 200));
+        let given = of("/api/settings", json_of(&format!("{{{login}}}")));
+        assert_eq!(
+            (&sample.severity, &given.severity),
+            (&Severity::Low, &Severity::High)
+        );
+        assert_eq!(sample.evidence, given.evidence);
+        let store = ScannerStore::new(100);
+        assert!(store.push(sample.clone()).await);
+        assert!(store.push(given.clone()).await);
+        assert!(!store.push(more.clone()).await);
+        // Put away by the person, in a session of an earlier version too, whose findings
+        // are the same but for this.
+        let hidden = ScannerFinding {
+            hidden: true,
+            ..sample
+        };
+        let store = ScannerStore::from_findings(100, vec![hidden]);
+        assert!(!store.push(more).await);
+        assert!(store.push(given).await);
+        assert_eq!((store.count().await, store.hidden_count().await), (1, 1));
     }
 
     // What came first must not hide what is worse, nor one password another.
