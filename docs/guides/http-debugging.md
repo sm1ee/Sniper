@@ -401,6 +401,23 @@ file does not say at which host the API is, Sniper asks for the base address
 (`--base` in the CLI). It takes a GraphQL schema too, the JSON that answers an
 introspection, and asks for the address of its GraphQL.
 
+## Saving requests as a HAR file
+
+**Copy or save ▸ Save as HAR** in the menu of a request writes that request with
+its answer to a HAR 1.2 file, and **⋯ ▸ Save list as HAR** all that the list shows.
+What Sniper knows for a sign-in is replaced with `[hidden]`, as in a copied report:
+read the file before you give it to somebody. A body in which it cannot look for one
+is left out, and the file says so: one that is neither text nor a picture, sound or
+font, one over 5 MB, and one that a report shows nothing of. **Save as HAR with
+sign-ins** has everything as it was captured. CONNECT tunnels and the messages of a
+WebSocket are in neither. From the CLI, by the numbers in HTTP or by the filters of
+`capture http list`:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 \
+  capture http export --host api.example.com --status-range 5xx --out errors.har
+```
+
 ## Reading one transaction
 
 Click a row in the UI to open the detail panel. From the CLI:

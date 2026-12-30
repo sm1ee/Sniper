@@ -14,14 +14,15 @@ const groups = (id) => [...menu(id).matchAll(/data-menu-group[^>]*>([^<]+)<\/but
 test("the menu of a request has twelve entries at most, with all that can be in it", () => {
   const [checks, copies] = groups("contextMenu");
   assert.deepEqual(checks, ["Check", ["Check access…", "Check inputs…", "Check token…", "Guess parameters…", "Try ways around…", "Try as another site…"]]);
-  assert.deepEqual(copies, ["Copy as", ["cURL", "Python", "fetch", "PowerShell"]]);
+  assert.deepEqual(copies, ["Copy or save", ["cURL", "Python", "fetch", "PowerShell", "Save as HAR", "Save as HAR with sign-ins"]]);
   const all = menu("contextMenu").match(/class="context-menu-item/g).length;
   assert.equal(all - checks[1].length - copies[1].length, 12);
 });
 
 test("every menu of a request copies in the same way", () => {
   for (const id of ["contextMenu", "interceptContextMenu", "paneContextMenu", "replayContextMenu"]) {
-    assert.deepEqual(groups(id).find(([name]) => name === "Copy as")?.[1], ["cURL", "Python", "fetch", "PowerShell"], id);
+    const copies = groups(id).find(([name]) => /^Copy (as|or save)$/.test(name));
+    assert.deepEqual(copies?.[1].slice(0, 4), ["cURL", "Python", "fetch", "PowerShell"], id);
   }
 });
 

@@ -63,7 +63,7 @@ test("in the desktop app Download stays busy until the save ends, a cancel inclu
   const toasts = [];
   const clicks = [];
   const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
-  const c = loadFunctions(["downloadResponseBody", "reportDesktopDownload"], {
+  const c = loadFunctions(["downloadResponseBody", "saveFile", "reportDesktopDownload"], {
     pendingDesktopDownload: null, clearTimeout, Blob,
     // The blob URL is freed a minute later; that timer must not hold the run open.
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); timer.unref(); return timer; },

@@ -2086,6 +2086,9 @@ function bindEvents() {
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
   const importInput = document.getElementById("importFile");
   document.getElementById("importButton")?.addEventListener("click", () => importInput.click());
+  document.getElementById("saveHistoryButton")?.addEventListener("click", () => {
+    withButtonProgress(document.getElementById("historyMoreButton"), () => saveHistoryAsHar().catch(showSaveError));
+  });
   importInput?.addEventListener("change", () => {
     const [file] = importInput.files;
     // The same file again is a change too.
@@ -18374,9 +18377,17 @@ let pendingDesktopDownload = null;
 async function downloadResponseBody(response, url) {
   // Let the button's ring start before a large body is decoded.
   await new Promise((resolve) => setTimeout(resolve, 0));
+  const href = URL.createObjectURL(new Blob([messageBodyBytes(response)], { type: "application/octet-stream" }));
+  const saved = saveFile(href, downloadFileName(response, url));
+  setTimeout(() => URL.revokeObjectURL(href), 60_000);
+  await saved;
+}
+
+// Without a name it has the one that the server gives it.
+async function saveFile(href, name = "") {
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([messageBodyBytes(response)], { type: "application/octet-stream" }));
-  link.download = downloadFileName(response, url);
+  link.href = href;
+  link.download = name;
   const saved = typeof window.ipc?.postMessage === "function"
     ? new Promise((resolve) => {
       // ponytail: a save panel left open two minutes stops the ring early.
@@ -18392,8 +18403,30 @@ async function downloadResponseBody(response, url) {
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
   await saved;
+}
+
+// Requests of HTTP as a HAR file. It goes to the disk as it comes: a session can
+// have more bodies than there is memory.
+async function saveAsHar(params) {
+  const url = `/api/transactions-har?${params}`;
+  // Else what says why there is no file would be the file.
+  const asked = await fetch(url, { method: "HEAD" });
+  if (!asked.ok) await requireOkResponse(await fetch(url), "Could not save the requests.");
+  await saveFile(url);
+}
+
+// The rows that the list of HTTP shows, with those that are not loaded yet.
+function saveHistoryAsHar() {
+  const params = new URLSearchParams(buildTransactionsPageUrl().split("?")[1]);
+  params.delete("limit");
+  params.delete("offset");
+  return saveAsHar(params);
+}
+
+function showSaveError(error) {
+  console.error(error);
+  showToast(error?.message || "Could not save the requests.", "error");
 }
 
 // Captured HTML must never run with Sniper's privileges or reach the network.
@@ -40158,6 +40191,10 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {
       copyMenuTargetRecord(target, action);
+    } else if (action?.startsWith("save-as-har")) {
+      const params = new URLSearchParams({ ids: targetId, sign_ins: action === "save-as-har-with-sign-ins" });
+      if (targetSessionId) params.set("session_id", targetSessionId);
+      saveAsHar(params).catch(showSaveError);
     } else if (action === "compare-set-base") {
       setCompareBase(targetId);
     } else if (action === "compare-with-base") {

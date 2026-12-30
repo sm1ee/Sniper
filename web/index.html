@@ -239,6 +239,7 @@
                 <div class="context-menu more-menu-list" role="menu">
                   <button class="context-menu-item" id="httpFindingsToggle" type="button" role="menuitemcheckbox" aria-checked="true" title="Mark findings in the list">Mark findings</button>
                   <button class="context-menu-item" id="importButton" type="button" role="menuitem" title="A HAR file, or what Burp saved with Save items">Import…</button>
+                  <button class="context-menu-item" id="saveHistoryButton" type="button" role="menuitem" title="The rows this list shows. What Sniper knows for a sign-in is hidden">Save list as HAR</button>
                   <div class="context-menu-divider"></div>
                   <button class="context-menu-item" id="clearHistoryButton" type="button" role="menuitem" title="Remove every captured request in this session">Clear history…</button>
                 </div>
@@ -2499,12 +2500,14 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-action="copy-url" type="button">Copy URL</button>
-        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy as</button>
+        <button class="context-menu-item" data-menu-group aria-haspopup="menu" type="button">Copy or save</button>
         <div class="hidden">
           <button class="context-menu-item" data-action="copy-as-curl" type="button">cURL</button>
           <button class="context-menu-item" data-action="copy-as-python" type="button">Python</button>
           <button class="context-menu-item" data-action="copy-as-fetch" type="button">fetch</button>
           <button class="context-menu-item" data-action="copy-as-powershell" type="button">PowerShell</button>
+          <button class="context-menu-item" data-action="save-as-har" type="button">Save as HAR</button>
+          <button class="context-menu-item" data-action="save-as-har-with-sign-ins" type="button">Save as HAR with sign-ins</button>
         </div>
       </div>
       <div class="context-menu-divider"></div>

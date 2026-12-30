@@ -230,7 +230,7 @@ fn entry(record: &TransactionRecord, is_changed: bool, why: [Option<&str>; 2]) -
         None => json!({
             "status": 0, "statusText": "", "httpVersion": "unknown", "headers": [], "cookies": [],
             "content": { "size": 0, "mimeType": "x-unknown" }, "redirectURL": "",
-            "headersSize": -1, "bodySize": -1, "comment": "No answer came.",
+            "headersSize": -1, "bodySize": -1, "comment": "There is no answer.",
         }),
     };
     if is_changed {
@@ -274,7 +274,7 @@ fn content(message: &MessageRecord, why: Option<&str>) -> Value {
     }
     if message.preview_truncated {
         content["_truncated"] = json!(true);
-        content["comment"] = json!("Sniper did not keep all of this body.");
+        content["comment"] = json!("This is not all of the body.");
     }
     content
 }
