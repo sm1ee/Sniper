@@ -8848,8 +8848,10 @@ button.utility-button.replay-tab-add {
   width: min(1080px, 100%);
 }
 
-/* Near the top, so the field stays where it is while the list gets shorter. */
-.go-to-backdrop {
+/* Near the top, so the field stays where it is while the list gets shorter, and
+   the title of a check when its result comes. */
+.go-to-backdrop,
+.modal-backdrop:has(> .access-form) {
   place-items: start center;
   padding-top: 12svh;
 }
@@ -11685,7 +11687,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .access-choices { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .access-choices > span { color: var(--text-soft); font-size: var(--font-xs); }
 .access-choices:empty { display: none; }
-.access-form { width: min(460px, 100%); }
+.access-form { width: min(460px, 100%); max-height: calc(88svh - 20px); }
 .access-form .modal-body { display: grid; gap: 14px; }
 .access-form .recon-help { font-variant-numeric: tabular-nums; }
 /* Away from Stop: a press that comes as the run ends must not start another. */
@@ -11693,8 +11695,8 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .at-once-what { overflow-wrap: anywhere; }
 .at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
 .at-once-answers[role="radiogroup"] { gap: 8px 20px; }
-/* Room for a line and a row of answers from the start: the dialog is centred, so
-   its Send would go down under the hand that presses it again. */
+/* Room for a line and a row of answers from the start, or its Send would go down
+   under the hand that presses it again. */
 .access-form .at-once-says { min-height: 1.45em; }
 .at-once-says + .at-once-answers { min-height: var(--control-h); }
 .at-once-answers .secondary-action { min-height: var(--control-h); padding: 0 12px; font-size: var(--font-xs); }
