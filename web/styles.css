@@ -4254,6 +4254,17 @@ input.switch-input:focus-visible {
   background: var(--point-soft);
 }
 
+/* The quiet and the toned text of a row fell to 4.3:1 on that fill, and to 3:1
+   where the wash of a finding or a colour is in it. */
+.history-row.selected {
+  --text-dim: color-mix(in srgb, var(--text-soft) 60%, var(--text));
+}
+
+.history-row.selected .status-pill-row.ok { color: color-mix(in srgb, var(--success) 40%, var(--text)); }
+.history-row.selected .status-pill-row.info { color: color-mix(in srgb, var(--info) 40%, var(--text)); }
+.history-row.selected .status-pill-row.warn { color: color-mix(in srgb, var(--warning) 40%, var(--text)); }
+.history-row.selected .status-pill-row.error { color: color-mix(in srgb, var(--danger) 40%, var(--text)); }
+
 .cell-host,
 .cell-narrow {
   white-space: nowrap;

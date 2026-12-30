@@ -6,7 +6,7 @@ const test = require("node:test");
 
 // Windows checkouts use CRLF; the rules below are matched line by line.
 const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-const rule = (selector) => css.match(new RegExp(`^${selector.replace(/[.()[\]]/g, "\\$&")} \\{([^}]*)\\}`, "m"))?.[1] ?? "";
+const rule = (selector) => css.match(new RegExp(`^${selector.replace(/[.*()[\]]/g, "\\$&")} \\{([^}]*)\\}`, "m"))?.[1] ?? "";
 
 // A bordered pill on every row was louder than the data, as it was for
 // Method and Status before them.
@@ -104,5 +104,42 @@ test("what colours code in the Paper theme can be read on the editor's backgroun
   assert.ok(Object.keys(colors).length > 25);
   const low = Object.entries(colors).map(([name, color]) => [name, contrast(rgba(color), rgba(paper["--panel-code"])).toFixed(2)])
     .filter(([, at]) => at < 4.5);
+  assert.deepEqual(low, []);
+});
+
+// Its fill can have the wash of a colour or a finding in it.
+test("the status and the quiet text of a marked row can be read on its fill in all themes", () => {
+  const defaults = themeProperties(css.match(/:root\s*\{([^}]+)\}/)[1]);
+  const themes = [["charcoal", defaults], ...[...css.matchAll(/body\[data-theme="([^"]+)"\]\s*\{([^}]+)\}/g)]
+    .map(match => [match[1], { ...defaults, ...themeProperties(match[2]) }])];
+  const washes = [...css.matchAll(/^\.history-row\.(finding-tone|tagged)-\w+ \{ --row-\w+: (#\w+); \}/gm)].map(([, kind, color]) => [kind, rgba(color)]);
+  assert.equal(washes.length, 12);
+  washes.push(["plain", [0, 0, 0]]);
+  const share = (selector) => Number(rule(selector).match(/color-mix\(in srgb, var\(--row-\w+\) (\d+)%, var\(--point-soft\)\)/)[1]) / 100;
+  const shares = { "finding-tone": share(".history-row.has-finding.selected > td"), tagged: share('.history-row[class*="tagged-"].selected > td'), plain: 0 };
+  const low = [];
+  for (const [name, theme] of themes) {
+    // `var(--a)`, or `color-mix(in srgb, var(--a) 60%, var(--b))`.
+    const color = (value) => {
+      const [, one, part = "100", other = one] = value.match(/^(?:color-mix\(in srgb, )?var\((--[\w-]+)\)(?: (\d+)%, var\((--[\w-]+)\)\))?$/);
+      const [a, b] = [rgba(theme[one]), rgba(theme[other])];
+      return a.map((channel, index) => channel * part / 100 + b[index] * (1 - part / 100));
+    };
+    const texts = {
+      quiet: themeProperties(rule(".history-row.selected"))["--text-dim"] || "var(--text-dim)",
+      ...Object.fromEntries([["ok", "success"], ["info", "info"], ["warn", "warning"], ["error", "danger"]].map(([tone, token]) =>
+        [tone, css.match(new RegExp(`\\.status-pill-row\\.${tone} \\{ color: ([^;]+);`))?.[1] || `var(--${token})`])),
+    };
+    const point = rgba(theme["--point-soft"]);
+    for (const [kind, wash] of washes) {
+      const part = shares[kind], alpha = part + (1 - part) * point[3];
+      const fill = [0, 1, 2].map(index => (part * wash[index] + (1 - part) * point[3] * point[index]) / alpha).concat(alpha);
+      const ground = composite(fill, rgba(theme["--panel-elevated"]));
+      for (const [text, value] of Object.entries(texts)) {
+        const at = contrast(color(value), ground);
+        if (at < 4.5) low.push(`${name} ${kind} ${text} ${at.toFixed(2)}`);
+      }
+    }
+  }
   assert.deepEqual(low, []);
 });
