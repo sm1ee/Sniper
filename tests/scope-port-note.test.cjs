@@ -61,6 +61,17 @@ test("the fields that take hosts carry the note, hidden", () => {
   assert.match(web("app.js"), /document\.addEventListener\("input", showPortNote\)/);
 });
 
+// Connect elsewhere keeps the host alone too, so a second entry for another port
+// of it never counted. The server beside it has a port of its own.
+test("the host of Connect elsewhere carries the note, and its server does not", () => {
+  const { connectElsewhereRow } = loadFunctions(["connectElsewhereRow"], { escapeHtml: (text) => text });
+  const row = connectElsewhereRow({ host: "app.example.com", server: "127.0.0.1:8443" });
+  const [label] = row.match(/<label>[^]*?<\/label>/);
+  assert.match(label, /<input value="app\.example\.com"[^]*<small data-port-note hidden>Every port of the host is covered\.<\/small>/);
+  assert.equal(row.split("<input").length, 3);
+  assert.doesNotMatch(label, /aria-label="Server"/);
+});
+
 // "All hosts" says what an empty field means, so an example beside it read as a host left out.
 test("each empty scope field says what empty means", () => {
   const html = web("index.html");

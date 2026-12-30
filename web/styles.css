@@ -11050,6 +11050,9 @@ button.utility-button.replay-tab-add {
 .connect-elsewhere-rows { display: grid; gap: 8px; }
 .connect-elsewhere-rows:empty { display: none; }
 .connect-elsewhere-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 24px 24px; align-items: center; gap: 8px; color: var(--text-dim); }
+/* The note of the host stands under the whole row. */
+.connect-elsewhere-row label { display: contents; }
+.connect-elsewhere-row small { grid-area: 2 / 1 / auto / -1; }
 .connect-elsewhere-row button { padding: 0; line-height: 24px; }
 .connect-elsewhere-row [data-elsewhere-up]:hover { color: var(--accent); }
 .connect-elsewhere-row:first-child [data-elsewhere-up] { visibility: hidden; }

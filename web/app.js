@@ -20291,7 +20291,8 @@ function fillProxySetting(input, saved) {
 // field of the form, so that the list is filled, compared and saved as any other.
 function connectElsewhereRow({ host = "", server = "" } = {}) {
   return `<div class="connect-elsewhere-row">
-    <input value="${escapeHtml(host)}" placeholder="app.example.com or *.example.com" aria-label="Host" autocomplete="off" spellcheck="false" />
+    <label><input value="${escapeHtml(host)}" placeholder="app.example.com or *.example.com" aria-label="Host" autocomplete="off" spellcheck="false" />
+      <small data-port-note hidden>Every port of the host is covered.</small></label>
     <span aria-hidden="true">→</span>
     <input value="${escapeHtml(server)}" placeholder="192.0.2.10 or staging.example.com:8443" aria-label="Server" autocomplete="off" spellcheck="false" />
     <button type="button" data-elsewhere-up title="Move up" aria-label="Move up">&uarr;</button>
@@ -24175,9 +24176,9 @@ function renderTargetScopeBlock() {
   els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
 }
 
-/** Scope and the Auto scan list keep a host alone, so the field says what an
- * entry with a port covers. A save puts the kept host in the field, which is no
- * input: the note stays beside it until the next edit. */
+/** Scope, Connect elsewhere and the Auto scan list keep a host alone, so the
+ * field says what an entry with a port covers. A save puts the kept host in the
+ * field, which is no input: the note stays beside it until the next edit. */
 function showPortNote({ target }) {
   const note = target.closest?.("label")?.querySelector("[data-port-note]");
   if (!note) return;
