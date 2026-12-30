@@ -10322,48 +10322,26 @@ button.utility-button.replay-tab-add {
   color: var(--text-dim);
 }
 
-.ws-message-highlight-shell {
-  position: relative;
+.cm-container.ws-message-editor {
+  display: flex;
+  height: auto;
   min-height: 144px;
   max-height: 500px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--panel-code);
-  overflow: hidden;
-}
-.ws-message-highlight-shell:focus-within {
-  border-color: var(--point-border);
-}
-.ws-message-editor-hidden {
-  display: none !important;
-}
-.ws-message-highlight {
-  min-height: 144px;
-  max-height: 500px;
-  overflow: auto;
-  margin: 0;
-  padding: 8px;
-  font-family: var(--mono);
-  font-size: var(--font-sm);
-  color: var(--text);
-  background: transparent;
-  white-space: pre-wrap;
-  word-break: break-word;
-  outline: none;
-  cursor: text;
   resize: vertical;
 }
-.ws-message-highlight:empty::before {
-  content: attr(data-placeholder);
-  color: var(--text-dim);
-  pointer-events: none;
+.ws-message-editor:focus-within {
+  border-color: var(--point-border);
 }
-.ws-message-highlight .json-key { color: var(--token-info-color); }
-.ws-message-highlight .json-string { color: var(--token-string-color); }
-.ws-message-highlight .json-number { color: var(--info); }
-.ws-message-highlight .json-bool { color: var(--warning); }
-.ws-message-highlight .json-null { color: var(--warning); }
-.ws-message-highlight .json-punct { color: var(--text-dim); }
+.ws-message-editor .cm-editor {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: auto;
+  /* Leaves the corner to the grip of the box around it. */
+  clip-path: polygon(0 0, 100% 0, 100% calc(100% - 15px), calc(100% - 15px) calc(100% - 15px), calc(100% - 15px) 100%, 0 100%);
+}
 
 .ws-editor-actions {
   display: flex;

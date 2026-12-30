@@ -1292,11 +1292,8 @@
                 </div>
               </div>
               <div class="ws-editor-section">
-                <label id="wsMessageLabel" class="ws-editor-label">Message</label>
-                <div class="ws-message-highlight-shell">
-                  <textarea id="wsMessageEditor" class="ws-message-editor-hidden" rows="6" spellcheck="false"></textarea>
-                  <pre id="wsMessageHighlight" class="ws-message-highlight" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-labelledby="wsMessageLabel" spellcheck="false" data-placeholder="Type a message…" data-goes-on></pre>
-                </div>
+                <div class="ws-editor-label">Message</div>
+                <div id="wsMessageCM" class="cm-container ws-message-editor" data-editor-label="Message" data-goes-on></div>
                 <div class="ws-editor-actions">
                   <button class="primary-action ws-send-button" id="wsSendButton" type="button" disabled>Send</button>
                   <select id="wsMessageType" class="compact-field-inline ws-type-field" aria-label="WebSocket message type">

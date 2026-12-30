@@ -121,7 +121,7 @@ test("an act that leads to a screen takes the focus along once, and a press of a
 });
 
 test("what a screen is for is marked, one time where a screen has one", () => {
-  for (const id of ["trafficRegion", "interceptQueueShell", "replayRequestCM", "wsMessageHighlight",
+  for (const id of ["trafficRegion", "interceptQueueShell", "replayRequestCM", "wsMessageCM",
     "input-value", "fuzzerRequestCM", "serviceMapViewport", "eventLogList"]) {
     assert.match(page, new RegExp(`<[^>]*id="${id}"[^>]*\\sdata-goes-on>`), id);
   }

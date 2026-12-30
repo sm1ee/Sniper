@@ -96,35 +96,15 @@ test("frame details stand only with a selected frame", () => {
   assert.deepEqual([f.els.wsFrameDetail.hidden, f.els.wsReplayFrameResizer.hidden, f.els.wsFrameDetailTitle.textContent], [false, false, "Frame #3"]);
 });
 
-// WebKit keeps a break of its own behind an empty last line: "<br>" once all is
-// deleted, "hello\n\n" after Enter behind hello.
-test("a message is what was typed, without the break that the editor keeps on an empty last line", () => {
-  const tab = { type: "websocket", wsMessageType: "text", wsEditorText: "" };
-  const editor = { textContent: "", get innerText() { return this.textContent; } };
-  const context = loadFunctions(["syncActiveWsReplayDraftFromDom", "wsMessageText", "setWsMessageHighlightText", "applyWsMessageJsonHighlight"], {
-    els: { wsMessageHighlight: editor }, renderedWsReplayTab: tab, getActiveReplayTab: () => tab, normalizeWsMessageType: (type) => type, scheduleWorkspaceStateSave() {},
-  });
-  const typed = (shown) => { editor.textContent = shown; context.syncActiveWsReplayDraftFromDom(); return tab.wsEditorText; };
-  assert.equal(typed("hello\n\n"), "hello\n");
-  assert.equal(typed("two\nlines"), "two\nlines");
-  assert.equal(typed("\n"), "");
-  // A message that is opened shows its last break too, and keeps it.
-  for (const message of ["", "\n", "one\n", "one\n\n", "a\r\n"]) {
-    context.setWsMessageHighlightText(message);
-    assert.equal(typed(editor.innerText), message, JSON.stringify(message));
-    assert.equal(typed(`x${editor.innerText}`), `x${message}`);
-  }
-});
-
 // Opening a session draws none of Replay. The fields still have the WebSocket of
 // the session that was left, and the tab that is active now is another one.
 test("a WebSocket tab that was not drawn yet takes nothing from the fields", () => {
   const tab = { type: "websocket", wsScheme: "wss", wsHost: "new.example.com", wsPort: "443", wsPath: "/new", wsMessageType: "text", wsEditorText: "new" };
   const before = { ...tab };
-  const context = loadFunctions(["syncActiveWsReplayDraftFromDom", "wsMessageText"], {
+  const context = loadFunctions(["syncActiveWsReplayDraftFromDom", "setWsMessageType"], {
     els: {
       wsSchemeSelect: { value: "ws" }, wsHostInput: { value: "old.example.com" }, wsPortInput: { value: "80" }, wsPathInput: { value: "/old" },
-      wsHandshakeHeaders: { value: "Host: old.example.com" }, wsMessageHighlight: { textContent: "old", innerText: "old" },
+      wsHandshakeHeaders: { value: "Host: old.example.com" }, wsMessageType: { value: "binary" },
     },
     renderedWsReplayTab: { type: "websocket", wsHost: "old.example.com" }, getActiveReplayTab: () => tab,
     validateWsReplayTargetInput: () => ({ valid: true }), setWsReplayTargetInputValidity() {}, refreshWsHandshakeHeadersForTarget() {},
@@ -136,15 +116,15 @@ test("a WebSocket tab that was not drawn yet takes nothing from the fields", () 
 });
 
 test("a message goes out when its tab is closed right after Send", async () => {
-  const tab = { id: "a", type: "websocket", wsStatus: "connected", wsLifecycleToken: 0, wsSessionId: "s" };
+  const tab = { id: "a", type: "websocket", wsStatus: "connected", wsLifecycleToken: 0, wsSessionId: "s", wsMessageType: "text", wsEditorText: "bye" };
   const calls = [];
   const state = { replayTabs: [tab], activeReplayTabId: "a", replayTabSequence: 1 };
   let saved;
   const save = new Promise((resolve) => { saved = resolve; });
   const context = loadFunctions(["wsSend", "sendWsMessage", "isWsReplayTabAlive", "closeRepeaterTab", "replayTabById", "getActiveReplayTab"], {
-    state, els: { wsMessageEditor: { value: "bye" }, wsMessageType: { value: "text" } }, workspaceStateGeneration: 0,
+    state, els: {}, workspaceStateGeneration: 0,
     workspacePendingReplayCloses: new Map(), _replaySendControllers: new Map(),
-    currentSessionId: () => "s", expectedActiveSessionIdForWrite: (id) => id, normalizeWsMessageType: (type) => type, wsReplayBodyForSend: (body) => body,
+    currentSessionId: () => "s", expectedActiveSessionIdForWrite: (id) => id, wsReplayBodyForSend: (body) => body,
     scheduleWorkspaceStateSave() {}, flushWorkspaceStateForReplayAction: () => save, flushWorkspaceState: async () => {},
     preserveActiveHttpReplayDraftBeforeNavigation: () => true, shownReplayTabs: () => state.replayTabs, keepClosedReplayTab() {}, renderReplay() {}, renderReplayTabs() {},
     refreshWsReplayFramesOnce: async () => {}, showToast: (text) => calls.push(text),

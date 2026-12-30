@@ -1188,10 +1188,10 @@ for (const id of `
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
   contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
-  wsPathInput wsConnectButton wsConnectMenuButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
+  wsPathInput wsConnectButton wsConnectMenuButton wsStatusBar wsStatusIndicator wsStatusText wsMessageCM
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
   wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
-  wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
+  wsHandshakeSearchInput wsHandshakeSearchMeta findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
 `.trim().split(/\s+/)) {
   els[id] = document.getElementById(id);
@@ -1324,7 +1324,6 @@ const LAYOUT_TEXTAREA_IDS = [
   "proxyChainBypassHosts",
   "fuzzerPayloadsEditor",
   "targetScopeEditor",
-  "wsMessageEditor",
   "wsHandshakeHeaders",
 ];
 
@@ -6073,20 +6072,10 @@ function syncActiveWsReplayDraftFromDom() {
       changed = true;
     }
   }
+  // The editor hands over each edit of the message itself (`keepWsMessage`).
   const nextMessageType = normalizeWsMessageType(els.wsMessageType?.value || tab.wsMessageType);
-  const nextEditorText = els.wsMessageHighlight
-    ? wsMessageText()
-    : (els.wsMessageEditor?.value ?? null);
-  if (
-    tab.wsMessageType !== nextMessageType
-    || (typeof nextEditorText === "string" && tab.wsEditorText !== nextEditorText)
-  ) {
-    tab.wsMessageType = nextMessageType;
-    if (typeof nextEditorText === "string") {
-      tab.wsEditorText = nextEditorText;
-    }
-    tab.wsEditorBodyEncoded = false;
-    scheduleWorkspaceStateSave();
+  if (tab.wsMessageType !== nextMessageType) {
+    setWsMessageType(tab, nextMessageType);
     changed = true;
   }
   return changed;
@@ -36487,75 +36476,6 @@ function updateWsHandshakeSearch() {
   }
 }
 
-// The message in the editor. A last line that is empty has a break of the
-// editor's own behind it, or the caret could not stand there, and so has an
-// editor that was emptied. That break is no part of the message.
-function wsMessageText() {
-  return els.wsMessageHighlight.innerText.replace(/\n$/, "");
-}
-
-function setWsMessageHighlightText(text) {
-  if (!els.wsMessageHighlight) return;
-  els.wsMessageHighlight.textContent = text.endsWith("\n") ? `${text}\n` : text;
-  applyWsMessageJsonHighlight();
-}
-
-function applyWsMessageJsonHighlight() {
-  if (!els.wsMessageHighlight) return;
-  const text = els.wsMessageHighlight.innerText || "";
-  // Only apply JSON highlighting if it looks like JSON
-  const trimmed = text.trim();
-  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    const savedCaret = saveContentEditableCaret(els.wsMessageHighlight);
-
-    els.wsMessageHighlight.innerHTML = highlightJson(text);
-
-    if (document.activeElement === els.wsMessageHighlight) {
-      restoreContentEditableCaret(els.wsMessageHighlight, savedCaret);
-    }
-  }
-}
-
-function highlightJson(text) {
-  const source = String(text ?? "");
-  const tokenPattern = /("(?:[^"\\]|\\.)*")\s*:|("(?:[^"\\]|\\.)*")|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b|(true|false)\b|(null)\b|([{}[\]:,])/g;
-  let cursor = 0;
-  let html = "";
-  let match;
-
-  while ((match = tokenPattern.exec(source)) !== null) {
-    html += escapeHtml(source.slice(cursor, match.index));
-    const [token, key, str, num, bool, nul, punct] = match;
-    if (key) html += `<span class="json-key">${escapeHtml(key)}</span>${escapeHtml(token.slice(key.length))}`;
-    else if (str) html += `<span class="json-string">${escapeHtml(str)}</span>`;
-    else if (num) html += `<span class="json-number">${escapeHtml(num)}</span>`;
-    else if (bool) html += `<span class="json-bool">${escapeHtml(bool)}</span>`;
-    else if (nul) html += `<span class="json-null">${escapeHtml(nul)}</span>`;
-    else if (punct) html += `<span class="json-punct">${escapeHtml(punct)}</span>`;
-    else html += escapeHtml(token);
-    cursor = tokenPattern.lastIndex;
-  }
-
-  html += escapeHtml(source.slice(cursor));
-  return html;
-}
-
-let wsMessageHighlightTimer = null;
-let wsMessageHighlightPendingText = null;
-let wsMessageHighlightComposing = false;
-
-function scheduleWsMessageJsonHighlight(text) {
-  if (wsMessageHighlightComposing) return;
-  wsMessageHighlightPendingText = text;
-  if (wsMessageHighlightTimer) return;
-  wsMessageHighlightTimer = window.setTimeout(() => {
-    wsMessageHighlightTimer = null;
-    if (els.wsMessageHighlight && wsMessageText() === wsMessageHighlightPendingText) {
-      applyWsMessageJsonHighlight();
-    }
-  }, 120);
-}
-
 function renderHeaderList(headers) {
   if (!headers.length) {
     return "<p class=\"empty-copy\">No headers</p>";
@@ -37643,6 +37563,62 @@ function refreshWsHandshakeHeadersForTarget(tab) {
   tab.wsHandshakeText = "";
 }
 
+// A message that is no text is on screen as its bytes, one character for each, as
+// Replay and Intercept show such a body, and is kept as their Base64.
+function wsMessageShown({ wsEditorText, wsMessageType, wsEditorBodyEncoded }) {
+  const text = wsEditorText || "";
+  return wsMessageType === "text" ? text
+    : binaryBodyText(wsReplayBodyForSend(text, wsMessageType, wsEditorBodyEncoded)) ?? text;
+}
+
+function renderWsMessage(tab) {
+  const owner = tab.wsMessageOwner ||= {}, view = getCMView("wsMessage");
+  // A letter typed among bytes goes as UTF-8 and stays a letter until the tab is opened again.
+  if (view?._owner === owner && tab.wsMessageType !== "text" && tab.wsEditorBodyEncoded
+    && binaryBodyBase64(view.getText()) === tab.wsEditorText) return;
+  updateCodePaneCM("wsMessage", els.wsMessageCM, wsMessageShown(tab), {
+    mode: "message", readOnly: false, owner, placeholder: "Type a message…", onChange: keepWsMessage,
+  });
+}
+
+function keepWsMessage(shown) {
+  const tab = getActiveReplayTab();
+  if (!tab || tab !== renderedWsReplayTab) return;
+  tab.wsEditorBodyEncoded = tab.wsMessageType !== "text";
+  tab.wsEditorText = tab.wsEditorBodyEncoded ? binaryBodyBase64(shown) : shown;
+  scheduleWorkspaceStateSave();
+}
+
+/** Puts a message into the editor; `encoded` says that `text` is Base64 of its bytes. */
+function openWsMessage(tab, text, type, encoded) {
+  // Undo would bring a text back that is then read as bytes, or bytes as a text.
+  if ((tab.wsMessageType === "text") !== (type === "text")) tab.wsMessageOwner = null;
+  Object.assign(tab, { wsEditorText: text, wsMessageType: type, wsEditorBodyEncoded: encoded, wsTextOfBytes: false });
+  if (els.wsMessageType) els.wsMessageType.value = type;
+  renderWsMessage(tab);
+  scheduleWorkspaceStateSave();
+}
+
+/** The message stays the same bytes as another type, but for those that no text can have. */
+function setWsMessageType(tab, type) {
+  if (type === tab.wsMessageType) return;
+  const shown = wsMessageShown(tab);
+  if (type !== "text") {
+    const isText = tab.wsMessageType === "text" && !tab.wsTextOfBytes;
+    openWsMessage(tab, isText ? btoa(Array.from(new TextEncoder().encode(shown), (byte) => String.fromCharCode(byte)).join(""))
+      : binaryBodyBase64(shown), type, true);
+    return;
+  }
+  try {
+    const bytes = base64ToBytes(binaryBodyBase64(shown));
+    openWsMessage(tab, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes), type, false);
+  } catch (_error) {
+    // Each byte is a letter of the text then, and a byte again as another type.
+    openWsMessage(tab, shown, type, false);
+    tab.wsTextOfBytes = true;
+  }
+}
+
 function wsSend() {
   const sending = sendWsMessage();
   state._wsSending = Promise.allSettled([state._wsSending, sending]);
@@ -37653,13 +37629,11 @@ async function sendWsMessage() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket" || tab.wsStatus !== "connected") return;
 
-  const body = els.wsMessageEditor.value;
   const lifecycleToken = tab.wsLifecycleToken;
   const sendingSessionId = tab.wsSessionId || currentSessionId();
 
-  tab.wsMessageType = normalizeWsMessageType(els.wsMessageType.value);
   const binary = tab.wsMessageType !== "text";
-  const sendBody = wsReplayBodyForSend(body, tab.wsMessageType, tab.wsEditorBodyEncoded);
+  const sendBody = wsReplayBodyForSend(tab.wsEditorText || "", tab.wsMessageType, tab.wsEditorBodyEncoded);
   scheduleWorkspaceStateSave();
 
   try {
@@ -38117,8 +38091,7 @@ function renderWsReplay() {
   if (els.wsMessageType) {
     els.wsMessageType.value = normalizeWsMessageType(tab.wsMessageType);
   }
-  els.wsMessageEditor.value = tab.wsEditorText || "";
-  setWsMessageHighlightText(tab.wsEditorText || "");
+  renderWsMessage(tab);
 
   renderWsStatus();
   renderWsSetupQueue();
@@ -38222,16 +38195,7 @@ function renderWsSetupQueue() {
       const idx = parseInt(row.dataset.idx);
       const item = setupQueue[idx];
       if (item) {
-        const kind = normalizeWsMessageType(item.kind);
-        els.wsMessageEditor.value = item.body;
-        if (els.wsMessageType) {
-          els.wsMessageType.value = kind;
-        }
-        tab.wsMessageType = kind;
-        tab.wsEditorText = item.body;
-        tab.wsEditorBodyEncoded = !!item.bodyEncoded;
-        setWsMessageHighlightText(item.body);
-        scheduleWorkspaceStateSave();
+        openWsMessage(tab, item.body, normalizeWsMessageType(item.kind), !!item.bodyEncoded);
       }
     });
   });
@@ -38474,17 +38438,8 @@ function renderWsFrameList() {
         return;
       }
       const messageType = wsReplayMessageTypeForFrame(frame);
-      const editorText = wsReplayEditorTextForFrame(frame);
-      const editorBodyEncoded = messageType !== "text" && frame.body_encoding === "base64";
-      if (els.wsMessageType) {
-        els.wsMessageType.value = messageType;
-      }
-      els.wsMessageEditor.value = editorText;
-      tab.wsMessageType = messageType;
-      tab.wsEditorText = editorText;
-      tab.wsEditorBodyEncoded = editorBodyEncoded;
-      setWsMessageHighlightText(editorText);
-      scheduleWorkspaceStateSave();
+      openWsMessage(tab, wsReplayEditorTextForFrame(frame), messageType,
+        messageType !== "text" && frame.body_encoding === "base64");
     }
   };
 
@@ -38701,33 +38656,11 @@ function bindWsReplayEvents() {
   els.wsMessageType?.addEventListener("change", () => {
     const tab = getActiveReplayTab();
     if (tab && tab.type === "websocket") {
-      tab.wsMessageType = normalizeWsMessageType(els.wsMessageType.value);
-      tab.wsEditorBodyEncoded = false;
-      scheduleWorkspaceStateSave();
+      setWsMessageType(tab, normalizeWsMessageType(els.wsMessageType.value));
     }
   });
-  // WS Message highlight editor: input → sync to hidden textarea + JSON highlight
-  els.wsMessageHighlight.addEventListener("compositionstart", () => {
-    wsMessageHighlightComposing = true;
-  });
-  els.wsMessageHighlight.addEventListener("compositionend", () => {
-    wsMessageHighlightComposing = false;
-    scheduleWsMessageJsonHighlight(wsMessageText());
-  });
-  els.wsMessageHighlight.addEventListener("input", () => {
-    const plainText = wsMessageText();
-    els.wsMessageEditor.value = plainText;
-	    const tab = getActiveReplayTab();
-    if (tab && tab.type === "websocket") {
-      tab.wsEditorText = plainText;
-      tab.wsEditorBodyEncoded = false;
-      scheduleWorkspaceStateSave();
-    }
-    scheduleWsMessageJsonHighlight(plainText);
-  });
-
   // Cmd+Enter to send in WS editor
-  els.wsMessageHighlight.addEventListener("keydown", (e) => {
+  els.wsMessageCM.addEventListener("keydown", (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       wsSend().catch(handleWsReplayActionError);
@@ -42317,8 +42250,8 @@ function buildHttpDecorations(view, known = {}) {
         if (!lines.has(number)) lines.set(number, {});
         tokens = longBodyLineTokens(text, Math.max(from - line.from, 0), Math.min(to - line.from, text.length), bodyMode, lines.get(number));
       } else {
-        tokens = extractTokenRanges(number === 1 ? highlightStartLine(text, target)
-          : number < blank ? highlightHeaderLine(text) : highlightBodyLine(text, bodyMode), text);
+        tokens = extractTokenRanges(number > blank ? highlightBodyLine(text, bodyMode)
+          : number === 1 ? highlightStartLine(text, target) : highlightHeaderLine(text), text);
       }
       for (const token of tokens) {
         // Two parts of one long line can share a token.
@@ -42331,16 +42264,19 @@ function buildHttpDecorations(view, known = {}) {
   return CM.Decoration.set(builder);
 }
 
-const httpDecoPlugin = CM.ViewPlugin.fromClass(
+const messageDecoPlugin = (headOf) => CM.ViewPlugin.fromClass(
   class {
     constructor(view) { this.update({ view, docChanged: true }); }
     update({ view, docChanged, viewportChanged }) {
-      if (docChanged) this.known = {};
+      if (docChanged) this.known = { head: headOf(view.state.doc) };
       if (docChanged || viewportChanged) this.decorations = buildHttpDecorations(view, this.known);
     }
   },
   { decorations: (v) => v.decorations },
 );
+const httpDecoPlugin = messageDecoPlugin(httpMessageHead);
+// A message of a WebSocket is all body, and nothing says what it is.
+const bareMessageDecoPlugin = messageDecoPlugin(() => ({ blank: 0, bodyMode: "plain", lines: new Map() }));
 
 /** Colours a file of code. What a line begins in, such as a comment, the lines before it say. */
 function sourceDecoPlugin(name) {
@@ -42969,6 +42905,7 @@ function createBaseExtensions(options = {}) {
     exts.push(CM.placeholder(options.placeholder));
   }
   if (options.httpHighlight) exts.push(httpDecoPlugin, encodedPreviewPlugin);
+  if (options.messageHighlight) exts.push(bareMessageDecoPlugin, encodedPreviewPlugin);
   if (options.sourceName) exts.push(sourceDecoPlugin(options.sourceName), encodedPreviewPlugin);
   if (options.hexHighlight) {
     exts.push(hexDecoPlugin);
@@ -43361,7 +43298,7 @@ function initCMSearchNavigation(metaElement, cmKey) {
 }
 
 function updateCodePaneCM(key, container, text, options = {}) {
-  const mode = options.mode || "http"; // "http" | "hex" | "diff"
+  const mode = options.mode || "http"; // "http" | "message" | "hex" | "diff"
   const editable = options.readOnly === false;
   let restoreFocus = false;
   let suspendedEditableState = null;
@@ -43401,6 +43338,7 @@ function updateCodePaneCM(key, container, text, options = {}) {
     if (mode === "http") cmOpts.httpHighlight = true;
     else if (mode === "hex") cmOpts.hexHighlight = true;
     else if (mode === "diff") cmOpts.diffHighlight = true;
+    else if (mode === "message") cmOpts.messageHighlight = true;
     else if (mode === "source") cmOpts.sourceName = options.owner;
     if (options.placeholder) cmOpts.placeholder = options.placeholder;
     if (options.payloadHighlight) cmOpts.payloadHighlight = true;

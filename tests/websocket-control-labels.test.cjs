@@ -75,56 +75,10 @@ test("the named selectors retain their existing option order and implicit defaul
   }
 });
 
-test("the editable message is named by its existing visible Message caption", () => {
-  const editor = elementById("wsMessageHighlight");
-  assert.equal(editor.attrs["aria-labelledby"], "wsMessageLabel");
-  const label = elementById(editor.attrs["aria-labelledby"]);
-  assert.equal(label.tag, "label");
-  assert.deepEqual(label.attrs, { id: "wsMessageLabel", class: "ws-editor-label" });
-  assert.equal(label.content.trim(), "Message");
-  assert.equal(editor.attrs["aria-label"], undefined);
-  const rule = css.match(/\.ws-editor-label\s*\{([^}]+)\}/);
-  assert.ok(rule, "The existing caption styles remain present");
-  assert.doesNotMatch(rule[1], /(?:display:\s*none|visibility:\s*hidden)/);
-});
-
-test("textbox semantics belong to the existing plaintext-only multiline editor", () => {
-  const editor = elementById("wsMessageHighlight");
-  assert.equal(editor.tag, "pre");
-  assert.deepEqual(editor.attrs, {
-    id: "wsMessageHighlight",
-    class: "ws-message-highlight",
-    contenteditable: "plaintext-only",
-    role: "textbox",
-    "aria-multiline": "true",
-    "aria-labelledby": "wsMessageLabel",
-    spellcheck: "false",
-    "data-placeholder": "Type a message…",
-    "data-goes-on": "",
-  });
-  assert.equal(editor.content, "");
-});
-
-test("the hidden backing textarea remains separate from the named editable region", () => {
-  const proxy = elementById("wsMessageEditor");
-  assert.equal(proxy.tag, "textarea");
-  assert.deepEqual(proxy.attrs, {
-    id: "wsMessageEditor", class: "ws-message-editor-hidden", rows: "6", spellcheck: "false",
-  });
-  const rule = css.match(/\.ws-message-editor-hidden\s*\{([^}]+)\}/);
-  assert.ok(rule, "The backing textarea retains its hidden styles");
-  assert.match(rule[1], /display:\s*none\s*!important;/);
-});
-
-test("the new label reference resolves uniquely without dangling or duplicate IDs", () => {
-  const editor = elementById("wsMessageHighlight");
-  const references = (editor.attrs["aria-labelledby"] || "").trim().split(/\s+/).filter(Boolean);
-  assert.deepEqual(references, ["wsMessageLabel"]);
-  for (const id of [...references, "wsMessageHighlight", "wsMessageEditor", "wsSchemeSelect", "wsMessageType"]) {
-    const occurrences = [...html.matchAll(new RegExp(`\\bid="${id}"`, "g"))];
-    assert.equal(occurrences.length, 1, `${id} must identify exactly one element`);
-    elementById(id);
-  }
+test("the message has its caption as its name, and the editor of the other requests", () => {
+  assert.match(html, /<div class="ws-editor-label">Message<\/div>/);
+  assert.deepEqual(elementById("wsMessageCM"), { tag: "div", content: "",
+    attrs: { id: "wsMessageCM", class: "cm-container ws-message-editor", "data-editor-label": "Message", "data-goes-on": "" } });
 });
 
 
