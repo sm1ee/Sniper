@@ -867,6 +867,7 @@ const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
 const INTERNAL_IP: &str = "Internal IP address detected in response";
 const EMAIL_ADDRESS: &str = "Email address in response";
 const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
+const TOKEN_PATTERN: &str = "Secret/Token pattern detected in response";
 /// Its evidence has the password, so each is a finding of its own.
 const PASSWORD: &str = "Password detected in response";
 /// Findings of a password whose evidence is the name before it alone. Its digest
@@ -14267,6 +14268,76 @@ mod tests {
         record.path = "/assets/app.js.map".into();
         let found = scan_transaction(&record, &ScannerConfig::default());
         assert!(found.iter().any(|it| it.title == PASSWORD));
+    }
+
+    // The rules that go by the name of a secret, or by the form of a key, read the
+    // map as any text too.
+    #[test]
+    fn a_secret_in_a_source_map_is_listed_once() {
+        let stripe = concat!("sk", "_live_4eC39HqLyjWDarjtT1zdp7dc");
+        let key = "Stripe Secret Key detected in response";
+        let map = credentials::IN_A_MAP;
+        for (code, titles) in [
+            (
+                "const cfg = { clientSecret: 'Zk3vQ9pLx7Rt2WmN8sYb' };".to_string(),
+                vec![map],
+            ),
+            (
+                "const access_token = \"Zk3vQ9pL+x7Rt2WmN8sYb.a1\";".to_string(),
+                vec![map],
+            ),
+            (
+                "const cfg = { \"jwtSecret\": \"Zk3vQ9pLx7Rt2WmN8sYb\" };".to_string(),
+                vec![map],
+            ),
+            (
+                "const c = {\n  apiKey: 'Zk3vQ9pLx7Rt2WmN8sYb',\n};".to_string(),
+                vec![map],
+            ),
+            // What says whose key it is says more.
+            (
+                format!("const cfg = {{ setupToken: '{stripe}' }};"),
+                vec![key],
+            ),
+            (
+                format!(
+                    "const c = {{ secretKey: '{stripe}', jwtSecret: 'Zk3vQ9pLx7Rt2WmN8sYb' }};"
+                ),
+                vec![key, map],
+            ),
+        ] {
+            let map = serde_json::json!({
+                "version": 3, "sources": ["webpack:///src/config.js"],
+                "sourcesContent": [code], "names": [], "mappings": "AAAA",
+            });
+            let kind = ("content-type", "application/json");
+            let mut record = make_record(vec![], vec![kind], &map.to_string(), 200);
+            record.path = "/assets/app.js.map".into();
+            let mut found = scan_transaction(&record, &ScannerConfig::default());
+            found.retain(|it| it.category == "disclosure");
+            let its: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(its, titles, "{code}");
+            let of_the_map = found.iter().find(|it| it.title == credentials::IN_A_MAP);
+            assert!(
+                of_the_map.is_none_or(|it| !it.detail.contains("It has ")),
+                "{code}"
+            );
+        }
+        // Another one of a library, with the same name.
+        let map = serde_json::json!({
+            "version": 3, "sources": ["webpack:///node_modules/a/i.js", "webpack:///src/a.js"],
+            "sourcesContent": [
+                "const a = { jwtSecret: 'Nq72kLm0xZNq72kLm0xZ' };",
+                "const a = { jwtSecret: 'Zk3vQ9pLx7Rt2WmN8sYb' };",
+            ],
+            "names": [], "mappings": "AAAA",
+        });
+        let kind = ("content-type", "application/json");
+        let mut record = make_record(vec![], vec![kind], &map.to_string(), 200);
+        record.path = "/assets/app.js.map".into();
+        let mut found = scan_transaction(&record, &ScannerConfig::default());
+        found.retain(|it| it.category == "disclosure");
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     // It has the code of libraries, with their authors and their error texts.

@@ -1711,7 +1711,8 @@ fn says_what_it_is(value: &str) -> bool {
 }
 
 /// What the names in a source map tell, and the script without them does not. It
-/// takes the place of what the rule for a password beside its name found there.
+/// takes the place of what the rules that go by a name found there. A key that a
+/// rule knows by its form is left to that one, which says whose it is.
 pub(super) fn in_a_source_map(
     record: &TransactionRecord,
     files: &[crate::source_maps::File],
@@ -1722,7 +1723,17 @@ pub(super) fn in_a_source_map(
         Regex::new(r"(?i)public|publishable|csrf|xsrf|captcha|maps|firebase|storage|cookie|header|anon|mock|fake|dummy|test|example")
             .expect("valid")
     });
-    let (mut says, mut found) = (Vec::new(), Vec::new());
+    const BY_NAME: [&str; 4] = [
+        super::PASSWORD,
+        super::API_KEY_PATTERN,
+        super::TOKEN_PATTERN,
+        SETTING,
+    ];
+    let of_the_form: Vec<_> = (findings.iter())
+        .filter(|it| it.category == "disclosure" && !BY_NAME.contains(&&*it.title))
+        .map(|it| it.evidence.clone())
+        .collect();
+    let (mut says, mut found, mut known) = (Vec::new(), Vec::new(), Vec::new());
     for file in files {
         let text = file.text.as_deref().unwrap_or("");
         if OPEN.is_match(&file.name) || file.name.contains(".stories.") {
@@ -1749,20 +1760,37 @@ pub(super) fn in_a_source_map(
             if !counts || OPEN.is_match(name) || value.as_str().contains("${") {
                 continue;
             }
+            let one = (upto_value, value.as_str().to_string());
+            if of_the_form.iter().any(|it| it.contains(&one.1)) {
+                known.push(one);
+                continue;
+            }
             says.push(format!("{} gives {name} a value in the code.", file.name));
-            found.push((upto_value, value.as_str().to_string()));
+            found.push(one);
         }
     }
     says.truncate(MOST);
     let detail = "The name says that it is a secret, and whoever loads the map has it.";
     let mut severity = Severity::Medium;
+    // The evidence can end within the value: that of a setting has four of its bytes.
+    let shows = |evidence: &str, (name, value): &(&str, String)| {
+        let name = name.split(|it| !is_of_a_name(it)).next().unwrap_or(name);
+        value.get(..4).is_some_and(|start| {
+            evidence.match_indices(start).any(|(at, _)| {
+                let its = evidence[at..].trim_end_matches(['"', '\'', '`', '\\']);
+                its.starts_with(&**value) || value.starts_with(its) && evidence.starts_with(name)
+            })
+        })
+    };
     findings.retain(|it| {
-        let is_here = it.title == super::PASSWORD
-            && found.iter().any(|(_, value)| it.evidence.contains(value));
-        if is_here && it.severity == Severity::High {
-            severity = Severity::High;
+        if !BY_NAME.contains(&&*it.title) {
+            return true;
         }
-        !is_here
+        let is_here = found.iter().any(|one| shows(&it.evidence, one));
+        if is_here {
+            severity = severity.clone().max(it.severity.clone());
+        }
+        !is_here && !known.iter().any(|one| shows(&it.evidence, one))
     });
     of_passwords(
         record,
