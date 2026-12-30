@@ -767,7 +767,10 @@
       openForm(shownListeners[next].id);
       el("tcpListenerShell").focus?.();
     });
-    el("tcpOpenSettings").addEventListener("click", openSettings);
+    el("tcpOpenSettings").addEventListener("click", () => {
+      openSettings();
+      if (status && !editing && !listeners().length) openForm("new");
+    });
     el("tcpLiveOnly")?.addEventListener("click", () => {
       liveOnly = !liveOnly;
       el("tcpLiveOnly").classList.toggle("active", liveOnly);

@@ -528,6 +528,23 @@ test("the toolbar names one listener, counts several, or says off", async () => 
   await pollStatus(f, {...status, listeners:[listener("l1", 9000, {enabled:false, running:false})]});
   assert.equal(f.get("tcpOpenSettings").textContent, "Listener off");
 });
+// It led to the list of listeners, where Add had to be pressed once more.
+test("Add listener over an empty TCP list opens the form for one", async () => {
+  const f = fixture(), press = () => f.get("tcpOpenSettings").listeners.click();
+  press();
+  assert.equal(f.focusCalls.length, 0, "nothing is known of the listeners yet");
+  await pollStatus(f, status);
+  press();
+  assert.equal(f.get("tcpListenerForm").hidden, false);
+  assert.equal(f.document.activeElement, f.get("tcpTargetHost"));
+  f.get("tcpTargetHost").value = "example.com";
+  press();
+  assert.equal(f.get("tcpTargetHost").value, "example.com", "what is typed stays");
+  const other = fixture();
+  await pollStatus(other, {...status, listeners:[listener("l1", 9000, {enabled:false, running:false})]});
+  other.get("tcpOpenSettings").listeners.click();
+  assert.equal(other.get("tcpListenerForm").hidden, true, "one that is off is what it is about");
+});
 test("history names each connection's listener port", async () => {
   const f = fixture();
   await pollStatus(f, status, [{id:"new", local_port:9001, target:"example.com:1", status:"closed"}, {id:"old", target:"example.com:1", status:"closed"}]);
