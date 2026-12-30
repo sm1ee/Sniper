@@ -498,21 +498,40 @@ fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
 /// message with such a name is what its sender wrote. In doubt the listener
 /// asks, so the two count in a text too.
 fn may_ask_who_sent_it(body: &str, texts: &[Range<usize>], event: Option<&str>) -> Option<bool> {
-    let event = event.map_or("event".into(), regex::escape);
+    let event = event.unwrap_or("event");
+    let name = regex::escape(event);
     let used = Regex::new(&format!(
-        r"(?:^|[^\w$.]|\.\.\.)(?:(?P<all>arguments)|(?:window\.)?(?P<event>{event}))(?:\s*\??\.\s*(?P<field>[A-Za-z_$][\w$]*)|\s*(?P<parameter>=>)|[^\w$]|$)"
+        r"(?:^|[^\w$.]|\.\.\.)(?:(?P<all>arguments)|(?:window\.)?(?P<event>{name}))(?:\s*\??\.\s*(?P<field>[A-Za-z_$][\w$]*)|\s*(?P<parameter>=>)|[^\w$]|$)"
     ))
     .ok()?;
-    let is_code = |used: &Captures| {
+    let is_handed_on = |used: &Captures| {
         let at = used.name("all").or(used.name("event"));
-        at.is_some_and(|at| !texts.iter().any(|text| text.contains(&at.start())))
+        at.is_some_and(|at| {
+            !texts.iter().any(|text| text.contains(&at.start()))
+                && !is_only_looked_at(body, at.range(), event)
+        })
     };
     let mut uses = used.captures_iter(body);
     Some(uses.any(|used| match used.name("field") {
         // `.originalEvent` is the event once more.
         Some(field) => field.as_str().starts_with("origin") || field.as_str() == "source",
-        None => used.name("parameter").is_none() && is_code(&used),
+        None => used.name("parameter").is_none() && is_handed_on(&used),
     }))
+}
+
+/// Whether the event is asked for being there, logged, or read for its data, as
+/// `!e||!e.data`, `e=e||window.event` and `e['data']` do.
+fn is_only_looked_at(body: &str, at: Range<usize>, event: &str) -> bool {
+    static LOGGED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bconsole\.\w+\([^()]*$").expect("valid call"));
+    let to = next_char_boundary(body, (at.end + 200).min(body.len()));
+    let after: String = body[at.end..to].split_whitespace().collect();
+    body[..at.start].trim_end().ends_with('!')
+        || ["&&", "['data']", "[\"data\"]"]
+            .iter()
+            .any(|it| after.starts_with(it))
+        || after.starts_with(&format!("={event}||window.event"))
+        || LOGGED.is_match(&body[..at.start])
 }
 
 /// An address of another site that the query names, where the page goes by
@@ -732,6 +751,13 @@ mod tests {
             "window.addEventListener('message',(event)=>{const message=event.data;if(message.kind==='height')f.height=Number(message.value);if(message.kind==='notice')box.innerHTML=message.html})",
             "window.addEventListener('message',e=>{var m=e.data;if(m.type.startsWith('pay:'))box.innerHTML=m.html})",
             "window.addEventListener('message',e=>{var m=e.data;if(kinds.includes(m.type))box.innerHTML=m.html})",
+            // Whether the event is there, and a log of it, ask for no sender.
+            "window.addEventListener('message',function(e){if(!e||!e.data)return;box.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{e&&e.data&&'notice'===e.data.kind&&(box.innerHTML=e.data.html)})",
+            "window.addEventListener('message',function(e){e=e||window.event;box.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const k=e['data'].kind;if(k==='x')box.innerHTML=e.data.html})",
+            "window.addEventListener('message',(event)=>{console.log('got', event);console.debug(event.data);box.innerHTML=event.data.html})",
+            "window.addEventListener('message',e=>{if(e?.data?.kind==='x')box.innerHTML=e.data.html})",
         ] {
             let found = listed("/a.js", JS, script);
             if !matches!(&found[..], [it] if it.title == MESSAGE) {
