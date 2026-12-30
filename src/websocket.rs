@@ -1147,6 +1147,7 @@ mod tests {
             ("ws://shop.example.com:80/ws", 1),
             ("shop.example.com/ws", 1),
             ("shop.example.com:80", 1),
+            ("shop.example.com:80/ws", 1),
             ("wss://example.com:8443/WS", 1),
             ("GET /ws?room=lobby HTTP/1.1", 2),
             ("POST /ws", 0),

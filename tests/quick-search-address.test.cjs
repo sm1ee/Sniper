@@ -37,6 +37,10 @@ test("the page finds a request by its URL or its first line as the server does",
     ["https://shop.example.com:443", 1],
     ["https://example.com:8443/api", 1],
     ["http://shop.example.com:443/api", 0],
+    ["shop.example.com:443/api", 1],
+    ["POST shop.example.com:80/api/orders", 1],
+    ["shop.example.com:8443/api", 0],
+    ["example.com:443", 0],
   ]) assert.equal(found(rows, query), count, query);
 });
 
@@ -51,6 +55,7 @@ test("the page finds a WebSocket by its URL as the server does", () => {
     ["ws://shop.example.com:80/ws", 1],
     ["shop.example.com/ws", 1],
     ["shop.example.com:80", 1],
+    ["shop.example.com:80/ws", 1],
     ["wss://example.com:8443/WS", 1],
     ["GET /ws?room=lobby HTTP/1.1", 2],
     ["POST /ws", 0],
@@ -67,6 +72,7 @@ test("a finding is found by its URL, also at another host that has it", () => {
   for (const [query, count] of [
     ["https://shop.example.com/api/orders", 1],
     ["shop.example.com/api/orders/3", 1],
+    ["shop.example.com:443/api/orders/3", 1],
     ["https://api.example.com/v1", 1],
     ["https://m.example.com", 1],
     ["https://m.example.com/v1", 0],

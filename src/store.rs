@@ -6417,10 +6417,15 @@ pub(crate) fn finds_address(value: &str, its_method: &str, its_host: &str, its_p
     let (host, path) = address.split_at(address.find('/').unwrap_or(address.len()));
     // The row leaves out the port that its scheme implies.
     let host = host_without_default_port(host, scheme);
+    // Without a scheme it can be either of the two.
+    let bare = [":443", ":80"].iter().find_map(|it| host.strip_suffix(it));
+    let bare = bare.filter(|_| scheme.is_empty()).unwrap_or(host);
     (method.is_empty() || method == its_method)
         && match path {
             "" => !host.is_empty() && its_host.contains(host),
-            _ => its_host.ends_with(host) && its_path.starts_with(path),
+            _ => {
+                (its_host.ends_with(host) || its_host.ends_with(bare)) && its_path.starts_with(path)
+            }
         }
 }
 
@@ -7038,6 +7043,10 @@ pub(crate) mod tests {
             ("https://shop.example.com:443", 1),
             ("https://example.com:8443/api", 1),
             ("http://shop.example.com:443/api", 0),
+            ("shop.example.com:443/api", 1),
+            ("POST shop.example.com:80/api/orders", 1),
+            ("shop.example.com:8443/api", 0),
+            ("example.com:443", 0),
         ] {
             let filters = ListFilters {
                 query: Some(query.into()),

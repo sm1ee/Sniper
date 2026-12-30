@@ -11251,8 +11251,10 @@ function findsAddress(query, itsMethod, itsHost, itsPath) {
   const [, method, scheme, authority, path] = /^(?:([^ ]*) )?(?:(https?|wss?):\/\/)?([^/]*)(.*)$/s.exec(query.replace(/ http\/[\d.]*$/, ""));
   // The row leaves out the port that its scheme implies.
   const host = displayHost(authority, scheme);
+  // Without a scheme it can be either of the two.
+  const bare = scheme ? host : host.replace(/:(?:443|80)$/, "");
   return (!method || method === itsMethod)
-    && (path ? itsHost.endsWith(host) && itsPath.startsWith(path) : !!host && itsHost.includes(host));
+    && (path ? (itsHost.endsWith(host) || itsHost.endsWith(bare)) && itsPath.startsWith(path) : !!host && itsHost.includes(host));
 }
 
 function summaryQuickSearchHaystack(item) {
