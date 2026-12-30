@@ -503,7 +503,8 @@ findings** forgets them.
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
 shows it, and what the last retest said. On a closed row it takes all of them, up to
-100. Values that sign in are replaced with `[hidden]`, and so is the code of a link that
+100. Values whose name says that they sign in are replaced with `[hidden]`,
+and so is the code of a link that
 resets a password or confirms an address, also in `Referer` and `Location`. Where Findings
 lists a file, a secret, source code, an error, a comment or a password form in that
 response, the report leaves the body out, as it can have more passwords, and names the
@@ -1083,8 +1084,8 @@ for a link that was used, the check ends after one or five requests: capture it 
 
 The values are those of the query, of a form and of JSON, and the IDs in the path, at
 most 10. Cookies, headers, passwords, PINs, one-time codes, API keys and tokens are left
-out: a few wrong ones can lock an account. So is a field that a captured page has as
-`type=password` and, in a request that can change data, a number of four to eight digits
+out by their names: a few wrong ones can lock an account. So is a field that a captured
+page has as `type=password` and, in a request that can change data, a number of four to eight digits
 under a name that does not say what it counts. Of a request that signs in, only the name
 of the user is tried. Numbers in JSON, XML and forms in parts are not tried either. The
 dialog and the result name what is left out: `Not tried: pin`.

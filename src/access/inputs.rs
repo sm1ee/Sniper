@@ -33,7 +33,10 @@ use super::{
     wait_for, with_why, Sender, STOPPED,
 };
 use crate::{
-    agent::acts::{is_as_allowed, Allowed},
+    agent::{
+        acts::{is_as_allowed, Allowed},
+        hidden::tells,
+    },
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
     event_log::count_of,
@@ -319,9 +322,11 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let is_left_out = |it: &Input| {
         let is_of_a_code =
             is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name);
+        // As the report writes it: in JSON `key` and `code` are names of much else.
+        let is_typed = matches!(it.part, Part::Query | Part::Form);
         !accounts.held(it, accounts::DEEP).is_empty()
             || accounts.has_digits(it)
-            || it.part != Part::Path && is_of_a_code
+            || it.part != Part::Path && (is_of_a_code || tells(&it.name, &it.value, is_typed))
             || is_secret(&it.name, &it.value)
     };
     // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in

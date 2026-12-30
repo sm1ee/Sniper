@@ -309,6 +309,19 @@ fn the_values_of_a_request() {
     assert!(get(none).is_empty(), "{:?}", get(none));
     let some = "/a?code=KR&postcode=1&pins=2&spin=3&footprint=4&signature=5&key=6&tokens=7";
     assert_eq!(get(some).len(), 8, "{:?}", get(some));
+    // What the report hides goes out with no wrong value either. In JSON it shows a `key`.
+    const KEY: &str = "AIzaSyA56xQ9mZ2LpR7vTk1Wd8NcB4eHfGjKs0";
+    for name in ["key", "crtfc_key", "confmKey", "code", "sig"] {
+        assert_eq!(get(&format!("/a?{name}={KEY}&q=1")), ["q"], "{name}");
+        let form = "application/x-www-form-urlencoded";
+        let body = format!("{name}={KEY}&q=1");
+        assert_eq!(names("POST", "/a", form, &body, false), ["q"], "{name}");
+        let body = format!(r#"{{"{name}":"{KEY}","q":"1"}}"#);
+        let found = names("POST", "/a", "application/json", &body, false);
+        assert_eq!(found, [name, "q"]);
+    }
+    assert_eq!(get("/a?sortKey=price-low-to-high-by-name"), ["sortKey"]);
+    assert_eq!(get("/key/64a7c3f29b1d0e8f5a6b7c8d"), ["key/{hex}"]);
     // However a password, a code or a key is called, and where it stands.
     for name in [
         "pass",

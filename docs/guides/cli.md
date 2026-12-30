@@ -184,9 +184,9 @@ paging. `findings get` returns evidence as captured, unredacted, so review it
 before you give it to an agent or save it.
 
 `findings report` prints findings in Markdown, as **Copy report** in
-[Findings](http-debugging.md#findings-in-the-history) copies them. The values that
-sign in are replaced with `[hidden]`, and the body of a file, a secret or an error is
-left out.
+[Findings](http-debugging.md#findings-in-the-history) copies them. Values whose name says
+that they sign in are replaced with `[hidden]`, and the body of a file, a secret or an
+error is left out.
 
 `findings add` writes a finding of your own for a captured request, as **Add finding…**
 in the menu of a request does. `--control` names a captured request where the bug must

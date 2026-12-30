@@ -547,7 +547,7 @@ fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
         || after_cut && begun("password secret token apikey sessionid")
     {
         Some(8)
-    } else if in_url && (ends("signature") || is("sig code ticket samlresponse key")) {
+    } else if in_url && (ends("signature") || is("sig code ticket samlresponse")) {
         Some(SHORTEST)
     } else {
         // In a URL that is in another one it is encoded once more.
@@ -555,18 +555,21 @@ fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
         while meant.contains('%') && percent_decode(&meant) != meant {
             meant = percent_decode(&meant);
         }
-        is_of_an_account(&meant).then_some(SHORTEST_CODE)
+        let of_an_account = is_of_an_account(&meant).then_some(SHORTEST_CODE);
+        of_an_account.or((in_url && ends("key")).then_some(SHORTEST))
     }
 }
 
-/// `?key=` has a word, a file or a time as often as what opens something.
-fn is_a_name(name: &str, value: &str) -> bool {
+/// `?key=` and `?sortKey=` have a word, a file or a time as often as what opens something.
+/// A name that says what it opens, such as `serviceKey`, counts from fewer letters on.
+fn is_a_name(name: &str, shortest: usize, value: &str) -> bool {
     let is_made = |part: &str| {
         let has_a_digit = part.bytes().any(|it| it.is_ascii_digit());
         let has_a_letter = part.bytes().any(|it| it.is_ascii_alphabetic());
         part.len() >= SHORTEST || part.len() >= SHORTEST_PART && has_a_digit && has_a_letter
     };
-    name.eq_ignore_ascii_case("key")
+    shortest == SHORTEST
+        && name.to_ascii_lowercase().ends_with("key")
         && (value.contains(['/', '.', ':']) || !value.split(['-', '_']).any(is_made))
 }
 
@@ -635,7 +638,8 @@ pub fn tells(name: &str, value: &str, typed: bool) -> bool {
     let name = name.trim_end_matches(['[', ']']).rsplit('[').next();
     let name = name.unwrap_or_default();
     shortest(name, typed, false).is_some_and(|shortest| {
-        value.len() > LONGEST_LABEL || is_told(shortest, value, typed) && !is_a_name(name, value)
+        value.len() > LONGEST_LABEL
+            || is_told(shortest, value, typed) && !is_a_name(name, shortest, value)
     })
 }
 
@@ -779,13 +783,14 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         for _ in 0..field.get(7).map_or(1, |depth| depth.len() / 2 + 1) {
             meant = percent_decode(&meant);
         }
+        let is_a_name = is_a_name(its.0, shortest, &meant);
         let shortest = match text[value.end..].starts_with(CUT) {
             true => shortest.min(SHORTEST_PART),
             false => shortest,
         };
         // A script's `;a.b=c` and `a = b` are none that was typed.
         let typed = in_url && spaced.is_empty() && !before.ends_with(';');
-        if is_told(shortest, &meant, typed) && !is_a_name(its.0, &meant) {
+        if is_told(shortest, &meant, typed) && !is_a_name {
             found.push(value);
         }
     }
@@ -1665,15 +1670,26 @@ mod tests {
     // others what they keep a file, a page or a word under.
     #[test]
     fn a_key_in_an_address_is_hidden_where_it_can_open_something() {
+        // As services call theirs: `crtfc_key` of DART, `confmKey` of juso.go.kr.
+        const NAMES: [&str; 4] = ["key", "crtfc_key", "confmKey", "partnerkey"];
         for value in [
             "9ent1FtGIrAcPd1bBr2i",
             "FtGIrAcPdbBrixQmZrQh",
             "wc_order_Ab3dE5fG7hI9j",
         ] {
-            for text in [
-                format!("/wp-login.php?action=rp&key={value}&login=anna"),
-                format!("action=activate&key={value}"),
-            ] {
+            for name in NAMES {
+                for text in [
+                    format!("/wp-login.php?action=rp&{name}={value}&login=anna"),
+                    format!("action=activate&{name}={value}"),
+                ] {
+                    assert_eq!(told(&text), [value], "{text}");
+                }
+            }
+        }
+        // A key that says what it is of is one with a `/` and with ten letters too.
+        for value in ["Hx7qLm92Tz", "Ab3%2FdE5fG7hI9jKl1%2BmN3%3D%3D"] {
+            for name in ["serviceKey", "loginKey"] {
+                let text = format!("/api?{name}={value}&page=2");
                 assert_eq!(told(&text), [value], "{text}");
             }
         }
@@ -1687,10 +1703,19 @@ mod tests {
             "uploads/3f1c9a2b-7d4e-4a51-9c0e-5b7f21d3a6e8/invoice.pdf",
             "uploads%2F3f1c9a2b7d4e%2Finvoice.pdf",
         ] {
-            let text = format!("/files?key={value}&page=2");
-            assert!(told(&text).is_empty(), "{text}: {:?}", told(&text));
+            for name in NAMES.into_iter().chain(["sortKey", "cache-key"]) {
+                let text = format!("/files?{name}={value}&page=2");
+                assert!(told(&text).is_empty(), "{text}: {:?}", told(&text));
+            }
         }
-        assert!(told(r#"{"key":"9ent1FtGIrAcPd1bBr2i"}"#).is_empty());
+        for text in [
+            r#"{"key":"9ent1FtGIrAcPd1bBr2i","cacheKey":"9ent1FtGIrAcPd1bBr2i"}"#,
+            "/files?monkey=9ent1FtGIrAcPd1&keys=9ent1FtGIrAcPd1bBr2i&key=9ent1FtGIrAcPd1",
+            // Shorter than sixteen, and a name that says no key.
+            "/files?wskey=w56XyZaBcDeF&appid=9ent1FtGIrAcPd1bBr2i",
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
     }
 
     #[test]
@@ -1712,6 +1737,10 @@ mod tests {
             ("password_hint", "tk81Lmz0", true, true),
             ("key", "9ent1FtGIrAcPd1bBr2i", true, true),
             ("key", "uploads/3f1c9a2b7d4e.pdf", true, false),
+            ("crtfc_key", "9ent1FtGIrAcPd1bBr2i", true, true),
+            ("crtfc_key", "uploads/3f1c9a2b7d4e.pdf", true, false),
+            ("crtfc_key", "9ent1FtGIrAcPd1bBr2i", false, false),
+            ("serviceKey", "Ab3/dE5fG7hI9jKl1+mN3==", true, true),
         ] {
             assert_eq!(super::tells(name, value, typed), tells, "{name}: {value}");
         }

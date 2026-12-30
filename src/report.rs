@@ -219,7 +219,7 @@ async fn markdown(
     rest += &section("Fix", &fix);
     let is_hidden = |text: &&String| text.contains('\0') || text.contains("[hidden]");
     if [&head, &rest].iter().any(is_hidden) {
-        head += "\nValues that sign in are replaced with `[hidden]`.\n";
+        head += "\nValues whose name says that they sign in are replaced with `[hidden]`.\n";
     }
     printable(&(head + &rest))
 }
@@ -619,7 +619,7 @@ content-type: application/json
 {\"note\":\"```\"}
 ````
 
-Values that sign in are replaced with `[hidden]`.
+Values whose name says that they sign in are replaced with `[hidden]`.
 "
         );
         let (response, rest) = response.split_once("\n```\n").unwrap();
