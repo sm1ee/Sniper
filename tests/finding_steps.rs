@@ -450,6 +450,50 @@ async fn a_step_that_can_change_something_asks_the_person_first() {
     assert_eq!(it.seen(), ["POST /visit", "GET /orders/7?visit=v-81273"]);
 }
 
+/// The person reads which requests go out, and somebody can save the Sequence meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_steps_that_the_person_was_shown_go_out() {
+    let it = Fixture::start().await;
+    let mut sequence = it.checkout();
+    sequence["steps"][0]["request"]["method"] = json!("POST");
+    let id = it.found(&sequence).await;
+    let retest = async |more: &str| {
+        let path = format!("/api/findings/{id}/retest?session_id={}{more}", it.session);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let answer = client
+            .post(format!("{}{path}", it.api))
+            .send()
+            .await
+            .unwrap();
+        let shown = answer.headers().get("x-sniper-steps").cloned();
+        let shown = shown.map(|it| it.to_str().unwrap().to_string());
+        (
+            answer.status().as_u16(),
+            shown,
+            answer.text().await.unwrap(),
+        )
+    };
+    let (status, first, _) = retest("").await;
+    assert_eq!(status, 422);
+    let first = first.expect("it says which steps it lists");
+
+    // The method and the address alone do not tell what a request does.
+    let body = json!({ "body": "all=1" });
+    let request = sequence["steps"][0]["request"].as_object_mut().unwrap();
+    request.extend(body.as_object().unwrap().clone());
+    it.save(&sequence).await;
+    let (status, now, why) = retest(&format!("&once=true&steps={first}")).await;
+    assert_eq!(status, 422, "{why}");
+    assert!(why.contains("Confirm that it goes out once more."), "{why}");
+    assert!(it.seen().is_empty());
+
+    let now = now.unwrap();
+    assert_ne!(now, first);
+    let (status, _, told) = retest(&format!("&once=true&steps={now}")).await;
+    assert_eq!(status, 200, "{told}");
+    assert_eq!(it.seen().len(), 2);
+}
+
 /// Each of these is another answer than the bug, and none of them says that it is
 /// not there. What was known stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

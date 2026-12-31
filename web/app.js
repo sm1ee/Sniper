@@ -15170,21 +15170,24 @@ async function sendFindingAgain(finding, sessionId, once = "") {
   if (sending.has(id)) return;
   sending.add(id);
   const isOpen = () => state._findingCheck?.finding.id === id;
+  let listed = "";
   try {
     const path = `/api/findings/${encodeURIComponent(id)}/retest${once}`;
     const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" })
       .finally(() => sending.delete(id));
+    listed = response.headers.get("x-sniper-steps");
     await requireOkResponse(response, "Could not send the request again.");
     const last = await response.json();
     if (isOpen()) takeFindingCheck(last);
   } catch (error) {
     // How `Plan::refuses` in src/recheck.rs ends.
     const [says, ...asks] = error.message.split("Confirm that it goes out once more.");
-    if (finding.steps && !once && asks.length && isOpen()) {
+    if (finding.steps && asks.length && isOpen()) {
       showFindingSending();
       showConfirmDialog(
         `${says}\nEach goes out once.`,
-        () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(finding, sessionId, "?once=true")),
+        // Saved anew meanwhile, they are listed and asked for again.
+        () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(finding, sessionId, `?once=true&steps=${listed}`)),
         { title: "Retest", confirmLabel: "Send", confirmClass: "primary-action" },
       );
       return;

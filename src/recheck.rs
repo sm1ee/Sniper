@@ -3,9 +3,12 @@
 //! answers by the condition the finding was written with. The model never
 //! judges.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Weak,
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+    },
 };
 
 use axum::{
@@ -862,7 +865,14 @@ struct Retest {
     /// out once more.
     #[serde(default)]
     once: bool,
+    /// The steps that the window has shown them, by `STEPS_HEADER`. `sniper-cli` leaves
+    /// it out, and has those that are saved now.
+    #[serde(default)]
+    steps: Option<String>,
 }
+
+/// Which steps a refusal lists. They can be saved anew while the person reads it.
+const STEPS_HEADER: &str = "x-sniper-steps";
 
 async fn retest(
     State(state): State<Arc<AppState>>,
@@ -911,9 +921,18 @@ async fn retested(
                    Nothing was sent.";
         return Err(not_sent(why.to_string()));
     }
-    let confirmed = agent.is_none() && query.once;
+    let mut listed = DefaultHasher::new();
+    plan.reads().to_string().hash(&mut listed);
+    let listed = format!("{:x}", listed.finish());
+    let are_the_same = query.steps.is_none_or(|it| it == listed);
+    let confirmed = agent.is_none() && query.once && are_the_same;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
-        return Err(not_sent(why));
+        let refused = not_sent(why);
+        // An agent could try by it what is hidden from it in them.
+        return Err(match agent {
+            None => ([(STEPS_HEADER, listed)], refused).into_response(),
+            Some(_) => refused,
+        });
     }
     // It outlives its caller, as a run of a sequence does: a request that the
     // server has got would otherwise be written down nowhere, and be sent again.
