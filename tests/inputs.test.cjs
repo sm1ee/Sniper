@@ -70,6 +70,10 @@ async function dialog(answer, preview = () => plan, show = open) {
     },
     openRow: (id) => it.opened.push(["row", id]),
     openFinding: (id) => it.opened.push(["finding", id]),
+    leave: (go) => {
+      it.left = (it.left || 0) + 1;
+      go();
+    },
   }, "r7");
   await settle();
   it.buttons = () => it.page.all("button").map((button) => button.textContent);
@@ -291,7 +295,8 @@ test("a name of the query that was found goes on to Check inputs with its row", 
   assert.equal(first.attributes["aria-label"], "Check inputs of the request with debug");
   first.listeners.click();
   await settle();
-  assert.equal(it.closes, 1);
+  // The names stay behind the way back until that check starts.
+  assert.deepEqual([it.closes, it.left], [0, 1]);
   assert.deepEqual(it.asked.at(-1), ["/api/access/inputs", { session_id: "s1", request: "r9", preview: true }]);
   assert.deepEqual(it.opened, []);
 });

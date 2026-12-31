@@ -29855,6 +29855,7 @@ function replayDialogHost() {
     },
     openRow: (id) => leaveCheck(() => jumpToTransaction(id)),
     openFinding: (id) => leaveCheck(() => openFinding(id)),
+    leave: (go) => leaveCheck(go),
     askForFinding,
   };
 }

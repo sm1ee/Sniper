@@ -289,6 +289,17 @@ test("of two results the last one is kept, until another check starts or the ses
   assert.deepEqual([it.shows(), it.page, it.signals.at(-1).aborted], [null, [], true]);
 });
 
+test("a check that a result goes on to leaves the way back until it starts", async () => {
+  const it = windows(), names = await it.window();
+  await names.run();
+  let next = null;
+  it.c.replayDialogHost().leave(() => { next = it.window(); });
+  next = await next;
+  assert.deepEqual([it.shows(), it.page], ["Back to Try ways around", [names.page, next.page]]);
+  next.button("Cancel").listeners.click();
+  assert.deepEqual([it.shows(), it.page], ["Back to Try ways around", [names.page]]);
+});
+
 test("a result that led to Findings leaves the way back there", async () => {
   const it = windows(() => ({ ...plan, says: "Accepted.", finding: "f1" })), dialog = await it.window(checkToken.open);
   await dialog.run();
