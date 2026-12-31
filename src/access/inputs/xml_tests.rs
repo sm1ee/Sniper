@@ -605,6 +605,20 @@ fn values_that_nobody_named_are_left_out_or_told() {
         let (tried, hidden) = tried_and_hidden("text/xml", &body);
         assert_eq!((&*tried, hidden), ("", vec!["sunshine".into()]), "{body}");
     }
+    // Such an operation says what its other values are too: `old` alone is no password.
+    for (body, tried) in [
+        (
+            "<ChangePassword><userName>bob</userName><old>sunshine</old></ChangePassword>",
+            "ChangePassword/userName",
+        ),
+        (
+            "<setPin><user>bob</user><text>sunshine</text></setPin>",
+            "setPin/user",
+        ),
+    ] {
+        let hidden = vec!["sunshine".to_string()];
+        assert_eq!(tried_and_hidden("text/xml", body), (tried.into(), hidden));
+    }
     // Where it does not, the person is told.
     for (body, tried, unnamed) in [
         (

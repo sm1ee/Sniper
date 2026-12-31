@@ -399,16 +399,18 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // on is none. `{"method":"auth.login"}` is one at any address.
     let says_so =
         |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
-    // `signOn`, `authenticateUser` and `checkPassword` are all that says what `arg1` is.
+    // `signOn`, `getAccessToken` and `verifyOtp` are all that says what `arg1` is.
     let says_it_all = || {
         let words = words(&asks_for);
         signs_in_on(&words.join("-"))
             || words.iter().any(|it| signs_in_on(it))
             || is_secret(&asks_for, "")
-            || is_a_code_or_key(&asks_for)
             || is_about_a_code(&asks_for)
     };
-    let by_its_name = signs_in_on(&asks_for) || !unnamed.is_empty() && says_it_all();
+    let by_its_name = signs_in_on(&asks_for)
+        || is_a_password(&asks_for)
+        || is_a_code_or_key(&asks_for)
+        || !unnamed.is_empty() && says_it_all();
     let signs_in = (signs_in_on(path) || by_its_name || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
     let mut secrets = accounts.secrets(&request.headers, &found, signs_in);
