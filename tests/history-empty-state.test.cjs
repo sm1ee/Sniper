@@ -132,6 +132,23 @@ test("what the browser sent by itself is listed only when the filter shows it", 
   assert.equal(asked(), null);
 });
 
+test("what checks sent leaves the list only by the filter's switch, and Clear filters brings it back", () => {
+  const checked = { ...http, id: "checked", sent_by_check: true };
+  const f = fixture([http, checked]);
+  const shown = () => { f.render(); return Array.from(f.visibleRows); };
+  const asked = () => new URLSearchParams(f.c.buildTransactionsPageUrl({ limit: 100 }).split("?")[1]).get("hide_sent_by_checks");
+  Object.assign(f.c, { URLSearchParams });
+  f.state.items = [http, checked];
+  assert.deepEqual(shown(), ["http", "checked"]);
+  assert.equal(asked(), null);
+  const signature = f.c.historyQuerySignature();
+  f.state.filterSettings.hideSentByChecks = true;
+  assert.notEqual(f.c.historyQuerySignature(), signature);
+  assert.deepEqual(shown(), ["http"]);
+  assert.equal(asked(), "true");
+  assert.equal(f.c.clearedHistoryFilters().hideSentByChecks, false);
+});
+
 test("exact complete counts allow a conditional CA hint for an entirely tunnel-only session", () => {
   const f = fixture([tunnel]);
   const html = f.render();

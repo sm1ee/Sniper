@@ -210,6 +210,7 @@ async fn list_http(state: &Arc<AppState>, input: Value) -> Response {
     // The schema of this answer is closed, and an older sniper-cli checks it.
     for item in &mut page.items {
         item.browser_request = false;
+        item.sent_by_check = false;
         item.has_jwt = false;
         item.operation = None;
         item.answer_open = false;

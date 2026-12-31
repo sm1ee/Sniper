@@ -146,6 +146,16 @@ test("a live request of the browser itself stays out of the list and is counted"
   assert.equal(f.state.historyPaging.filteredTotal, 2);
 });
 
+test("a live request of a check stays out of the list where the filter hides those, and is counted", () => {
+  const f = fixture();
+  Object.assign(f.c, { els: {} });
+  f.state.filterSettings = { hideSentByChecks: true };
+  f.deliver(row(2, { sent_by_check: true }), row(3));
+  assert.deepEqual(Array.from(f.state.items, (item) => item.sequence), [3, 1]);
+  assert.equal(f.state.historyPaging.total, 3);
+  assert.equal(f.state.historyPaging.filteredTotal, 2);
+});
+
 test("a live request to a host that the Scope names is listed, whoever sent it", () => {
   const f = fixture();
   Object.assign(f.c, { els: {} });

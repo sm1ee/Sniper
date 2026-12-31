@@ -3484,6 +3484,7 @@ fn call_history_list(operation: &str, input: &Value) -> Result<HistoryListArgs> 
         since: call_optional(operation, input, "since")?,
         mime: call_optional(operation, input, "mime")?,
         hide_browser_requests: call_bool(operation, input, "hide_browser_requests")?,
+        hide_sent_by_checks: call_bool(operation, input, "hide_sent_by_checks")?,
         sort_key: call_optional_enum_string(operation, input, "sort_key", &HISTORY_SORT_KEYS)?,
         sort_direction: call_optional_enum_string(
             operation,
@@ -3559,6 +3560,9 @@ struct HistoryListArgs {
     /// to a host that the Scope does not name
     #[arg(long)]
     hide_browser_requests: bool,
+    /// Leave out what the checks, the Fuzzer and Active Scan sent
+    #[arg(long)]
+    hide_sent_by_checks: bool,
     /// Sort key for paged history output, e.g. index, host, method, path, status, length, mime, notes, tls, edited, started_at.
     #[arg(long, value_parser = HISTORY_SORT_KEYS)]
     sort_key: Option<String>,
@@ -8435,6 +8439,7 @@ fn history_list_output_schema(operation: &str) -> Option<Value> {
     item["properties"]["label"] = json!({"type":"string"});
     // Not in the schema that saved.v1 has too: that one is closed.
     item["properties"]["browser_request"] = json!({"type":"boolean","description":"True where a browser sent the request by itself; omitted otherwise."});
+    item["properties"]["sent_by_check"] = json!({"type":"boolean","description":"True where a check, the Fuzzer or Active Scan sent the request; omitted otherwise."});
     item["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`, or `query GetOrder +3` for several; omitted otherwise."});
     item["properties"]["has_jwt"] = json!({"type":"boolean","description":"True when a JWT signs the request in, which access token can check; omitted otherwise."});
     item["properties"]["answer_open"] = json!({"type":"boolean","description":"True while the answer still comes, whose size response_bytes is not yet; omitted otherwise."});
@@ -8838,6 +8843,10 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "type":["boolean","null"],"default":false,
             "description":"Leave out what a browser sent by itself, for an update or its own sign-in state, to a host that the Scope does not name. Null uses false."
         }));
+        properties.insert("hide_sent_by_checks".into(), json!({
+            "type":["boolean","null"],"default":false,
+            "description":"Leave out what the checks, the Fuzzer and Active Scan sent. Null uses false."
+        }));
     }
     let held = match operation {
         "capture.auto_replace.set" => Some(AUTO_REPLACE_FILE),
@@ -9206,7 +9215,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "scanner.custom.update" => "session_id id patch file stdin",
         "capture.http.clear" | "capture.http.unread" => "session_id",
         "capture.http.import" => "file base session_id dry_run",
-        "capture.http.export" => "requests out with_sign_ins session_id query method limit offset before_sequence host status status_range since mime hide_browser_requests sort_key sort_direction",
+        "capture.http.export" => "requests out with_sign_ins session_id query method limit offset before_sequence host status status_range since mime hide_browser_requests hide_sent_by_checks sort_key sort_direction",
         "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
         "session.switch" => "id force",
         "session.delete"
@@ -9214,7 +9223,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         | "session.port.open"
         | "session.port.close"
         | "session.group.clear" => "id",
-        "capture.http.list" => "session_id query method limit offset before_sequence page host status status_range since mime hide_browser_requests sort_key sort_direction",
+        "capture.http.list" => "session_id query method limit offset before_sequence page host status status_range since mime hide_browser_requests hide_sent_by_checks sort_key sort_direction",
         "sign_in.list" => "",
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
@@ -19903,6 +19912,9 @@ fn history_list_path(session_id: Option<Uuid>, args: &HistoryListArgs) -> Result
     if args.hide_browser_requests {
         params.push(("hide_browser_requests".to_string(), "true".to_string()));
     }
+    if args.hide_sent_by_checks {
+        params.push(("hide_sent_by_checks".to_string(), "true".to_string()));
+    }
     let sort_key = args
         .sort_key
         .as_deref()
@@ -23731,7 +23743,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_leaves_out_browser_requests_only_when_asked() {
+    fn a_list_leaves_out_browser_requests_and_checks_only_when_asked() {
         let by_flag = |flags: &[&str]| {
             let command = ["sniper-cli", "capture", "http", "list"];
             Cli::try_parse_from(command.iter().chain(flags))
@@ -23747,6 +23759,14 @@ mod tests {
             (
                 by_call(json!({"hide_browser_requests": true})).unwrap(),
                 "/api/transactions?hide_browser_requests=true",
+            ),
+            (
+                by_flag(&["--hide-sent-by-checks"]).unwrap().command,
+                "/api/transactions?hide_sent_by_checks=true",
+            ),
+            (
+                by_call(json!({"hide_sent_by_checks": true})).unwrap(),
+                "/api/transactions?hide_sent_by_checks=true",
             ),
         ] {
             let Command::Capture {

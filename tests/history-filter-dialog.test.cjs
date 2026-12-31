@@ -41,7 +41,7 @@ function fixture() {
     "filterSearchTerm", "filterRegex", "filterCaseSensitive", "filterNegativeSearch",
     "filterMimeHtml", "filterMimeScript", "filterMimeJson", "filterMimeCss", "filterMimeImage", "filterMimeWebsocket", "filterMimeOther",
     "filterStatus2xx", "filterStatus3xx", "filterStatus4xx", "filterStatus5xx", "filterStatusOther",
-    "filterHiddenExtensions", "filterHideBrowserRequests", "filterPort",
+    "filterHiddenExtensions", "filterHideBrowserRequests", "filterSentByChecks", "filterPort",
     "filterColorRed", "filterColorOrange", "filterColorYellow", "filterColorGreen", "filterColorBlue", "filterColorPurple",
   ]) {
     els[key] = element();
@@ -285,7 +285,7 @@ const savedInitialFilters = {
   search_term: "saved search", regex: true, case_sensitive: true, negative_search: true,
   mime: { html: false, script: true, json: false, css: false, image: false, websocket: false, other: true },
   status: { success: false, redirect: true, client_error: false, server_error: false, other: true },
-  hidden_extensions: "png,css", hide_browser_requests: false, port: "8443", color_tags: ["blue"],
+  hidden_extensions: "png,css", hide_browser_requests: false, hide_sent_by_checks: false, port: "8443", color_tags: ["blue"],
 };
 
 function startInitialSettingsLoad(f, filters = savedInitialFilters) {
@@ -552,6 +552,31 @@ test("browser requests are hidden until the switch is off, also for a filter sav
   assert.equal(f.context.serviceMapFilterSummary().text, "hiding png, ico, css +7");
   f.context.openFilterModal();
   assert.equal(label.classList.hidden, false);
+});
+
+test("what checks sent shows until its switch is off, also for a filter saved before there was one", async () => {
+  const f = fixture();
+  const { hide_sent_by_checks, ...older } = savedInitialFilters;
+  assert.equal(f.context.sanitizeHttpFilterSettings(older).hideSentByChecks, false);
+  f.context.openFilterModal();
+  assert.equal(f.els.filterSentByChecks.checked, true);
+  f.els.filterSentByChecks.checked = false;
+  f.els.applyFilterSettingsButton.dispatch("click");
+  assert.equal(f.state.filterSettings.hideSentByChecks, true);
+  assert.equal(f.refreshes.length, 1);
+  await f.save();
+  assert.equal(f.writes.at(-1).http_filter_settings.hide_sent_by_checks, true);
+  assert.equal(f.context.describeHttpFilters(f.state.filterSettings)[0], "hiding browser requests, requests of checks, png +9");
+  f.context.openFilterModal();
+  assert.equal(f.els.filterSentByChecks.checked, false);
+  f.els.resetFilterSettingsButton.dispatch("click");
+  assert.equal(f.state.filterSettings.hideSentByChecks, false);
+  // The map counts none of them as an endpoint.
+  const label = { ...f.els.filterModal, classList: { hidden: null, toggle(_, on) { this.hidden = on; } } };
+  f.els.filterSentByChecks.closest = () => label;
+  f.context.closeFilterModal();
+  f.context.openFilterModal("serviceMap");
+  assert.equal(label.classList.hidden, true);
 });
 
 test("New from now starts at Apply, stays through a later Apply, and ends unticked or with Reset", async () => {

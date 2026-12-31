@@ -1394,6 +1394,7 @@ struct TransactionQuery {
     mime_types: Option<String>,
     hidden_extensions: Option<String>,
     hide_browser_requests: Option<bool>,
+    hide_sent_by_checks: Option<bool>,
     port: Option<String>,
     color_tags: Option<String>,
     /// HTTP history's findings colour (`severity` or a tag colour), sent while
@@ -1536,6 +1537,7 @@ fn transaction_list_filters(
         mime_types: optional_csv_param(query.mime_types),
         hidden_extensions: csv_param(query.hidden_extensions),
         hide_browser_requests: query.hide_browser_requests.unwrap_or(false),
+        hide_sent_by_checks: query.hide_sent_by_checks.unwrap_or(false),
         hide_page_of_sniper: false,
         host: query.host,
         status: query.status,

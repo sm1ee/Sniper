@@ -1003,6 +1003,7 @@ impl TransactionRecord {
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
             browser_request: self.is_a_browser_request(),
+            sent_by_check: self.is_a_guess(),
             has_jwt: crate::access::token::has_one(&self.request.headers),
             operation: self.graphql.as_ref().and_then(|it| it.title()),
             header_search_text: self.header_search_text(),
@@ -1113,6 +1114,9 @@ pub struct TransactionSummary {
     /// See `TransactionRecord::is_a_browser_request`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub browser_request: bool,
+    /// See `TransactionRecord::is_a_guess`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sent_by_check: bool,
     /// A JWT signs it in, which Check token can try.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_jwt: bool,

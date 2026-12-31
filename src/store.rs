@@ -57,6 +57,8 @@ pub struct ListFilters {
     pub mime_types: Option<Vec<String>>,
     pub hidden_extensions: Vec<String>,
     pub hide_browser_requests: bool,
+    /// See `TransactionRecord::is_a_guess`.
+    pub hide_sent_by_checks: bool,
     /// For the map: HTTP has the row of a page that Sniper itself answered.
     pub hide_page_of_sniper: bool,
     pub host: Option<String>,
@@ -100,6 +102,7 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
         || filters.mime_types.is_some()
         || !filters.hidden_extensions.is_empty()
         || filters.hide_browser_requests
+        || filters.hide_sent_by_checks
         || filters.port.is_some()
         || !filters.color_tags.is_empty()
         || filters.advanced_search.is_some()
@@ -6360,6 +6363,10 @@ fn matches_filters<'a>(
     if cached.mime != "websocket"
         && !matches_hidden_extensions(cached.path_extension.as_deref(), &filters.hidden_extensions)
     {
+        return false;
+    }
+
+    if filters.hide_sent_by_checks && summary.sent_by_check {
         return false;
     }
 
@@ -15615,6 +15622,48 @@ pub(crate) mod tests {
         assert!(validate_delete_filters(&ListFilters {
             method: Some("POST".into()),
             hide_browser_requests: true,
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn what_checks_sent_is_hidden_only_when_asked() {
+        use crate::model::{AGENT_NOTE, FUZZER_NOTE, INPUTS_NOTE, REPLAY_NOTE, SCRIPT_NOTE};
+        let store = TransactionStore::new();
+        let mut live = store.subscribe();
+        for (path, notes) in [
+            ("/captured", vec![]),
+            ("/sent", vec![REPLAY_NOTE, AGENT_NOTE]),
+            ("/app.js", vec![SCRIPT_NOTE]),
+            ("/checked", vec![INPUTS_NOTE, AGENT_NOTE]),
+            ("/tried", vec![FUZZER_NOTE]),
+        ] {
+            let mut row = test_record("example.com");
+            row.path = path.into();
+            row.notes = notes.into_iter().map(String::from).collect();
+            let is_a_guess = row.is_a_guess();
+            store.insert(row).await;
+            let told = live.recv().await.unwrap().summary;
+            assert_eq!(told.sent_by_check, is_a_guess, "{path}");
+        }
+        for sort_key in ["index", "path"] {
+            let mut filters = ListFilters {
+                sort_key: Some(sort_key.into()),
+                sort_direction: Some("asc".into()),
+                ..Default::default()
+            };
+            assert_eq!(store.list_page(&filters).await.filtered_total, Some(5));
+            filters.hide_sent_by_checks = true;
+            let shown = store.list_page(&filters).await;
+            assert_eq!((shown.total, shown.filtered_total), (5, Some(3)));
+            let mut paths: Vec<_> = shown.items.iter().map(|row| row.path.as_str()).collect();
+            paths.sort_unstable();
+            assert_eq!(paths, ["/app.js", "/captured", "/sent"]);
+        }
+        assert!(validate_delete_filters(&ListFilters {
+            method: Some("GET".into()),
+            hide_sent_by_checks: true,
             ..Default::default()
         })
         .is_err());

@@ -447,8 +447,8 @@ fn page_continuation_constraint() -> Value {
 }
 
 /// Mirrors serialized TransactionSummary, including omitted versus null fields.
-/// `browser_request`, `has_jwt`, `operation` and `answer_open` came after this
-/// schema was closed, and saved.v1 omits them.
+/// `browser_request`, `sent_by_check`, `has_jwt`, `operation` and `answer_open`
+/// came after this schema was closed, and saved.v1 omits them.
 pub fn transaction_summary_schema() -> Value {
     let number = unsigned_schema(0, u64::MAX);
     object(
@@ -1069,6 +1069,7 @@ mod tests {
             note_preview: None,
             annotation_revision: 0,
             browser_request: false,
+            sent_by_check: false,
             operation: None,
             answer_open: false,
             has_jwt: false,

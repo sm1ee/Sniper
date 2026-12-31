@@ -294,6 +294,9 @@ server has updated it. Use the persistent profile, which keeps the newer server.
   **Filter** to see it. Such a request says in its headers that no page made it.
   Over plain HTTP a browser leaves those headers out, so a few still show. One to
   a host that your Scope names always shows, and so does one of an Electron app.
+- To read what the app did without what Sniper tried, untick **Show requests
+  sent by checks** there. The list then leaves out what the checks, the Fuzzer
+  and Active Scan sent.
 
 ## Sending traffic through another proxy
 
@@ -359,8 +362,8 @@ The result is a JSON array. In short, the two requests above are:
 ```
 
 `capture http list` also takes `--host`, `--method`, `--status`,
-`--status-range`, `--mime`, `--since`, `--hide-browser-requests` and `--query`,
-plus `--page` for pagination metadata. `--query` matches request metadata only: method, host,
+`--status-range`, `--mime`, `--since`, `--hide-browser-requests`,
+`--hide-sent-by-checks` and `--query`, plus `--page` for pagination metadata. `--query` matches request metadata only: method, host,
 path, status and MIME type. To find a value in headers or bodies, search:
 
 ```bash

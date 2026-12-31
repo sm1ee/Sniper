@@ -26,6 +26,7 @@ function createDefaultFilterSettings() {
     },
     hiddenExtensions: "png,ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif",
     hideBrowserRequests: true,
+    hideSentByChecks: false,
     port: "",
     colorTags: new Set(),
   };
@@ -1146,7 +1147,7 @@ for (const id of `
   filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
   filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
   filterColorRed filterColorOrange filterColorYellow filterColorGreen filterColorBlue filterColorPurple
-  filterHiddenExtensions filterHideBrowserRequests filterPort colorTagFilter interceptQueueShell
+  filterHiddenExtensions filterHideBrowserRequests filterSentByChecks filterPort colorTagFilter interceptQueueShell
   interceptQueueSelectionStatus interceptTableBody interceptDetailPanel interceptDetailTitle interceptDetailRetryButton
   interceptDetailStatus interceptRequestHighlight interceptRequestEditor interceptMeta
   interceptSearchInput interceptSearchMeta forwardInterceptButton dropInterceptButton
@@ -7269,6 +7270,7 @@ function createHistoryQueryState() {
     mimeTypes: selectedMimeTypes(filters),
     hiddenExtensions: String(filters.hiddenExtensions || "").trim(),
     hideBrowserRequests: !!filters.hideBrowserRequests,
+    hideSentByChecks: !!filters.hideSentByChecks,
     port: String(filters.port || "").trim(),
     colorTags,
     // The colour filter also gathers rows HTTP history tints for their findings.
@@ -7391,6 +7393,7 @@ function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, af
   params.set("mime_types", queryState.mimeTypes.join(","));
   if (queryState.hiddenExtensions) params.set("hidden_extensions", queryState.hiddenExtensions);
   if (queryState.hideBrowserRequests) params.set("hide_browser_requests", "true");
+  if (queryState.hideSentByChecks) params.set("hide_sent_by_checks", "true");
   if (queryState.port) params.set("port", queryState.port);
   if (queryState.colorTags.length) params.set("color_tags", queryState.colorTags.join(","));
   if (queryState.findingColor) params.set("finding_color", queryState.findingColor);
@@ -11120,6 +11123,7 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   if (filters.hideWithoutResponses && !item.has_response) return false;
   if (filters.onlyParameterized && !String(item.path || "").includes("?")) return false;
   if (filters.onlyNotes && !item.note_count && !item.has_user_note) return false;
+  if (filters.hideSentByChecks && item.sent_by_check) return false;
   // As is_the_browsers_own in src/scope.rs: the Scope may name its host.
   if (filters.hideBrowserRequests && item.browser_request
     && !(state.runtime?.scope_patterns?.length && isInScopeHost(item.host))) return false;
@@ -32148,7 +32152,7 @@ function openFilterModal(target) {
   els.filterInScopeOnly?.closest?.("label")?.classList.toggle("hidden", forMap);
   els.filterOnlyNew?.closest?.("label")?.classList.toggle("hidden", forMap);
   // The map never has them.
-  els.filterHideBrowserRequests?.closest?.("label")?.classList.toggle("hidden", forMap);
+  for (const it of [els.filterHideBrowserRequests, els.filterSentByChecks]) it?.closest?.("label")?.classList.toggle("hidden", forMap);
   els.filterColorRed?.closest?.("section")?.classList.toggle("hidden", forMap);
   filterSettingsReturnFocus = document.activeElement;
   filterSettingsEditedControls.clear();
@@ -32372,6 +32376,7 @@ function sanitizeHttpFilterSettings(candidate) {
     status: sanitizeHttpBooleanMap(filters.status, defaults.status),
     hiddenExtensions: truncateUiSettingsText(String(filters.hidden_extensions ?? filters.hiddenExtensions ?? defaults.hiddenExtensions).trim()),
     hideBrowserRequests: Boolean(filters.hide_browser_requests ?? filters.hideBrowserRequests ?? defaults.hideBrowserRequests),
+    hideSentByChecks: Boolean(filters.hide_sent_by_checks ?? filters.hideSentByChecks ?? defaults.hideSentByChecks),
     port: truncateUiSettingsText(String(filters.port ?? defaults.port).trim()),
     colorTags: sanitizeHttpColorTags(filters.color_tags ?? filters.colorTags),
   };
@@ -32398,6 +32403,7 @@ function serializeHttpFilterSettings(source = state.filterSettings) {
     },
     hidden_extensions: filters.hiddenExtensions,
     hide_browser_requests: filters.hideBrowserRequests,
+    hide_sent_by_checks: filters.hideSentByChecks,
     port: filters.port,
     color_tags: [...filters.colorTags],
   };
@@ -33705,6 +33711,7 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterStatusOther, filters.status.other);
   update(els.filterHiddenExtensions, filters.hiddenExtensions);
   update(els.filterHideBrowserRequests, filters.hideBrowserRequests);
+  update(els.filterSentByChecks, !filters.hideSentByChecks);
   update(els.filterPort, filters.port);
   for (const color of HTTP_COLOR_TAG_ORDER) update(filterColorInput(color), filters.colorTags.has(color));
   syncColorTagFilterUI();
@@ -33757,6 +33764,7 @@ function applyFilterSettings() {
     status: nextStatus,
     hiddenExtensions: els.filterHiddenExtensions.value.trim(),
     hideBrowserRequests: els.filterHideBrowserRequests.checked,
+    hideSentByChecks: !els.filterSentByChecks.checked,
     port: els.filterPort.value.trim(),
   };
   if (state.filterModalTarget === "serviceMap") {
@@ -33814,6 +33822,7 @@ function serviceMapFilterQuery(filters = sanitizeHttpFilterSettings(state.servic
 function describeHttpFilters(filters) {
   const parts = [];
   const hidden = String(filters.hiddenExtensions || "").split(",").map((value) => value.trim()).filter(Boolean);
+  if (filters.hideSentByChecks) hidden.unshift("requests of checks");
   if (filters.hideBrowserRequests) hidden.unshift("browser requests");
   if (hidden.length) parts.push(`hiding ${hidden.slice(0, 3).join(", ")}${hidden.length > 3 ? ` +${hidden.length - 3}` : ""}`);
   const mimeOff = Object.entries(SERVICE_MAP_FILTER_MIME_LABELS).filter(([key]) => filters.mime?.[key] === false).map(([, label]) => label);
