@@ -426,6 +426,31 @@ fn a_password_in_a_text_is_seen_behind_a_line_break() {
     }
 }
 
+// The names are longer than the ones that a report had before the values were tried.
+#[test]
+fn a_password_is_hidden_wherever_its_element_stands() {
+    let security = "<Auth><u>bob</u><p>sunshine</p></Auth>";
+    let soap = format!(
+        "<s:Envelope {SOAP}><s:Header>{security}</s:Header><s:Body><Find><q>shoe</q></Find></s:Body></s:Envelope>"
+    );
+    let of = |inner: &str| format!("<Request>{inner}<item>shoe</item></Request>");
+    let many: String = (0..6)
+        .map(|at| format!("<pin{at}>a&amp;b{at}</pin{at}>"))
+        .collect();
+    for (body, tried) in [
+        (of(security), "Request/item"),
+        (soap, "Find/q"),
+        (
+            of(&format!("{many}<password>sunshine</password>")),
+            "Request/item",
+        ),
+    ] {
+        let (names, hidden) = tried_and_hidden("text/xml", &body);
+        assert_eq!(names, tried, "{body}");
+        assert!(hidden.contains(&"sunshine".into()), "{body}: {hidden:?}");
+    }
+}
+
 // A report has the body as it was sent.
 #[test]
 fn a_password_of_xml_is_hidden_however_it_is_written() {

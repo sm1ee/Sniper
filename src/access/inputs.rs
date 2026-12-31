@@ -175,6 +175,10 @@ impl Input {
         is_an_id(&self.value)
     }
 
+    fn stands_in_the_body(&self) -> bool {
+        !matches!(self.part, Part::Path | Part::Query)
+    }
+
     /// The request with these texts before and after the value, which stays as
     /// it is written.
     fn put(&self, request: &AtOnceRequest, before: &str, after: &str) -> AtOnceRequest {
@@ -319,6 +323,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         it.map_err(|why| no_xml = Some(format!("the XML body ({why})")))
             .ok()
     });
+    let is_xml = xml.is_some();
     if let Some(xml) = xml {
         found.extend(xml.found);
         (paths, asks_for, dtd) = (xml.shown, xml.asks_for, xml.dtd);
@@ -339,14 +344,9 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     }
     let writes = !matches!(&*request.method, "GET" | "HEAD");
     let is_a_user = |it: &Input| {
-        let name = it.name.to_ascii_lowercase();
-        // In XML there is always more around it.
-        let name = match it.part {
-            Part::Xml(_) => name.rsplit('.').next().unwrap_or_default(),
-            _ => &name,
-        };
+        let name = own_name(it, is_xml).to_ascii_lowercase();
         // `login_username` too.
-        matches!(name, "u" | "user") || name.ends_with("username")
+        matches!(&*name, "u" | "user") || name.ends_with("username")
     };
     let has_user = found.iter().any(is_a_user);
     // What the document asks for says as much as the address.
@@ -356,6 +356,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         writes,
         has_user,
         is_graphql,
+        is_xml,
         fields,
     };
     let is_left_out = |it: &Input| {
@@ -374,7 +375,20 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
     let signs_in = (signs_in_on(path) || signs_in_on(&asks_for) || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
-    let secrets = accounts.secrets(&request.headers, &found, signs_in);
+    let mut secrets = accounts.secrets(&request.headers, &found, signs_in);
+    if is_xml {
+        // A report has the body as it was sent: `a&amp;b`.
+        let as_sent = |it: &Input| {
+            let text = &body[it.at.clone()];
+            let is_its = |its: &&Secret| its.value == it.value && text != it.value;
+            let mut its = secrets.iter().find(is_its)?.clone();
+            its.value = text.to_string();
+            Some(its)
+        };
+        let in_body = found.iter().filter(|it| it.stands_in_the_body());
+        let more: Vec<_> = in_body.filter_map(as_sent).collect();
+        secrets.extend(more);
+    }
     if no_xml.is_some() {
         let in_xml = found
             .iter_mut()
@@ -390,9 +404,9 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let is_known = |it: &Input| it.part != Part::Raw || is_left_out(it);
     let (mut found, mut raw): (Vec<_>, Vec<_>) = found.into_iter().partition(is_known);
     // By where it stands in the body.
-    let path_of = |it: &Input| match it.part {
-        Part::Path | Part::Query => None,
-        _ => paths.get(&it.at.start),
+    let path_of = |it: &Input| {
+        let path = paths.get(&it.at.start);
+        path.filter(|_| it.stands_in_the_body())
     };
     let mut seen = HashSet::new();
     let mut is_new = |it: &Input| seen.insert(path_of(it).unwrap_or(&it.name).clone());
@@ -420,6 +434,13 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         signs_in,
         dtd,
     }
+}
+
+/// The name that a value has by itself. In XML there is always more around it.
+fn own_name(it: &Input, is_xml: bool) -> &str {
+    let name = Some(&*it.name).filter(|_| is_xml && it.stands_in_the_body());
+    let name = name.and_then(|it| it.rsplit('.').next());
+    name.unwrap_or(&it.name)
 }
 
 /// Whether it signs in or is against forgery: a wrong password sixteen times

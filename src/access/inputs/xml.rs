@@ -233,21 +233,12 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         xml.shown.insert(it.at.start, shown);
         let from = usize::from(!is_beside && parts.len() > 1);
         let said: Vec<_> = parts[from..].iter().map(|(_, it)| &**it).collect();
-        let input = Input {
+        xml.found.push(Input {
             name: said.join("."),
             part,
             at: it.at.clone(),
             value: value(it),
-        };
-        // What hides a password in a report looks for it as it is written, too.
-        let written = Input {
-            part: Part::Raw,
-            value: body[it.at.clone()].to_string(),
-            ..input.clone()
-        };
-        let is_another = written.value != input.value;
-        xml.found.push(input);
-        xml.found.extend(is_another.then_some(written));
+        });
     }
     Ok(xml)
 }

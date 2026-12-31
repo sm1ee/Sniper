@@ -284,6 +284,7 @@ pub(super) struct Accounts<'a> {
     pub writes: bool,
     pub has_user: bool,
     pub is_graphql: bool,
+    pub is_xml: bool,
     /// The fields for a password in the page that the request came from.
     pub fields: &'a HashSet<String>,
 }
@@ -301,10 +302,11 @@ impl Accounts<'_> {
         match it.part {
             Part::Path => is_about_a_code(&self.path[..it.at.start]),
             _ => {
-                self.fields.contains(&it.name)
+                let alone = own_name(it, self.is_xml);
+                self.fields.contains(alone)
                     || is_of_an_account(&it.name)
                     || is_code && !is_a_token(&it.name)
-                    || self.has_user && matches!(&*it.name, "p" | "response")
+                    || self.has_user && matches!(alone, "p" | "response")
             }
         }
     }
