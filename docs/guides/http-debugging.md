@@ -1036,16 +1036,17 @@ changes nothing. The first one that the server lets through is the one that the 
 out from.
 
 - Where the server lets none through, a browser does not send the write, and neither does
-  Sniper. Only a POST with a form or plain text needs no question, and goes out in any case.
-- What such a page cannot know, such as `X-CSRF-Token`, stays behind, and the result says
-  so. Where that is a header that holds the server back, such as `If-Match` or
-  `Idempotency-Key`, nothing goes out.
+  Sniper. Only a POST with a form or plain text and no header of the app needs no question,
+  and goes out in any case.
+- The write keeps all that it has, as without what names the thing it could change more
+  than that one. A cookie that a browser holds back stays behind, and the dialog names it
+  before the start, as `goes` of `--dry-run` does.
 - It is a finding when the answer to the write allows that origin too, and is like the one
   that you got: **Medium**, or **Low** for a subdomain, a page over http, or an answer with
   only a true or false in it. It is not sent signed out, and there is no **Retest**, as
   either would send it once more.
-- A token in the address or the body goes out as it is. The result is unclear then, and
-  names it, as such a page has to know it.
+- A token in the address, the body or a header, such as `X-CSRF-Token`, goes along too. The
+  result is unclear then, and names it, as such a page has to know it.
 
 **Leave the POST out** asks by OPTIONS alone. An origin that is let through is a lead then,
 and no finding. The result is about the answer. Whether the write took effect is

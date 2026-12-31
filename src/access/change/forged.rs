@@ -203,7 +203,7 @@ pub(super) async fn forge(
 /// Those of its headers without which a write can do more: a payment would go a second
 /// time, a change of one field take the rest away, and a form that is only looked at be
 /// saved.
-pub(in crate::access) fn guards(without: &[String]) -> Vec<String> {
+fn guards(without: &[String]) -> Vec<String> {
     const HOLD_BACK: [&str; 10] = [
         "idempoten",
         "paypal-request-id",

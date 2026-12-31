@@ -24,10 +24,10 @@
     choice: { label: ({ asks, method }) => asks && `Leave the ${method} out`, asks: { ask_only: true } },
     changes: ({ asks, planned }) => planned > asks,
     sends: (plan) => {
-      const { asks, planned, method, sign_in: name } = plan;
+      const { asks, planned, method, sign_in: name, goes } = plan;
       if (!asks) return root.SniperAround.sendsLine(plan);
       const then = planned > asks ? `, then the ${method} once` : "";
-      return `OPTIONS ${asks === 1 ? "once" : `${asks} times`}${then} at most${name ? `, as ${name}` : ""}.`;
+      return `OPTIONS ${asks === 1 ? "once" : `${asks} times`}${then} at most${name ? `, as ${name}` : ""}.${goes ? ` ${goes}` : ""}`;
     },
     lines: () => [],
     next,

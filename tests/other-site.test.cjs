@@ -41,6 +41,9 @@ test("a write is counted apart, and the person can leave it out", async () => {
   const { it, page } = await dialog({ says: "OPTIONS allows none of 6 origins of another site.", method: "POST" }, count);
   assert.deepEqual(page.lines(), ["POST /api/me", "OPTIONS 6 times, then the POST once at most, as ada."]);
   assert.equal(page.warning(), " This can change data.");
+  const goes = "From another site it goes without the cookie project.";
+  const { page: held } = await dialog({ says: "" }, (asked) => ({ ...count(asked), goes }));
+  assert.equal(held.lines()[1], `OPTIONS 6 times, then the POST once at most, as ada. ${goes}`);
   const [box] = page.all("input");
   assert.equal(box.type, "checkbox");
   assert.equal(page.all("label")[0].children[1].textContent, "Leave the POST out");

@@ -140,11 +140,11 @@ impl Site {
         Self { app, seen }
     }
 
-    async fn captured(&self, sent: &Sent, host: &str, set: Option<&str>) -> Uuid {
+    async fn captured(&self, sent: &Sent, host: &str, set: &[&str]) -> Uuid {
         let message = |headers: &HeaderMap, body: &str| {
             MessageRecord::from_headers_and_body(headers, body.as_bytes(), body.len())
         };
-        let set: Vec<_> = set.map(|it| ("set-cookie", it)).into_iter().collect();
+        let set: Vec<_> = set.iter().map(|it| ("set-cookie", *it)).collect();
         let record = TransactionRecord::http(
             Utc::now(),
             sent.method.to_string(),
@@ -330,14 +330,38 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
                 open,
             )
         },
+        // Without a field of it a write can reach more than the one thing.
         Case {
-            came: "found",
-            says: "medium: Any site can read the answer to this POST with the person's cookies: it allows http://{random}.example.net with credentials. It went without x-csrf-token.",
+            came: "unclear",
+            says: "It allows http://{random}.example.net with credentials. Such a page has to know the header x-csrf-token.",
             count: (1, 1),
             ..case(
-                "a token in a header stays behind",
+                "a token in a header goes along",
                 also(sends_json("POST"), "X-CSRF-Token", "9f8e7d6c5b4a"),
                 open,
+            )
+        },
+        Case {
+            came: "unclear",
+            says: "It allows http://{random}.example.net with credentials. Such a page has to know the header x-org-id.",
+            count: (1, 1),
+            ..case(
+                "a header that names the thing",
+                also(form(), "X-Org-Id", "7f3a9c1e5b8d2046af13"),
+                open,
+            )
+        },
+        Case {
+            came: "found",
+            says: found,
+            count: (1, 1),
+            ..case(
+                "a form with a header of the app",
+                also(form(), "X-Requested-With", "XMLHttpRequest"),
+                |it| match it.asks() || it.header("x-requested-with") == "XMLHttpRequest" {
+                    true => it.allows(200, SAVED),
+                    false => it.allows(200, "<html>page</html>"),
+                },
             )
         },
         Case {
@@ -408,7 +432,7 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
     let mut wrong = Vec::new();
     for case in table {
         let site = Site::with(case.shop).await;
-        let id = site.captured(&case.sent, HOST, case.set).await;
+        let id = site.captured(&case.sent, HOST, case.set.as_slice()).await;
         let shown = site.asked(id, case.ask_only, true).await.unwrap();
         assert!(
             site.seen.lock().unwrap().is_empty(),
@@ -447,6 +471,10 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
                 (case.sent.path, case.sent.body)
             );
             assert_eq!(write.header("cookie"), ADA);
+            for (name, value) in &case.sent.headers {
+                let is_its_own = *name == "origin" || write.header(name) == *value;
+                assert!(is_its_own, "{}: {name}", case.name);
+            }
             assert!(!write.header("origin").contains("http://app.example.com/"));
             assert_ne!(write.header("origin"), "http://app.example.com");
         }
@@ -471,23 +499,50 @@ async fn a_header_of_the_app_is_asked_for_and_goes_along() {
     let mut sent = also(sends_json("PUT"), "X-Client", "web");
     sent = also(sent, "If-None-Match", "*");
     sent = also(sent, "Authorization-Token", "9f8e7d6c5b4a3f2e1d0c9b8a");
-    let id = site.captured(&sent, HOST, Some(NONE)).await;
+    let id = site.captured(&sent, HOST, &[NONE]).await;
     let answer = site.asked(id, false, false).await.unwrap();
-    let went = " It went without authorization-token. ";
-    assert!(answer["says"].as_str().unwrap().contains(went), "{answer}");
+    let needs = " Such a page has to know the header authorization-token.";
+    assert!(
+        answer["says"].as_str().unwrap().ends_with(needs),
+        "{answer}"
+    );
     let seen = site.seen.lock().unwrap();
     let names = seen[0].header("access-control-request-headers");
-    assert_eq!(names, "content-type,if-none-match,x-client");
+    assert_eq!(
+        names,
+        "authorization-token,content-type,if-none-match,x-client"
+    );
     assert_eq!(seen[0].header("x-client"), "");
     let write = &seen[1];
-    let its = [
-        "x-client",
-        "if-none-match",
-        "content-type",
-        "authorization-token",
-    ];
-    let its = its.map(|name| write.header(name));
-    assert_eq!(its, ["web", "*", "application/json", ""]);
+    let its = ["x-client", "if-none-match", "content-type"].map(|name| write.header(name));
+    assert_eq!(its, ["web", "*", "application/json"]);
+}
+
+/// A browser holds it back, and it can be what names the thing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cookie_that_stays_behind_is_told_before() {
+    let site = Site::with(|it| it.allows(200, SAVED)).await;
+    let mut sent = form();
+    sent.headers[0].1 = "sid=3f9a8b7c6d5e4f3a2b1c; project=7";
+    let project = "project=7; Path=/; SameSite=Lax";
+    let id = site.captured(&sent, HOST, &[NONE, project]).await;
+    let shown = site.asked(id, false, true).await.unwrap();
+    let goes = "From another site it goes without the cookie project.";
+    assert_eq!(shown["goes"], goes);
+    assert_eq!(
+        site.asked(id, true, true).await.unwrap()["goes"],
+        Value::Null
+    );
+    let answer = site.asked(id, false, false).await.unwrap();
+    let went = " It went without the cookie project. ";
+    assert!(answer["says"].as_str().unwrap().contains(went), "{answer}");
+    assert_eq!(site.seen.lock().unwrap()[1].header("cookie"), ADA);
+    // From a subdomain they all go along.
+    let id = site.captured(&sent, HOST, &[LAX, project]).await;
+    assert_eq!(
+        site.asked(id, false, true).await.unwrap()["goes"],
+        Value::Null
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -503,13 +558,12 @@ async fn nothing_goes_out_that_no_other_site_can_send() {
     };
     let at = site.app.shop.to_string();
     for (sent, host, set, why) in [
-        (also(form(), "If-Match", "\"7\""), HOST, NONE, "Another site cannot send if-match. The server can do more without that, so nothing goes out."),
         (bearer, HOST, NONE, "This request signs in by its authorization header, which a browser does not send by itself."),
         (not, HOST, NONE, "This is for a GET, POST, PUT, PATCH, DELETE or a WebSocket that got its answer."),
         // An address has no subdomain, from which alone the cookie would go along.
         (form(), &*at, LAX, "The cookie sid is SameSite=Lax, so a browser does not send it from another site."),
     ] {
-        let id = site.captured(&sent, host, Some(set)).await;
+        let id = site.captured(&sent, host, &[set]).await;
         assert_eq!(site.asked(id, false, true).await, Err(why.to_string()));
         assert_eq!(site.asked(id, false, false).await, Err(why.to_string()));
     }
@@ -518,7 +572,7 @@ async fn nothing_goes_out_that_no_other_site_can_send() {
         body: "",
         ..form()
     };
-    let id = site.captured(&get, HOST, Some(NONE)).await;
+    let id = site.captured(&get, HOST, &[NONE]).await;
     let why = "A browser asks nothing before a GET.";
     assert_eq!(site.asked(id, true, false).await, Err(why.to_string()));
     assert!(site.seen.lock().unwrap().is_empty());

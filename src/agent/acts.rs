@@ -1444,6 +1444,9 @@ async fn other_site(
                 }
             };
             detail += &format!("OPTIONS {times}{then} at most");
+            if let Some(goes) = plan.goes() {
+                detail += &format!("\n{goes}");
+            }
         }
         None => {
             let count = count_of(plan.sends(), "request");

@@ -14,9 +14,9 @@ pub(crate) struct Write {
     /// The headers that a browser asks the server for, or None where it sends such a
     /// write without asking.
     asks_for: Option<Vec<String>>,
-    /// Those of the app that go along: such a page can say them too.
+    /// Those of the app, which all go along: without one a write can reach more than
+    /// the one thing.
     own: Vec<HeaderRecord>,
-    without: Vec<String>,
     /// The names of what such a page has to know.
     needs: Vec<String>,
     /// Whether only the server is asked, as the person said.
@@ -28,63 +28,51 @@ pub(super) fn is_write(method: &str) -> bool {
 }
 
 impl Write {
-    /// The error says why nothing goes out.
     pub(super) fn of(
         was: TransactionRecord,
         request: &mut EditableRequest,
         ask_only: bool,
-    ) -> Result<Self, String> {
+    ) -> Self {
         // `If-None-Match: *` keeps a PUT from taking the place of what is there.
         let conditions = was.request.headers.iter().filter(|it| is_conditional(it));
         request.headers.extend(conditions.cloned());
         let kind = request.content_type().unwrap_or_default();
         let media = kind.split(';').next().unwrap_or_default().trim();
-        let is_simple = request.method == "POST"
-            && [
-                "",
-                "text/plain",
-                "multipart/form-data",
-                "application/x-www-form-urlencoded",
-            ]
-            .contains(&&*media.to_ascii_lowercase());
-
-        let (mut own, mut without) = (Vec::new(), Vec::new());
-        for header in &request.headers {
-            let name = header.name.trim().to_ascii_lowercase();
-            let is_browsers = OF_A_BROWSER.contains(&&*name)
+        let is_plain = [
+            "",
+            "text/plain",
+            "multipart/form-data",
+            "application/x-www-form-urlencoded",
+        ]
+        .contains(&&*media.to_ascii_lowercase());
+        let is_own = |it: &&HeaderRecord| {
+            let name = it.name.trim().to_ascii_lowercase();
+            !(OF_A_BROWSER.contains(&&*name)
                 || OF_ITS_KIND.contains(&&*name)
                 || name.starts_with("sec-")
-                || name == "transfer-encoding";
-            if is_browsers {
-                continue;
-            }
-            // Without a header of its own a browser asks for nothing.
-            match is_simple || is_secret(&name, &header.value) || signs_in(&name, &header.value) {
-                true => without.push(header.name.trim().to_string()),
-                false => own.push(header.clone()),
-            }
-        }
-        let guards = change::guards(&without);
-        if !guards.is_empty() {
-            return Err(format!(
-                "Another site cannot send {}. The server can do more without that, so nothing goes out.",
-                guards.join(", ")
-            ));
-        }
+                || name == "transfer-encoding")
+        };
+        let own: Vec<_> = request.headers.iter().filter(is_own).cloned().collect();
+        // Without a header of its own a browser asks for nothing.
+        let is_simple = request.method == "POST" && is_plain && own.is_empty();
+        let mut needs = change::needs(request);
+        let is_known =
+            |it: &&HeaderRecord| !is_secret(&it.name, &it.value) && !signs_in(&it.name, &it.value);
+        let secret = own.iter().filter(|it| !is_known(it));
+        needs.extend(secret.map(|it| format!("the header {}", it.name.trim())));
         let names = own.iter().map(|it| it.name.trim().to_ascii_lowercase());
         let mut names: Vec<_> = names
             .chain((!media.is_empty()).then(|| "content-type".to_string()))
             .collect();
         names.sort();
         names.dedup();
-        Ok(Self {
-            needs: change::needs(request),
+        Self {
+            needs,
             was: Arc::new(was),
             asks_for: (!is_simple).then_some(names),
             own,
-            without,
             ask_only,
-        })
+        }
     }
 
     pub(super) fn sends(&self) -> usize {
@@ -290,12 +278,11 @@ impl Run {
         }
         let got = format!("it allows {} with credentials", from.value);
         let gets = capital(&got);
-        let mut without = write.without.clone();
         let stayed = held.iter().filter(|it| is_held(&it.name));
-        without.extend(stayed.map(|it| format!("the cookie {}", it.name)));
+        let without = named(stayed);
         let without = match without.is_empty() {
             true => String::new(),
-            false => format!(" It went without {}.", without.join(", ")),
+            false => format!(" It went without {without}."),
         };
         let unclear = |says: String| Ok(Said::new(Came::Unclear, says + &without).by(&row));
         let [was, now] =

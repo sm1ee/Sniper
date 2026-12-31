@@ -14530,6 +14530,14 @@ mod tests {
         (write.id, write.method) = (Uuid::new_v4(), "POST".to_string());
         write.request.body_preview = r#"{"name":"Ada","password":"9f8e7d6c5b4a"}"#.to_string();
         write.request.body_size = write.request.body_preview.len();
+        write.request.headers[0].value += "; project=7";
+        write.response = Some(MessageRecord {
+            headers: vec![HeaderRecord {
+                name: "Set-Cookie".to_string(),
+                value: "project=7; SameSite=Lax".to_string(),
+            }],
+            ..write.request.clone()
+        });
         let request = write.id;
         session.store.insert(write).await;
         let ends = [
@@ -14537,7 +14545,7 @@ mod tests {
             (
                 false,
                 "a POST",
-                "\n\n{\"name\":\"Ada\",\"password\":\"[hidden]\"}\n\nOPTIONS 3 times, then the POST once at most",
+                "\n\n{\"name\":\"Ada\",\"password\":\"[hidden]\"}\n\nOPTIONS 3 times, then the POST once at most\nFrom another site it goes without the cookie project.",
             ),
         ];
         for (only, what, ends) in ends {

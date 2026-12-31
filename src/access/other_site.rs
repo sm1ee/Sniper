@@ -736,7 +736,7 @@ impl TryOtherSite {
                     return Err(why.unwrap_or_default().trim().to_string());
                 }
                 let request = &mut request.request;
-                Some(Arc::new(Write::of(captured, request, self.ask_only)?))
+                Some(Arc::new(Write::of(captured, request, self.ask_only)))
             }
             false => None,
         };
@@ -755,10 +755,21 @@ impl TryOtherSite {
 }
 
 impl Plan {
-    /// The request that is tried, and whose sign-in it gets: the values can be
-    /// newer by the time it goes out.
+    /// The request that is tried, whose sign-in it gets, and without what it goes: the
+    /// values can be newer by the time it goes out.
     pub(crate) fn reads(&self) -> Value {
-        serde_json::json!((self.request.source_transaction_id, &self.sign_in))
+        let id = self.request.source_transaction_id;
+        serde_json::json!((id, &self.sign_in, self.goes()))
+    }
+
+    /// Without which cookies a write goes, in a sentence for who is asked before: one
+    /// can be what names the thing.
+    pub(crate) fn goes(&self) -> Option<String> {
+        let goes_out = self.write.as_ref().is_some_and(|it| it.sends() > 0);
+        let is_held = self.origins.iter().any(|it| !it.is_same_site);
+        let [held, _] = may_stay(&self.cookies);
+        let goes_without = goes_out && is_held && !held.is_empty();
+        goes_without.then(|| format!("From another site it goes without {}.", named(&held)))
     }
 
     /// The most requests that go out: it as it is first and last, and once more
@@ -787,6 +798,12 @@ fn may_stay(cookies: &[Cookie]) -> [Vec<Cookie>; 2] {
     held.sort_by_key(|it| !it.signs_in);
     let unsure = all(|it| it.goes == Goes::Unknown && !it.signs_in);
     [held, unsure.collect()]
+}
+
+fn named<'a>(cookies: impl IntoIterator<Item = &'a Cookie>) -> String {
+    let names = cookies.into_iter();
+    let names = names.map(|it| format!("the cookie {}", it.name));
+    names.collect::<Vec<_>>().join(", ")
 }
 
 // ── The run ──
@@ -1593,6 +1610,9 @@ async fn checked(
     if asked.preview {
         answer["preview"] = true.into();
         answer["planned"] = plan.sends().into();
+        if let Some(goes) = plan.goes() {
+            answer["goes"] = goes.into();
+        }
         return Ok(answer);
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
