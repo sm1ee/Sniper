@@ -296,7 +296,7 @@ test("Edit… sends what was changed alone, and reads the list and the detail ag
   const saved = { id: "a", record_id: "r-a", rule_id: "", category: "header", severity: "medium", title: "Missing header", detail: "The rule says this.", note: "Ask Bob." };
   const own = { ...saved, id: "b", rule_id: "agent:you", category: "you", title: "A guess", detail: "At first sight.", note: undefined };
   const control = () => ({ value: "", focused: 0, focus() { this.focused += 1; }, addEventListener() {} });
-  const open = async (finding, change) => {
+  const open = async (finding, change, state = {}) => {
     const f = { sent: [], told: [], read: [], loads: 0, closed: 0 };
     const elements = { title: control(), severity: control(), note: control() }, about = {};
     const button = { classList: { add() {}, remove() {} } }, form = { elements, querySelector: () => button, addEventListener() {} };
@@ -304,7 +304,7 @@ test("Edit… sends what was changed alone, and reads the list and the detail ag
     const c = loadFunctions(["editFinding", "askForFinding", "isAddedFinding", "saveFindingEdit", "withButtonProgress", "requireOkResponse", "sessionQueryPath", "severityLabel"], {
       BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, URLSearchParams, findingsLoadGeneration: 1, findingsLoadPromise: {}, selectedFindingId: finding.id,
       SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 }, handleFindingActionError: (error) => { throw error; },
-      document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null,
+      state, document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null,
       openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
       showToast: (message) => f.told.push(message),
       async loadFindings() { assert.equal(c.findingsLoadPromise, null); f.loads += 1; },
@@ -333,4 +333,7 @@ test("Edit… sends what was changed alone, and reads the list and the detail ag
   assert.deepEqual(f.sent[0][1], { session_id: "session-a", id: "b", title: "Any order can be read", note: "" });
   f = await open(saved, () => {});
   assert.deepEqual([f.sent.length, f.closed], [0, 1]);
+  // Its row stands for three, and this is one of them.
+  f = await open({ ...saved, path: "/a" }, () => {}, { _findingsGroups: new Map([["a", { findings: [{}, {}, {}] }]]) });
+  assert.equal(f.shown[3], "Missing header. 1 of 3: /a");
 });

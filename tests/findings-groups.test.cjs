@@ -153,6 +153,25 @@ test("a finding that comes in does not take the one that is read from the screen
   assert.equal(f.selected(), "/a");
 });
 
+// One of three was called Low, and the whole row said Low ×3 until it was left.
+test("a row says what its most severe finding is while a lesser one of it is read", () => {
+  const medium = { severity: "medium" }, title = "Traceback";
+  const all = [finding(title, "/a", medium), finding("Other", "/x", medium), finding(title, "/b", medium), finding(title, "/c", medium)];
+  const f = fixture(all);
+  f.c.findingsSortKey = "severity";
+  f.click("/a", "row");
+  all[0].severity = "low";
+  f.c.renderFindings();
+  const severities = () => [...f.body.innerHTML.matchAll(/severity-badge severity-(\w+)/g)].map(([, name]) => name);
+  assert.deepEqual(f.rows(), ["Other /x", "+Traceback /b ×3", ">Traceback /c", ">Traceback /a"]);
+  assert.deepEqual([severities().join(), f.selected()], ["medium,medium,medium,low", "/a"]);
+  // It was chosen with another row, and the row closes all the same.
+  f.c.state._findingsChosen = all.map((it) => it.id);
+  assert.equal(f.key("ArrowLeft"), true);
+  assert.deepEqual(f.rows(), ["Other /x", "Traceback /b ×3"]);
+  assert.deepEqual([severities().join(), f.selected()], ["medium,medium", "/b"]);
+});
+
 test("another session starts with its rows closed", () => {
   const all = three(), f = fixture(all);
   f.click("/a");

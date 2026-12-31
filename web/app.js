@@ -14395,7 +14395,12 @@ function groupFindings(findings) {
   // chosen with it, out of a closed row.
   for (const id of [...(state._findingsChosen || []), selectedFindingId]) {
     const group = byId.get(id);
-    if (group && !open.has(group.key)) group.first = group.findings.find((finding) => finding.id === id);
+    if (!group || open.has(group.key)) continue;
+    const read = group.findings.find((finding) => finding.id === id);
+    // Less severe than another, by an edit perhaps, it cannot stand for the row:
+    // it is read under it.
+    if (rank(read) === rank(group.first)) group.first = read;
+    else if (id === selectedFindingId) open.add(group.key);
   }
   return findings.flatMap((finding) => {
     const { key, first, findings: all } = byId.get(finding.id);
@@ -14549,6 +14554,7 @@ function askForFinding(recordId, filled = {}, edited = null) {
   // The words of a rule stay, with a note beside them.
   const ofRule = Boolean(edited) && !isAddedFinding(edited), name = edited ? "Edit finding" : "Add finding";
   const written = edited && !ofRule ? edited.detail : filled.note;
+  const alike = edited && state._findingsGroups?.get(edited.id)?.findings.length;
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `
@@ -14571,7 +14577,7 @@ function askForFinding(recordId, filled = {}, edited = null) {
   const form = backdrop.querySelector("form");
   const { title, severity, note } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
   // A row that HTTP has not read has no name here.
-  backdrop.querySelector(".at-once-what").textContent = ofRule ? edited.title : item ? `${item.method} ${item.path.split("?")[0]}` : "";
+  backdrop.querySelector(".at-once-what").textContent = ofRule ? edited.title + (alike > 1 ? `. 1 of ${alike}: ${edited.path}` : "") : item ? `${item.method} ${item.path.split("?")[0]}` : "";
   const ready = () => { add.disabled = !title.value.trim(); };
   title.addEventListener("input", ready);
   if (filled.title) title.value = filled.title;
