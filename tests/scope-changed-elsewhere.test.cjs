@@ -5,7 +5,7 @@ const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 function fixture() {
-  const posts = [], notices = [], toasts = [];
+  const posts = [], notices = [], toasts = [], actions = [];
   // The server: it refuses a save that began from lists it no longer has.
   const server = { scope_patterns: ["a.example.com"], excluded_scope_patterns: ["no.example.com"], http_capture_enabled: true };
   const lists = ({ scope_patterns, excluded_scope_patterns }) => JSON.stringify([scope_patterns, excluded_scope_patterns]);
@@ -23,13 +23,15 @@ function fixture() {
   const document = { activeElement: null };
   const context = loadFunctions([
     "currentSessionId", "sessionQueryPath", "formatScopePatternsText", "scopePatternLines", "scopeLists", "syncTargetScopeDraft",
-    "saveTargetScope", "reloadScopeUnderDraft", "renderTarget", "savedOver", "changedElsewhere", "requireOkResponse",
+    "saveTargetScope", "changeSavedScope", "addHostToScope", "hostForScope", "hostMatchesScopePattern", "normalizeHostForMatching",
+    "hostWithoutPort", "asciiHost", "reloadScopeUnderDraft", "renderTarget", "savedOver", "changedElsewhere", "requireOkResponse",
     "readApiErrorMessage", "formatStructuredApiErrorMessage",
   ], {
     state, els, document, URLSearchParams, workspaceStateGeneration: 0, console: { error() {} },
     expectedActiveSessionIdForWrite: () => null, renderInterceptStatus() {}, renderProxySettings() {},
     renderTargetScopeBlock() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {}, writeRows() {},
-    showToast: (...args) => toasts.push(args),
+    showToast: (...args) => toasts.push(args), URL, fetch: async () => ({ ok: true, json: async () => ({ ...server }) }),
+    showActionToast: (...args) => actions.push(args),
     showChangedElsewhere: (message, reload) => notices.push({ message, reload }),
     postRuntimeSettings: async (_path, body) => {
       posts.push(body);
@@ -44,9 +46,9 @@ function fixture() {
     },
   });
   // The read alone; what it does with a draft has tests of its own.
-  context.loadTargetSiteMap = async () => {
+  context.loadTargetSiteMap = async (forced) => {
     state.runtime = { ...server };
-    context.syncTargetScopeDraft();
+    context.syncTargetScopeDraft(forced);
     context.renderTarget();
   };
   const type = (text, editor = els.targetScopeEditor) => {
@@ -55,7 +57,7 @@ function fixture() {
     state.targetScopeDirty = true;
     state.targetScopeEditorSessionId = "session-a";
   };
-  return { context, state, els, server, posts, notices, toasts, document, type, unsaved: () => !classes.has("hidden") };
+  return { context, state, els, server, posts, notices, toasts, actions, document, type, unsaved: () => !classes.has("hidden") };
 }
 
 test("a save does not take back an exclusion made elsewhere, and Reload keeps both", async () => {
@@ -97,7 +99,7 @@ test("a draft typed into a field that still shows the older lists began from tho
   // The field with the caret keeps its text when a newer scope is read.
   f.state.targetScopeEditorSessionId = "session-a";
   f.els.targetScopeEditor.closest = () => null;
-  f.document.activeElement = f.els.targetScopeEditor;
+  f.document.activeElement = Object.assign(f.els.targetScopeEditor, { closest: () => null });
   f.server.scope_patterns = ["a.example.com", "cli.example.com"];
   await f.context.loadTargetSiteMap();
   assert.equal(f.els.targetScopeEditor.value, "a.example.com");
@@ -117,4 +119,72 @@ test("a window's own saves, one after the other or both under way, are not taken
   assert.equal(await f.context.saveTargetScope({ skipReload: true }), true);
   assert.deepEqual(f.server.scope_patterns, ["three.example.com"]);
   assert.equal(f.notices.length, 0);
+});
+
+test("a host is added to Scope from the menu of a request, and Undo takes it out", async () => {
+  const f = fixture();
+  await f.context.loadTargetSiteMap();
+  // The window has not read this one yet.
+  f.server.scope_patterns = ["a.example.com", "cli.example.com"];
+  await f.context.addHostToScope("api.example.com");
+  assert.deepEqual(f.server.scope_patterns, ["a.example.com", "cli.example.com", "api.example.com"]);
+  assert.deepEqual(f.server.excluded_scope_patterns, ["no.example.com"]);
+  assert.equal(f.els.targetScopeEditor.value, "a.example.com\ncli.example.com\napi.example.com");
+  const [message, label, undo] = f.actions[0];
+  assert.deepEqual([message, label], ["Added api.example.com to Scope", "Undo"]);
+  f.server.scope_patterns = [...f.server.scope_patterns, "later.example.com"];
+  await undo();
+  assert.deepEqual(f.server.scope_patterns, ["a.example.com", "cli.example.com", "later.example.com"]);
+  f.state.activeSession = { id: "session-b" };
+  await assert.rejects(undo(), /another session/);
+});
+
+test("what is typed on the Scope page is neither saved nor lost by it", async () => {
+  const f = fixture();
+  await f.context.loadTargetSiteMap();
+  f.type("typed.example.com");
+  await f.context.addHostToScope("api.example.com");
+  assert.deepEqual(f.server.scope_patterns, ["a.example.com", "api.example.com"]);
+  assert.equal(f.els.targetScopeEditor.value, "api.example.com\ntyped.example.com");
+  assert.equal(f.unsaved(), true);
+  // The draft goes on from what is saved now.
+  assert.equal(await f.context.saveTargetScope({ skipReload: true }), true);
+  assert.deepEqual(f.server.scope_patterns, ["api.example.com", "typed.example.com"]);
+});
+
+test("Undo fills the Scope page too while the caret is in it", async () => {
+  const f = fixture();
+  await f.context.loadTargetSiteMap();
+  await f.context.addHostToScope("api.example.com");
+  // It has the caret as soon as the page is opened.
+  f.document.activeElement = Object.assign(f.els.targetScopeEditor, { closest: () => null });
+  await f.actions[0][2]();
+  assert.equal(f.els.targetScopeEditor.value, "a.example.com");
+  assert.equal(f.unsaved(), false);
+});
+
+test("the first host says when requests to the others are blocked from then on", async () => {
+  const f = fixture();
+  Object.assign(f.server, { scope_patterns: [], block_out_of_scope: true });
+  await f.context.addHostToScope("api.example.com");
+  await f.context.addHostToScope("www.example.com");
+  assert.deepEqual(f.actions.map(([message]) => message), [
+    "Added api.example.com to Scope. Requests to other hosts are blocked now.", "Added www.example.com to Scope"]);
+});
+
+test("a host is offered for Scope only while no line of it says anything of the host", async () => {
+  const f = fixture();
+  const offered = (host, ...lists) => {
+    [f.state.runtime.scope_patterns, f.state.runtime.excluded_scope_patterns] = [lists[0] || [], lists[1] || []];
+    return f.context.hostForScope(host);
+  };
+  await f.context.loadTargetSiteMap();
+  assert.equal(offered("API.example.com:8443"), "api.example.com", "as a save of the Scope page keeps it");
+  assert.equal(offered("https://api.example.com"), "api.example.com", "a row of Access has the scheme too");
+  assert.equal(offered("[::1]:8080"), "::1");
+  assert.equal(offered("api.example.com", ["www.example.com"]), "api.example.com");
+  assert.equal(offered("api.example.com", ["*.example.com"]), "");
+  assert.equal(offered("api.example.com", ["www.example.com"], ["api.example.com"]), "", "it would stay out");
+  assert.equal(offered("*.com"), "", "a page can ask for such a name, and it would let in more than itself");
+  assert.equal(offered(undefined), "");
 });

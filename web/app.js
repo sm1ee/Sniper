@@ -1189,7 +1189,7 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton addToScopeButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsConnectMenuButton wsStatusBar wsStatusIndicator wsStatusText wsMessageCM
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
@@ -21446,7 +21446,7 @@ function accessHost() {
       setActiveTool("access");
       renderToolPanels();
     },
-    menu: (event, id, answered) => openContextMenu(event.clientX, event.clientY, id, answered),
+    menu: (event, id, answered, host) => openContextMenu(event.clientX, event.clientY, id, answered, host),
     jump: (id) => jumpToTransaction(id),
     row: getHistoryItem,
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
@@ -24575,6 +24575,40 @@ async function reloadScopeUnderDraft() {
     || state.targetScopeExcludeDraft !== formatScopePatternsText(saved.excluded_scope_patterns);
   state.targetScopeBegan = [saved];
   renderTarget();
+}
+
+// Saves what `change` makes of the saved lists. What is typed on the Scope page
+// stays there, over them.
+async function changeSavedScope(change) {
+  const sessionId = currentSessionId();
+  const read = await fetch(sessionQueryPath("/api/runtime", sessionId));
+  await requireOkResponse(read, "Could not read the scope.");
+  const before = await read.json(), saved = scopeLists(before);
+  const response = await postRuntimeSettings("/api/runtime", {
+    session_id: sessionId,
+    expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+    ...saved, ...change(saved),
+    expected_scopes: [saved],
+  });
+  await requireOkResponse(response, "Could not save the scope.");
+  if (sessionId === currentSessionId()) {
+    // A field with the caret is filled by a forced one alone.
+    await (state.targetScopeDirty ? reloadScopeUnderDraft() : loadTargetSiteMap(true));
+    invalidateVisibleEntriesCache();
+    scheduleRefresh();
+  }
+  return before;
+}
+
+async function addHostToScope(host) {
+  const sessionId = currentSessionId();
+  const before = await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: [...hosts, host] }));
+  // With none in it every host was in Scope.
+  const blocks = before.block_out_of_scope && !before.scope_patterns.length;
+  showActionToast(`Added ${host} to Scope${blocks ? ". Requests to other hosts are blocked now." : ""}`, "Undo", async () => {
+    if (sessionId !== currentSessionId()) throw new Error("Not undone: the host is in another session.");
+    await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: hosts.filter((it) => it !== host) }));
+  }, "toast-success", 8000);
 }
 
 async function saveTargetScope(options = {}) {
@@ -37042,6 +37076,15 @@ function isInScopeHost(host) {
   return (!include.length || include.some(matches)) && !exclude.some(matches);
 }
 
+// The host of a row as Scope keeps it, where no line of Scope covers it yet. One that
+// is out by a line would stay out, and one with a `*`, which a page can ask for,
+// would let in others.
+function hostForScope(host) {
+  const name = normalizeHostForMatching(host);
+  const lines = Object.values(scopeLists(state.runtime)).flat();
+  return name.includes("*") || lines.some((line) => hostMatchesScopePattern(name, line)) ? "" : name;
+}
+
 // `*.example.com` is the domain and anything under it; any other `*` stands for
 // any run of characters; anything else is one exact host.
 function hostMatchesScopePattern(hostname, pattern) {
@@ -39442,7 +39485,7 @@ let contextMenuSessionId = null;
 let contextMenuRecordTarget = null;
 
 // `answered` is the method and the status of a row that HTTP may not have read.
-function openContextMenu(x, y, transactionId, answered = getHistoryItem(transactionId)) {
+function openContextMenu(x, y, transactionId, answered = getHistoryItem(transactionId), host = answered?.host) {
   contextMenuTargetId = transactionId;
   contextMenuSessionId = currentSessionId();
   contextMenuRecordTarget = createTransactionRecordMenuTarget(transactionId, contextMenuSessionId);
@@ -39456,6 +39499,10 @@ function openContextMenu(x, y, transactionId, answered = getHistoryItem(transact
   els.checkTokenButton?.classList.toggle("hidden", !SniperCheckToken.fits(item ?? answered));
   els.guessParametersButton?.classList.toggle("hidden", !SniperInputs.guesses(answered));
   els.askSchemaButton?.classList.toggle("hidden", !(item ?? answered)?.operation);
+  if (els.addToScopeButton) {
+    els.addToScopeButton.dataset.host = hostForScope(host);
+    els.addToScopeButton.classList.toggle("hidden", !els.addToScopeButton.dataset.host);
+  }
 
   menu.querySelectorAll(".color-dot").forEach((dot) => {
     dot.classList.toggle("active", dot.dataset.color === currentColor);
@@ -40693,6 +40740,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       SniperInputs.guess({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "add-finding") {
       addFindingTo(targetId);
+    } else if (action === "add-to-scope") {
+      addHostToScope(item.dataset.host).catch((error) => showToast(error.message, "error"));
     } else if (action === "save-sign-in") {
       const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
       globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);

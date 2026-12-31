@@ -104,7 +104,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     },
     async shownRequests() { return { ids: shown, more: false }; },
     showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
-    menu: (event, id, answered) => menus.push([id, answered]),
+    menu: (event, ...asked) => menus.push(asked),
     jump: (id) => jumps.push(id),
     row: (id) => (id === "q2" ? { method: "GET", path: "/orders/2?page=1" } : null),
     restoreFocus: () => {},
@@ -342,7 +342,7 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   // The menu is that of the answer under the pointer, which HTTP may not list.
   second.children[3].send("contextmenu");
   second.children[1].send("contextmenu");
-  assert.deepEqual(f.menus, [["r203", { method: "GET", status: 200 }], ["q3", undefined]]);
+  assert.deepEqual(f.menus, [["r203", { method: "GET", status: 200 }, "https://shop.example.com"], ["q3", undefined, "https://shop.example.com"]]);
   // A double click goes to that same request, and the keys of the menu are for
   // the answer that is marked.
   assert.equal(f.controller.marked(), "r203");

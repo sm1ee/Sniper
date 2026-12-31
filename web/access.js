@@ -451,7 +451,8 @@
       const column = event.target.closest("[data-column]")?.dataset.column;
       select(line.dataset.request, column);
       const row = open.rows.find((it) => it.request === line.dataset.request), answer = column && answerAt(row, column);
-      return answer?.request ? [answer.request, { method: row.method, status: answer.status }] : [row.request];
+      const [id, answered] = answer?.request ? [answer.request, { method: row.method, status: answer.status }] : [row.request];
+      return [id, answered, row.host];
     }
     els.Rows.addEventListener("click", (event) => {
       const at = pressed(event);

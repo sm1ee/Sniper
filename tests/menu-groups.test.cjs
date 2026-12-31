@@ -13,10 +13,11 @@ const groups = (id) => [...menu(id).matchAll(/data-menu-group[^>]*>([^<]+)<\/but
 
 test("the menu of a request has twelve entries at most, with all that can be in it", () => {
   const [checks, copies] = groups("contextMenu");
-  assert.deepEqual(checks, ["Check", ["Check access…", "Check inputs…", "Check token…", "Guess parameters…", "Try ways around…", "Try as another site…"]]);
+  assert.deepEqual(checks, ["Check", ["Check access…", "Check inputs…", "Check token…", "Guess parameters…", "Try ways around…", "Try as another site…", "Ask for the schema"]]);
   assert.deepEqual(copies, ["Copy or save", ["cURL", "Python", "fetch", "PowerShell", "Save as HAR", "Save as HAR with sign-ins"]]);
   const all = menu("contextMenu").match(/class="context-menu-item/g).length;
   assert.equal(all - checks[1].length - copies[1].length, 12);
+  assert.match(menu("contextMenu"), /data-action="add-to-scope"[^>]*>Add host to Scope</);
 });
 
 test("every menu of a request copies in the same way", () => {

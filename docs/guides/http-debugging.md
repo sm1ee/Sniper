@@ -623,8 +623,9 @@ as `2026-12-30T21:40:00+09:00`.
 ## Filtering by scope
 
 In the UI, the **Scope** tab shows an include list and an exclude list beside the
-captured hosts and paths. The **In scope** pill above the HTTP history filters
-the table to scope. From the CLI:
+captured hosts and paths. **Add host to Scope**, in the menu of a request, adds its host to
+the saved include list, and is there only for a host that neither list covers. The
+**In scope** pill above the HTTP history filters the table to scope. From the CLI:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
