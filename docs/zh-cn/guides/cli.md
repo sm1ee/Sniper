@@ -33,6 +33,7 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
@@ -137,8 +138,10 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：如果请求可能修改数据（如 POST），需要传入 `--can-change`。`values` 中每一项都有 `came`：`reacts`、`nothing` 或 `unclear`。`tries` 和 `addresses` 说明还会发送什么、请求中的密码会带来什么风险，以及哪些内容不会尝试。
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。`from_the_cache` 是缓存把请求头的值返回给其他人的那条记录。
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) 和 [`access around`](http-debugging.md#trying-ways-around-a-403)：`--dry-run` 给出将发送的请求数。
-- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) 和 [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` 为 `found`、`not_found` 或 `unclear`，`shown_by` 是能证明问题的请求。
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) 和 [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` 为 `found`、`not_found` 或 `unclear`，`shown_by` 是能证明问题的请求。对于写请求，`asks` 是 OPTIONS 的发送次数，`--ask-only` 则不发送写请求本身。
 - [`access change --as-another-site`](http-debugging.md#as-another-site) 没有 `says`，也不写入发现项。`--dry-run` 返回的 `goes` 说明写请求将如何发送、哪些内容不会发送，`went` 说明它实际如何发送。`verdict` 为 `sent`，`why` 和 `changes` 说明结果。
+
+`findings edit` 修改发现项的 `--severity` 和 `--note`；如果发现项是由人或 Agent 添加的，还可以修改 `--title`。没有传入的内容保持不变，传入空的备注会删除备注。`findings get` 在 `original` 中给出修改前的内容。
 
 `findings hide` 把发现项从列表和计数中去掉，重新扫描也不会让它再次出现。`findings list --hidden` 列出已隐藏的发现项，`findings unhide` 恢复其中一条。
 
