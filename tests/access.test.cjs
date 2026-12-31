@@ -219,6 +219,36 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   assert.equal(f.app.screens, 2);
 });
 
+test("the dialog opens with who was asked last in this session", async () => {
+  const f = fixture({ preview: { accounts: ["bob", "cy"] } });
+  const ticks = () => f.get("accessWhom").querySelectorAll("input").map((box) => [box.value, box.checked]);
+  const ask = async () => { await f.controller.ask("q2"); await settle(); };
+  f.app.showScreen();
+  await ask();
+  const [bob, , nobody] = f.get("accessWhom").querySelectorAll("input");
+  bob.checked = true;
+  nobody.checked = false;
+  bob.send("change");
+  // A dialog that was closed asked nobody.
+  f.controller.close();
+  await ask();
+  assert.deepEqual(ticks(), [["as:bob", false], ["as:cy", false], ["signed_out", true]]);
+  const [again, , out] = f.get("accessWhom").querySelectorAll("input");
+  again.checked = true;
+  out.checked = false;
+  again.send("change");
+  f.get("accessForm").send("submit");
+  await settle();
+  await ask();
+  assert.deepEqual(ticks(), [["as:bob", true], ["as:cy", false], ["signed_out", false]]);
+  f.controller.close();
+  // Other names stand for other people in another session.
+  f.app.session = "s2";
+  f.controller.syncSession();
+  await ask();
+  assert.deepEqual(ticks(), [["as:bob", false], ["as:cy", false], ["signed_out", true]]);
+});
+
 test("a cache is asked signed out, and only where the server saw one", async () => {
   const f = fixture({ preview: { cache_requests: 15 } });
   await f.controller.ask("q2");
