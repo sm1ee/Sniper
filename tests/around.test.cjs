@@ -189,7 +189,7 @@ test("the menu has it for the row it is opened on", () => {
 
 // The windows of the app, with the real dialogs in them and a page as small as they need.
 function windows(answer = () => found) {
-  const it = { asked: [], opened: [], page: [], session: "s1", signals: [] };
+  const it = { asked: [], opened: [], page: [], session: "s1", signals: [], list: new Node("section") };
   const document = { createElement: (tag) => new Node(tag), body: { appendChild: (node) => it.page.push(node) } };
   Object.defineProperty(document, "activeElement", { get: () => Node.focused || document.body });
   Node.prototype.querySelector = function (selector) { return [...this.all("div"), ...this.all("h2")].find((node) => selector === `.${node.className}` || selector === node.tag) || null; };
@@ -282,6 +282,11 @@ test("a result that led to Findings leaves the way back there", async () => {
   await dialog.run();
   dialog.button("Open in Findings").listeners.click();
   assert.deepEqual([it.opened, it.shows()], [["f1"], "Back to Check token"]);
+  // Closed, it gives the focus to the list of Findings and not to where it was opened.
+  it.c.goOnHere = () => it.list.focus();
+  it.c.backToCheck();
+  dialog.button("Close").listeners.click();
+  assert.equal(Node.focused, it.list);
   // One place for HTTP and Findings, where nothing moves when it comes and goes.
   assert.match(read("../web/index.html"), /<nav class="sub-tabs" aria-label="Capture tools">(?:(?!<\/nav>)[^])*id="leftCheck"/);
 });

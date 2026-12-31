@@ -13563,7 +13563,7 @@ function openOneUseDialog(backdrop, apply, onClose) {
     backdrop.classList.add("hidden");
     if (activeConfirmDialog !== dialog) return;
     activeConfirmDialog = null;
-    restoreModalFocus(returnFocus);
+    restoreModalFocus(dialog.returnFocus);
   };
   const close = () => {
     if (closed) return;
@@ -13572,7 +13572,7 @@ function openOneUseDialog(backdrop, apply, onClose) {
     hide();
     setTimeout(() => backdrop.remove(), MOTION.duration);
   };
-  const dialog = activeConfirmDialog = { modal: backdrop, close, hide, apply };
+  const dialog = activeConfirmDialog = { modal: backdrop, close, hide, apply, returnFocus };
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   return close;
 }
@@ -13604,6 +13604,9 @@ function backToCheck() {
   const { dialog, body, top, focus } = leftCheck;
   leftCheck = null;
   els.leftCheck.classList.add("hidden");
+  // Closed, it gives the focus to this screen: where it was opened can be out of view.
+  goOnHere(els.leftCheck);
+  dialog.returnFocus = document.activeElement;
   compareLoadGeneration += 1;
   activeConfirmDialog = dialog;
   dialog.modal.classList.remove("hidden");
