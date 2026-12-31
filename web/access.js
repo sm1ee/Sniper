@@ -408,8 +408,9 @@
         if (mine !== loads || its !== session) return;
         if (!same && next?.id !== open?.id) {
           selected = null;
-          // With nobody else asked nothing can stand out, but for a cache.
-          all = next ? !next.accounts.length && !next.through_cache : null;
+          // With nobody else asked nothing can stand out, but for a cache. And one
+          // endpoint has nothing to stand out from: its answers are what was asked.
+          all = next ? next.endpoints === 1 || (!next.accounts.length && !next.through_cache) : null;
           sort = { key: "", direction: "asc" };
         }
         if (!same) {

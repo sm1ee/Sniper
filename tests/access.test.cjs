@@ -357,6 +357,15 @@ test("with nobody signed in asked, all is shown from the start", async () => {
   assert.equal(f.get("accessRows").querySelector(".warn"), null);
 });
 
+test("the check of one request shows what came of it, whether it stands out or not", async () => {
+  const rows = [row(3, "/me", { accounts: { bob: answer("refused", 203, 403) }, signed_out: answer("refused", 204, 401) })];
+  const f = fixture({ checks: [{ ...summary({ endpoints: 1, stand_out: 0 }), rows }] });
+  f.controller.setVisible(true);
+  await settle();
+  assert.deepEqual(f.table(), [["GET", "/me", "ada · 200", "Refused", "Refused"]]);
+  assert.equal(f.get("accessViews").children[1].attributes["aria-selected"], "true");
+});
+
 test("a check that was stopped at once does not say that nothing stands out", async () => {
   const said = async (more) => {
     const f = fixture({ checks: [{ ...summary({ stand_out: 0, ...more }), rows: more.rows }] });
