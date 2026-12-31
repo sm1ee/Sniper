@@ -127,15 +127,6 @@ impl Plan {
         self.entities.as_ref().map_or(0, |it| 1 + it.places.len())
     }
 
-    pub(super) fn entity_addresses(&self) -> usize {
-        let is_any = self.entities.is_some() && self.oast.is_ok();
-        if is_any {
-            Way::ALL.len()
-        } else {
-            0
-        }
-    }
-
     pub(super) fn tries_entities(&self) -> Option<String> {
         let places = &self.entities.as_ref()?.places;
         let names: Vec<_> = places.iter().map(|it| &*it.name).collect();

@@ -97,15 +97,39 @@ impl Plan {
         all.filter(|(_, forms)| !forms.is_empty())
     }
 
-    /// The requests that carry an address: one for each form, and the one that
-    /// nothing should read. And those of a DOCTYPE.
-    pub(super) fn address_sends(&self) -> usize {
-        let forms: usize = self.can_be_addresses().map(|(_, forms)| forms.len()).sum();
-        let of_values = match self.oast {
-            Ok(_) if forms > 0 => forms + 1,
-            _ => 0,
+    /// Where an address goes, each time behind the one that nothing should call.
+    fn stands(&self, with_entities: bool) -> Vec<Stands> {
+        if self.oast.is_err() {
+            return Vec::new();
+        }
+        let of = |(it, forms): (&Input, &'static [Form])| {
+            let it = it.clone();
+            forms
+                .iter()
+                .map(move |form| Stands::Value(it.clone(), *form))
         };
-        of_values + self.entity_addresses()
+        let values: Vec<_> = self.can_be_addresses().flat_map(of).collect();
+        let first = (!values.is_empty()).then_some(Stands::Beside);
+        let entities = self.entities.iter().filter(|_| with_entities);
+        let entities = entities.flat_map(|_| Way::ALL.map(Stands::Entity));
+        first.into_iter().chain(values).chain(entities).collect()
+    }
+
+    /// The requests that carry an address, where nothing calls one.
+    pub(super) fn usual_address_sends(&self) -> usize {
+        self.stands(true).len()
+    }
+
+    /// The most of them: what was called goes out again, in the form that was.
+    pub(super) fn address_sends(&self) -> usize {
+        let all = self.stands(true);
+        let firsts = all.iter().filter(|it| it.is_the_first()).count();
+        let is_any = |it: &Stands| all.contains(it);
+        let values = self.can_be_addresses().count();
+        let again = firsts
+            + if is_any(&Stands::Beside) { values } else { 0 }
+            + usize::from(is_any(&Stands::Entity(Way::Value)));
+        all.len() + (ROUNDS - 1) * again
     }
 
     /// Which values go out as an address too, and where that leads, or why they
@@ -142,17 +166,57 @@ impl Kind {
     }
 }
 
-/// An address that went out, for the value with this name.
-struct Went {
-    /// None for one that no app reads, which the ones behind it are held to.
-    name: Option<String>,
+/// Where an address stands.
+#[derive(Clone, PartialEq)]
+enum Stands {
+    /// In a parameter and a header that no app has.
+    Beside,
+    Value(Input, Form),
     /// In a DOCTYPE.
-    is_an_entity: bool,
+    Entity(Way),
+}
+
+impl Stands {
+    /// Whether nothing should call it, which the ones behind it are held to.
+    fn is_the_first(&self) -> bool {
+        matches!(self, Self::Beside | Self::Entity(Way::Unused))
+    }
+
+    /// Whether both say something of the same value, or of the parser.
+    fn is_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Value(one, _), Self::Value(two, _)) => one.name == two.name,
+            (one, two) => one.is_an_entity() && two.is_an_entity(),
+        }
+    }
+
+    fn is_an_entity(&self) -> bool {
+        matches!(self, Self::Entity(_))
+    }
+}
+
+/// An address that went out.
+struct Went {
+    stands: Stands,
+    round: usize,
     /// The value as it was sent.
     value: String,
     payload: OwnPayload,
     request: Option<Uuid>,
 }
+
+/// One that was called in the first round.
+struct Called {
+    /// Its place among those that went out.
+    at: usize,
+    kind: Kind,
+    call: OastCallback,
+    /// Why that says nothing.
+    why: Option<&'static str>,
+}
+
+const ONCE: &str = "something called its address once and not again";
+const NOT_ASKED: &str = "the OAST server could not be asked for callbacks";
 
 impl Run {
     /// How the values react that the server takes for an address. It comes after
@@ -164,105 +228,172 @@ impl Run {
         with_entities: bool,
     ) -> (Vec<(String, Judged)>, Result<(), Ended>) {
         let (since, mut went) = (Utc::now(), Vec::new());
-        let mut ended = self.send_addresses(&mut went).await;
-        if with_entities && self.plan.entity_addresses() > 0 && ended.is_ok() {
-            ended = self.send_entities(&mut went).await;
-        }
-        if went.iter().all(|it| it.name.is_none()) {
-            return (Vec::new(), ended);
-        }
-        let cut_off = self.wait().await;
-        let mut any = None;
-        let oast = &self.asker.sender.session.oast;
-        // Then nobody knows whether something was called.
-        let is_deaf = oast.last_failure().await.is_some() || oast.payload_domain().await.is_err();
-        let mut found: Vec<((&str, bool), Option<Kind>, Judged)> = Vec::new();
-        for it in &went {
-            let call = self.call(&it.payload).await;
-            let Some(name) = &it.name else {
-                any = call.map(|(kind, _)| kind);
-                continue;
+        let (mut ended, mut called) = (Ok(()), Vec::new());
+        let mut next = self.plan.stands(with_entities);
+        // A filter can call each address that it sees when its turn comes, and by chance the
+        // one that counts comes first. So that has to come three times, and the other never.
+        for round in 0..ROUNDS {
+            ended = self.send_addresses(next, round, &mut went).await;
+            if went.iter().all(|it| it.stands.is_the_first()) {
+                return (Vec::new(), ended);
+            }
+            ended = self.wait().await.and(ended);
+            called = self.called(&went, since).await;
+            let again = called.iter().filter(|it| it.why.is_none());
+            let again: Vec<_> = again.map(|it| went[it.at].stands.clone()).collect();
+            let firsts = [Stands::Beside, Stands::Entity(Way::Unused)].into_iter();
+            let is_needed = |it: &Stands| {
+                again
+                    .iter()
+                    .any(|of| of.is_an_entity() == it.is_an_entity())
             };
-            let its = (&**name, it.is_an_entity);
-            let listed = found.iter().position(|(of, ..)| *of == its);
-            let Some((kind, call)) = call else {
-                if is_deaf && listed.is_none() {
-                    let why = "the OAST server could not be asked for callbacks";
-                    found.push((its, None, Judged::Unclear(why.to_string())));
+            next = firsts.filter(is_needed).chain(again.clone()).collect();
+            if ended.is_err() || again.is_empty() {
+                break;
+            }
+        }
+        let mut found = Vec::new();
+        for it in &called {
+            let of = &went[it.at];
+            let why = match it.why {
+                // The call for what nothing should read can still come, or that for this one.
+                Some(ONCE) | None if ended.is_err() => Some(NOT_SURE),
+                why => why,
+            };
+            let judged = match why {
+                Some(why) => Judged::Unclear(why.to_string()),
+                None => match self.shows(of, it).await {
+                    Some(found) => found,
+                    None => continue,
+                },
+            };
+            found.push((self.name_of(&of.stands), judged));
+        }
+        if self.is_deaf().await {
+            // Then nobody knows whether something was called.
+            for it in went.iter().filter(|it| !it.stands.is_the_first()) {
+                let name = self.name_of(&it.stands);
+                if found.iter().all(|(of, _)| *of != name) {
+                    found.push((name, Judged::Unclear(NOT_ASKED.to_string())));
                 }
+            }
+        }
+        (found, ended)
+    }
+
+    async fn is_deaf(&self) -> bool {
+        let oast = &self.asker.sender.session.oast;
+        oast.last_failure().await.is_some() || oast.payload_domain().await.is_err()
+    }
+
+    /// The value that a result is told of.
+    fn name_of(&self, stands: &Stands) -> String {
+        let places = self.plan.entities.iter().flat_map(|it| &it.places);
+        let its = match stands {
+            Stands::Value(it, _) => Some(it),
+            _ => places.chain(&self.plan.inputs).next(),
+        };
+        its.map_or_else(String::new, |it| it.name.clone())
+    }
+
+    /// Those that were called: for each value the one that says the most.
+    async fn called(&self, went: &[Went], since: chrono::DateTime<Utc>) -> Vec<Called> {
+        let mut calls = Vec::new();
+        for it in went {
+            calls.push(self.call(&it.payload).await);
+        }
+        let kinds: Vec<_> = calls.iter().map(|it| it.as_ref().map(|it| it.0)).collect();
+        let last = went.last().map_or(0, |it| it.round);
+        let mut found: Vec<Called> = Vec::new();
+        for (at, call) in calls.into_iter().enumerate() {
+            let its = &went[at].stands;
+            let Some((kind, call)) = call.filter(|_| went[at].round == 0 && !its.is_the_first())
+            else {
                 continue;
             };
-            if listed.is_some_and(|at| found[at].1 >= Some(kind)) {
+            let listed = found.iter().position(|of| went[of.at].stands.is_like(its));
+            if listed.is_some_and(|of| found[of].kind >= kind) {
                 continue;
             }
-            let judged = if any >= Some(kind) {
-                Judged::Unclear("something calls each address that it sees".to_string())
-            } else if self.was_opened_here(&it.payload, since).await {
-                Judged::Unclear("this machine opened its address through Sniper".to_string())
-            } else if let Some(found) = self.called(it, name, kind, &call).await {
-                match cut_off {
-                    // The call for what no app reads can still come.
-                    Err(_) => Judged::Unclear(NOT_SURE.to_string()),
-                    Ok(()) => found,
-                }
-            } else {
-                continue;
+            let others = || went.iter().zip(&kinds);
+            let is_a_filter = others().any(|(of, called)| {
+                let is_its = of.stands.is_an_entity() == its.is_an_entity();
+                of.stands.is_the_first() && is_its && *called >= Some(kind)
+            });
+            let is_missing = (1..=last).any(|round| {
+                let is_again = |(of, called): (&Went, &Option<Kind>)| {
+                    of.round == round && of.stands == *its && *called >= Some(kind)
+                };
+                !others().any(is_again)
+            });
+            let mut why = is_a_filter.then_some("something calls each address that it sees");
+            if why.is_none() && self.was_opened_here(&went[at].payload, since).await {
+                why = Some("this machine opened its address through Sniper");
+            }
+            if why.is_none() && is_missing {
+                let went_again = others().any(|(of, _)| of.round > 0 && of.stands == *its);
+                why = Some(match self.is_deaf().await {
+                    true => NOT_ASKED,
+                    false if went_again => ONCE,
+                    // It came behind its round.
+                    false => NOT_SURE,
+                });
+            }
+            let one = Called {
+                at,
+                kind,
+                call,
+                why,
             };
             match listed {
-                Some(at) => (found[at].1, found[at].2) = (Some(kind), judged),
-                None => found.push((its, Some(kind), judged)),
+                Some(of) => found[of] = one,
+                None => found.push(one),
             }
         }
-        let found = found
-            .into_iter()
-            .map(|((name, _), _, judged)| (name.to_string(), judged));
-        (found.collect(), cut_off.and(ended))
+        found
     }
 
-    /// First one in places that no app reads: a filter that calls each address
-    /// it sees calls that one too.
-    async fn send_addresses(&mut self, went: &mut Vec<Went>) -> Result<(), Ended> {
-        if self.plan.address_sends() == self.plan.entity_addresses() {
-            return Ok(());
-        }
+    /// The first one stands where no app and no parser reads it: a filter that calls each
+    /// address it sees calls that one too.
+    async fn send_addresses(
+        &mut self,
+        all: Vec<Stands>,
+        round: usize,
+        went: &mut Vec<Went>,
+    ) -> Result<(), Ended> {
         let request = self.plan.request.clone();
-        let payload = self.payload().await?;
-        let asks = beside(&request, &payload);
-        self.send_address(None, "", payload, &asks, went).await?;
-        for input in self.plan.inputs.clone() {
-            for form in input.address_forms() {
-                let payload = self.payload().await?;
-                let value = match form {
-                    Form::Url(start) => format!("{start}{}", payload.address),
-                    Form::Host => payload.host.clone(),
-                };
-                let asks = input.only(&request, &value);
-                let name = Some(&*input.name);
-                let sent = self.send_address(name, &value, payload, &asks, went);
-                sent.await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The same for a parser. It opens an entity where it is used, and nothing uses the first
-    /// one, so what calls each address that a DTD has calls that one too.
-    async fn send_entities(&mut self, went: &mut Vec<Went>) -> Result<(), Ended> {
-        let Some(entities) = self.plan.entities.clone() else {
-            return Ok(());
-        };
-        let request = self.plan.request.clone();
-        let its = entities.places.first().or(self.plan.inputs.first());
-        let its = its.map(|it| it.name.clone());
-        for way in Way::ALL {
+        for stands in all {
             let payload = self.payload().await?;
-            let address = format!("http://{}", payload.address);
-            let (dtd, asks) = entities.asks_for(&request, way, &address);
-            let name = its.as_deref().filter(|_| way != Way::Unused);
-            self.send_address(name, &dtd, payload, &asks, went).await?;
-            if let Some(it) = went.last_mut() {
-                it.is_an_entity = true;
-            }
+            let (value, asks) = match &stands {
+                Stands::Beside => (String::new(), beside(&request, &payload)),
+                Stands::Value(input, form) => {
+                    let value = match form {
+                        Form::Url(start) => format!("{start}{}", payload.address),
+                        Form::Host => payload.host.clone(),
+                    };
+                    let asks = input.only(&request, &value);
+                    (value, asks)
+                }
+                Stands::Entity(way) => {
+                    let Some(entities) = &self.plan.entities else {
+                        continue;
+                    };
+                    let address = format!("http://{}", payload.address);
+                    entities.asks_for(&request, *way, &address)
+                }
+            };
+            self.asker.last = None;
+            // Whatever comes of it: a server that waits for the address gives no answer and
+            // has called it.
+            let sent = self.asker.send(&asks).await;
+            went.push(Went {
+                stands,
+                round,
+                value,
+                payload,
+                request: self.asker.last,
+            });
+            sent?;
         }
         Ok(())
     }
@@ -270,28 +401,6 @@ impl Run {
     async fn payload(&self) -> Result<OwnPayload, Ended> {
         let payload = own_payload(&self.asker.sender.session.oast).await;
         payload.ok_or_else(|| "OAST was turned off".to_string())
-    }
-
-    /// Whatever comes of it: a server that waits for the address gives no answer
-    /// and has called it.
-    async fn send_address(
-        &mut self,
-        name: Option<&str>,
-        value: &str,
-        payload: OwnPayload,
-        asks: &AtOnceRequest,
-        went: &mut Vec<Went>,
-    ) -> Result<(), Ended> {
-        self.asker.last = None;
-        let sent = self.asker.send(asks).await;
-        went.push(Went {
-            name: name.map(str::to_string),
-            is_an_entity: false,
-            value: value.to_string(),
-            payload,
-            request: self.asker.last,
-        });
-        sent.map(drop)
     }
 
     /// Asks the OAST server itself: the poller of Sniper looks at the active
@@ -343,15 +452,10 @@ impl Run {
         session.store.newest(is_it).await.is_some() || active.store.newest(is_it).await.is_some()
     }
 
-    async fn called(
-        &self,
-        went: &Went,
-        name: &str,
-        kind: Kind,
-        call: &OastCallback,
-    ) -> Option<Judged> {
+    async fn shows(&self, went: &Went, called: &Called) -> Option<Judged> {
+        let (kind, call, is_an_entity) = (called.kind, &called.call, went.stands.is_an_entity());
         let (severity, title, why) = match kind {
-            Kind::Http if went.is_an_entity => (
+            Kind::Http if is_an_entity => (
                 Severity::High,
                 OPENS,
                 "Whoever sends the request can lead the server to an address that only it reaches, \
@@ -365,7 +469,7 @@ impl Run {
             ),
             Kind::Dns => (
                 Severity::Low,
-                match went.is_an_entity {
+                match is_an_entity {
                     // A parser that refuses each address of its own net looks it up first.
                     true => "Server looks up a host from an entity of XML",
                     false => "Server looks up a host from the request",
@@ -374,9 +478,9 @@ impl Run {
                  up a host too, so this alone is no request of the server.",
             ),
         };
-        let title = match went.is_an_entity {
-            true => title.to_string(),
-            false => format!("{title}: {name}"),
+        let title = match &went.stands {
+            Stands::Value(it, _) => format!("{title}: {}", it.name),
+            _ => title.to_string(),
         };
         let (protocol, at) = (
             call.protocol.trim().to_ascii_uppercase(),

@@ -152,7 +152,7 @@ enum Part {
 }
 
 /// A value of the request, and where it stands.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Input {
     name: String,
     part: Part,
@@ -987,7 +987,7 @@ impl Plan {
         // An operator has a wrong value beside it.
         let signs = self.inputs.iter().map(Input::usual).sum::<usize>() + 2 * self.operators();
         let entities = self.usual_entity_sends();
-        let changed = signs + self.usual_reach_sends() + entities + self.address_sends();
+        let changed = signs + self.usual_reach_sends() + entities + self.usual_address_sends();
         AS_IT_IS + self.and_between(changed)
     }
 

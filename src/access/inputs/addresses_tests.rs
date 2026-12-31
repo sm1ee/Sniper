@@ -63,6 +63,8 @@ impl Heard {
 
 const TOKEN: &str = "token-of-the-server";
 const NO_ANSWER: &str = "x-no-answer";
+/// Behind the protocol of a call that comes when nobody waits for the first ones any more.
+pub(in crate::access::inputs) const LATE: &str = " late";
 
 /// `opens` when a client of Sniper opens what the shop has called.
 pub(in crate::access::inputs) async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
@@ -85,6 +87,14 @@ pub(in crate::access::inputs) async fn serve(shop: Shop, opens: bool) -> (App, H
             values.insert(String::new(), body);
             let (calls, answer) = shop(&values, &headers);
             for (protocol, address) in calls {
+                if let Some(protocol) = protocol.strip_suffix(LATE) {
+                    let its = its.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(PAUSE * (POLLS as u32 + 3)).await;
+                        its.call(protocol, &address);
+                    });
+                    continue;
+                }
                 let called = its.call(protocol, &address);
                 if let Some(host) = called.filter(|_| opens) {
                     let here: &Arc<SessionContext> = here.get().unwrap();
@@ -311,7 +321,7 @@ async fn no_call_of_the_server_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let filter = "Nothing reacted. 1 value unclear: something calls each address that it sees.";
-    let cases: [(&str, Shop, bool, &str); 8] = [
+    let cases: [(&str, Shop, bool, &str); 11] = [
         (
             "it leads there",
             |values, _| {
@@ -335,6 +345,46 @@ async fn no_call_of_the_server_is_written_in_doubt() {
             |values, headers| (seen(values, headers), hello()),
             false,
             filter,
+        ),
+        // It calls each one when its turn comes.
+        (
+            "a filter that takes its time",
+            |values, headers| {
+                let mut calls = opens(&values["url"]);
+                let others = values.iter().filter(|(name, _)| *name != "url");
+                let others = others.map(|(_, it)| it.clone());
+                let headers = headers.values().map(|it| it.to_str().unwrap().to_string());
+                calls.extend(others.chain(headers).map(|it| ("http late", it)));
+                (calls, hello())
+            },
+            false,
+            filter,
+        ),
+        (
+            "a call that comes once",
+            |values, _| {
+                static ONE: AtomicBool = AtomicBool::new(true);
+                let is_one = values["url"].contains(".localhost");
+                match is_one && ONE.swap(false, Ordering::SeqCst) {
+                    true => (opens(&values["url"]), hello()),
+                    false => (Vec::new(), hello()),
+                }
+            },
+            false,
+            "Nothing reacted. 1 value unclear: something called its address once and not again.",
+        ),
+        (
+            "and a look-up behind it",
+            |values, _| {
+                static ONE: AtomicBool = AtomicBool::new(true);
+                let is_one = values["url"].contains(".localhost");
+                match is_one && ONE.swap(false, Ordering::SeqCst) {
+                    true => (opens(&values["url"]), hello()),
+                    false => (vec![("dns", values["url"].clone())], hello()),
+                }
+            },
+            false,
+            "Nothing reacted. 1 value unclear: something called its address once and not again.",
         ),
         (
             "a filter for the headers",
@@ -471,7 +521,9 @@ async fn what_goes_out_is_counted_and_said_first() {
     );
     assert!(heard.calls.lock().unwrap().is_empty());
     let off = run(&app, id, json!({ "preview": true })).await.unwrap();
-    assert_eq!(count(&on), count(&off).map(|it| it + 2));
+    // What is called goes out twice more, beside the one that no app reads.
+    let [usual, planned] = count(&off);
+    assert_eq!(count(&on), [usual + 2, planned + 6]);
     let now = asked.plan(&app.session, &app.state).await.unwrap().reads();
     assert_ne!(now, reads);
 

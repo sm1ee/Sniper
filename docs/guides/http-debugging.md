@@ -1153,10 +1153,10 @@ are these, which the dialog names, as in `Not tried: pin`:
 The request as it is goes out three times, or six where the page changes by itself, and up
 to seven times more after a reaction. For each value at most 18 requests go out in which
 it is changed, 22 in a sign-in with a password, and more where it is tried as a path (16),
-a redirect (11), a header (3) or an address at your OAST server (2, and one more for the
-check). An XML body gets up to 11 more, and 3 on top while OAST is on. A request that can
-change data, names a user or has a password, a code or a key goes out as it is once more after
-each two of these.
+a redirect (11), a header (3) or an address at your OAST server (2, one more for the check,
+and four where it was called). An XML body gets up to 11 more, and 3 to 7 on top while OAST
+is on. A request that can change data, names a user or has a password, a code or a key goes
+out as it is once more after each two of these.
 
 | What goes out | What it finds |
 | --- | --- |
@@ -1180,7 +1180,9 @@ The last five go out only where they fit:
 - **A redirect** or **a header**: the captured answer leads the browser to the value, or
   has it in a header. Sniper does not open the address.
 - **OAST** is on, and the value is an address or has a name such as `webhook`. The check
-  waits 10 seconds for callbacks. Later ones are in **Capture ▸ OAST**.
+  waits 10 seconds for callbacks. After one it tries that address twice more, 10 seconds
+  each, beside one that nothing should call: a filter can call whatever it sees, when its
+  turn comes. Later callbacks are in **Capture ▸ OAST**.
 - **A `DOCTYPE`**: the body is XML. An entity with a made-up word goes first, in the place of
   one value at a time, at most five. The file is asked for only where that word comes back.
   The finding needs the text of the file, or a call. An address in an entity that the body
