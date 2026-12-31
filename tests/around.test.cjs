@@ -255,6 +255,18 @@ test("a result that a press on a row left is there again, as it was, and nothing
   assert.deepEqual([it.page, it.shows()], [[], null]);
 });
 
+test("the second half of a double click on the way back does not close the result", async () => {
+  const it = windows(), dialog = await it.window();
+  await dialog.run();
+  dialog.button(way).listeners.click();
+  it.c.backToCheck();
+  // The window is under the pointer by then.
+  dialog.page.listeners.click({ target: dialog.page, detail: 2 });
+  assert.deepEqual(it.page, [dialog.page]);
+  dialog.page.listeners.click({ target: dialog.page, detail: 1 });
+  assert.deepEqual(it.page, []);
+});
+
 test("of two results the last one is kept, until another check starts or the session changes", async () => {
   const it = windows(), leave = async () => {
     const dialog = await it.window();
