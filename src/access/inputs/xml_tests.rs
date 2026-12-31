@@ -632,6 +632,14 @@ fn values_that_nobody_named_are_left_out_or_told() {
             "find/arg1 find/arg3",
             2,
         ),
+        // XML-RPC has no names but in a struct.
+        (
+            "<methodCall><methodName>a.find</methodName><params><param><value><string>shoe\
+             </string></value></param></params></methodCall>"
+                .into(),
+            "methodCall/methodName methodCall/params/param/value/string",
+            1,
+        ),
         (
             soap("<find><q1>shoe</q1><lang>en</lang></find>"),
             "find/q1 find/lang",
@@ -651,7 +659,7 @@ fn values_that_nobody_named_are_left_out_or_told() {
         let values = values_of(&request("text/xml", &body));
         let names: Vec<_> = values.inputs.iter().map(|it| &*it.name).collect();
         assert_eq!(names.join(" "), tried, "{body}");
-        assert_eq!(values.unnamed, names[..unnamed], "{body}");
+        assert_eq!(values.unnamed, names[names.len() - unnamed..], "{body}");
     }
 }
 

@@ -326,8 +326,11 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         }
         let of = elements[it.element].within;
         let is_counted = of.is_some_and(|of| counts[&of].is_some());
-        if is_counted && attribute.is_none() && label.is_none() && !is_beside {
-            if xml.unnamed.is_empty() {
+        // The arguments of XML-RPC stand in their order, below the name of the method.
+        let is_an_argument = elements[0].name == "methodCall" && of != Some(0);
+        let is_nameless = attribute.is_none() && label.is_none() && !is_beside;
+        if is_nameless && (is_counted || is_an_argument) {
+            if is_counted && xml.unnamed.is_empty() {
                 xml.asks_for = of.map_or("", |of| elements[of].name).to_string();
             }
             xml.unnamed.insert(it.at.start);
