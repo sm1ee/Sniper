@@ -127,14 +127,14 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 
 ## スクリーンショット
 
-いずれもSniper v0.5.3で `example.com` の合成トラフィックをキャプチャした画面です。
+いずれもSniper v0.5.4で `example.com` の合成トラフィックをキャプチャした画面です。
 
 ### Session
 
 1画面でセッションのサイズ、リクエスト、Findings、スコープ、ピン留め、ルール、スキャン状況を確認できます。隣のタブには全セッションの一覧テーブルがあります。セッション一覧上部の歯車アイコンから開きます。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-session.jpg" width="800" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、Scope、主要ホスト、印を付けたリクエスト、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示" />
+  <img src="../assets/sniper-v0.5.4-session.jpg" width="800" alt="セッション一覧の横に表示されたSession画面。開いているセッションのリクエスト数、Findings、最終キャプチャ、サイズ、Scope、主要ホスト、印を付けたリクエスト、手動スキャン、重要度別Findingsを表示。一覧にはピン留めセッション、2つのグループ、Default、各セッションの受信ポートを表示" />
 </p>
 
 ### Replay
@@ -142,7 +142,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 キャプチャしたリクエストを編集して再送し、レスポンスを並べて確認します。**Changes** は前のレスポンスとの違いを表示します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-replay.jpg" width="800" alt="Ordersグループの2つのタブとエージェントが開いたタブがあるReplay画面。左にクーポンを変えたPOST /v1/cartリクエスト、右に変わった2つの値を示した201 JSONレスポンスを表示" />
+  <img src="../assets/sniper-v0.5.4-replay.jpg" width="800" alt="Ordersグループの2つのタブとエージェントが開いたタブがあるReplay画面。左にクーポンを変えたPOST /v1/cartリクエスト、右に変わった2つの値を示した201 JSONレスポンスを表示" />
 </p>
 
 ### Scan ▸ Active scan
@@ -150,7 +150,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 指定したターゲットに対してNucleiテンプレートを実行します。一致項目を開くと根拠となった通信が表示されます。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-scan.jpg" width="800" alt="Scan ▸ Active scan画面。8個のテンプレートによるadmin.example.comの手動スキャンが完了して4件が一致し、一致した/actuator/envのリクエストとレスポンスを表示" />
+  <img src="../assets/sniper-v0.5.4-scan.jpg" width="800" alt="Scan ▸ Active scan画面。8個のテンプレートによるadmin.example.comの手動スキャンが完了して4件が一致し、一致した/actuator/envのリクエストとレスポンスを表示" />
 </p>
 
 ### Scan ▸ Access
@@ -158,7 +158,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 別のアカウントとサインアウト状態でリクエストを送り、誰が同じデータを受け取るかを確認します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-access.jpg" width="800" alt="Scan ▸ Access画面。Aliceの9つのエンドポイントをBobとサインアウト状態で確認した結果。BobはAliceの注文とその請求書で同じデータを受け取り、両方のレスポンスを並べて表示" />
+  <img src="../assets/sniper-v0.5.4-access.jpg" width="800" alt="Scan ▸ Access画面。Aliceの9つのエンドポイントをBobとサインアウト状態で確認した結果。BobはAliceの注文とその請求書で同じデータを受け取り、両方のレスポンスを並べて表示" />
 </p>
 
 ### Intercept
@@ -166,7 +166,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 送信前のリクエストを保留して編集し、転送または破棄します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-intercept.jpg" width="800" alt="3件のリクエストを保留しているIntercept画面。POST /v1/cartを開き、ヘッダーとJSONボディを編集でき、DropボタンとForwardボタンを表示" />
+  <img src="../assets/sniper-v0.5.4-intercept.jpg" width="800" alt="3件のリクエストを保留しているIntercept画面。POST /v1/cartを開き、ヘッダーとJSONボディを編集でき、DropボタンとForwardボタンを表示" />
 </p>
 
 ### Fuzzer
@@ -175,7 +175,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 貼り付け方、値のマーク方法、送信前プレビューの手順は [Fuzzerクイックスタート（韓国語）](../guides/fuzzer-assisted-workflow.ko.md) を参照してください。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-fuzzer.jpg" width="800" alt="注文番号をマークしたFuzzer画面とOdd順に並べた結果。他より長い応答が先頭、次に404が並び、各注文の顧客名を列に表示" />
+  <img src="../assets/sniper-v0.5.4-fuzzer.jpg" width="800" alt="注文番号をマークしたFuzzer画面とOdd順に並べた結果。他より長い応答が先頭、次に404が並び、各注文の顧客名を列に表示" />
 </p>
 
 ### Findings
@@ -183,7 +183,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 パッシブ検査とテンプレート一致の結果を表示し、根拠部分をハイライトします。エージェントの検出結果は再送でき、**Retest** がまだ残っているかを示します（[方法](../integrations/agent-panel.md#checking-a-finding)）。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-findings.jpg" width="800" alt="重大なものから並ぶFindings画面。3か所で見つかった同じ問題は×3の付いた1行になり、エージェントの検出結果を「Reproduced 3 of 3」とともに開いて、レスポンス内の一致部分をハイライト表示" />
+  <img src="../assets/sniper-v0.5.4-findings.jpg" width="800" alt="重大なものから並ぶFindings画面。3か所で見つかった同じ問題は×3の付いた1行になり、エージェントの検出結果を「Reproduced 3 of 3」とともに開いて、レスポンス内の一致部分をハイライト表示" />
 </p>
 
 ### Map ▸ Flow
@@ -191,7 +191,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 1つのオリジンに対するリクエストをページ読み込み単位で時系列に表示します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-flow.jpg" width="800" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.org、static.example.netをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画" />
+  <img src="../assets/sniper-v0.5.4-flow.jpg" width="800" alt="Map ▸ Flow画面。クライアント、www.example.com、api.example.com、auth.example.org、static.example.netをレーンとして配置し、ページ読み込みごとのリクエストとリダイレクトを時系列で描画" />
 </p>
 
 ### Tools
@@ -199,7 +199,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 JWTを貼り付けるとJWTツールが開き、デコードしたヘッダーとクレーム、入力した鍵で署名したトークン、<code>alg: none</code> バリアントを表示します。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.3-tools.jpg" width="800" alt="JWTを貼り付けたTools画面。デコード済みのヘッダーとクレーム、下に入力した鍵で署名したトークン、alg noneバリアントを表示" />
+  <img src="../assets/sniper-v0.5.4-tools.jpg" width="800" alt="JWTを貼り付けたTools画面。デコード済みのヘッダーとクレーム、下に入力した鍵で署名したトークン、alg noneバリアントを表示" />
 </p>
 
 ## CLIとAIエージェント
