@@ -66,7 +66,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 {"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-`api.body`가 실제로 보내는 내용입니다. dry-run은 파일이나 stdin을 읽지 않으므로, 거기서 가져올 줄은 내용 대신 출처만 나옵니다. `--pattern`과 `--exclude`는 각각 자기 목록 전체를 바꿉니다. 호스트가 아닌 패턴은 보내기 전에 거부합니다. 패턴에는 포트가 없습니다. 위의 패턴은 `127.0.0.1`의 모든 포트에 맞으며, 실제로 적용하면 답의 `note`에 그렇게 나옵니다.
+`api.body`가 실제로 보내는 내용입니다. dry-run은 파일이나 stdin을 읽지 않으므로, 거기서 가져올 줄은 내용 대신 출처만 나옵니다. `--pattern`과 `--exclude`는 각각 자기 목록 전체를 바꿉니다. 호스트가 아닌 패턴은 보내기 전에 거부합니다. 패턴에는 포트도 경로도 없습니다. 위의 패턴은 `127.0.0.1`의 모든 포트에 맞으며, 실제로 적용하면 답의 `note`에 그렇게 나옵니다.
 
 `--api` 대신 `SNIPER_API_ADDR=http://127.0.0.1:18927`을 쓸 수 있습니다. `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`를 주면 CLI가 거기서 실행 중인 인스턴스를 찾습니다.
 

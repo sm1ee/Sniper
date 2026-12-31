@@ -33,6 +33,7 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
@@ -116,7 +117,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findings와 이벤트 로그
 
-`findings`와 `event-log` 명령은 읽기만 하므로 `--yes`가 필요 없습니다. `findings add`, `retest`, `check-inputs`, `guess-parameters`, `hide`, `unhide`는 예외입니다. 활성 세션을 읽으며, `--session-id <uuid>`를 주면 전환하지 않고 다른 세션을 읽습니다. `call`은 읽은 세션의 ID를 `meta.session_id`에 담습니다. 목록은 기본으로 최신 항목 100개를 돌려줍니다. `--limit`은 양수여야 하고 페이지 기능은 없습니다. `findings get`은 근거를 캡처된 그대로, 가리지 않고 돌려주므로 에이전트에 주거나 저장하기 전에 확인하세요.
+`findings`와 `event-log` 명령은 읽기만 하므로 `--yes`가 필요 없습니다. `findings add`, `retest`, `check-inputs`, `guess-parameters`, `edit`, `hide`, `unhide`는 예외입니다. 활성 세션을 읽으며, `--session-id <uuid>`를 주면 전환하지 않고 다른 세션을 읽습니다. `call`은 읽은 세션의 ID를 `meta.session_id`에 담습니다. 목록은 기본으로 최신 항목 100개를 돌려줍니다. `--limit`은 양수여야 하고 페이지 기능은 없습니다. `findings get`은 근거를 캡처된 그대로, 가리지 않고 돌려주므로 에이전트에 주거나 저장하기 전에 확인하세요.
 
 `findings report`는 Finding을 Markdown으로 출력합니다. [Findings](http-debugging.md#findings-in-the-history)의 **Copy report**가 복사하는 것과 같습니다. 이름을 보고 로그인에 쓰는 것으로 알 수 있는 값은 `[hidden]`으로 바꾸고, 파일, 비밀 값, 오류의 본문은 뺍니다.
 
@@ -137,8 +138,10 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request): POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다. `values`의 항목마다 있는 `came`은 `reacts`, `nothing`, `unclear` 중 하나입니다. `tries`와 `addresses`에는 그 밖에 무엇이 나가는지, 요청에 든 비밀번호에 어떤 위험이 있는지, 무엇을 시도하지 않는지 나옵니다.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`에는 효과가 있었던 이름이 나오고, `came`은 `changes`, `comes_back`, `unclear` 중 하나입니다. `from_the_cache`는 캐시가 헤더의 값을 다른 사람에게 준 요청의 행입니다.
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same)와 [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run`은 보낼 요청의 수를 셉니다.
-- [`access other-site`](http-debugging.md#trying-a-request-as-another-site)와 [`access token`](http-debugging.md#checking-the-token-of-a-request): `came`은 `found`, `not_found`, `unclear` 중 하나이고, `shown_by`는 그 결과를 보여 주는 요청입니다.
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site)와 [`access token`](http-debugging.md#checking-the-token-of-a-request): `came`은 `found`, `not_found`, `unclear` 중 하나이고, `shown_by`는 그 결과를 보여 주는 요청입니다. 쓰기 요청에서 `asks`는 OPTIONS가 나가는 횟수이고, `--ask-only`를 주면 쓰기 요청 자체는 보내지 않습니다.
 - [`access change --as-another-site`](http-debugging.md#as-another-site): `says`가 없고 Finding을 적지 않습니다. `--dry-run`의 `goes`는 쓰기 요청이 어떻게 나가고 무엇이 빠지는지, `went`는 실제로 어떻게 나갔는지 알려 줍니다. `verdict`는 `sent`이고, `why`와 `changes`에 결과가 나옵니다.
+
+`findings edit`는 Finding의 `--severity`와 `--note`를 바꿉니다. 직접 추가한 Finding이면 `--title`도 바꿀 수 있습니다. 주지 않은 옵션의 값은 그대로 남고, 빈 메모를 주면 메모가 지워집니다. 바꾸기 전의 내용은 `findings get`의 `original`에 있습니다.
 
 `findings hide`는 Finding을 목록과 개수에서 빼며, 다시 스캔해도 돌아오지 않습니다. `findings list --hidden`은 숨긴 Finding을 보여 주고, `findings unhide`는 되돌립니다.
 
