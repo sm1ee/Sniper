@@ -394,6 +394,38 @@ fn what_signs_in_is_left_out_of_xml_too() {
     assert_eq!(names("text/xml", body).0, ["VerifyRequest/lang"]);
 }
 
+/// The names that are tried in a body, and all that a report of it hides.
+fn tried_and_hidden(kind: &str, body: &str) -> (String, Vec<String>) {
+    let values = values_of(&request(kind, body));
+    let names: Vec<_> = values.inputs.into_iter().map(|it| it.name).collect();
+    let hidden = values.secrets.into_iter().map(|it| it.value);
+    (names.join(" "), hidden.collect())
+}
+
+// A document inside a SOAP call mostly begins on a line of its own.
+#[test]
+fn a_password_in_a_text_is_seen_behind_a_line_break() {
+    let inner = "<login><user>bob</user><password>good1</password></login>";
+    for (kind, body) in [
+        (
+            "text/xml",
+            format!("<m><data><![CDATA[\n{inner}]]></data><q>shoe</q></m>"),
+        ),
+        (
+            "application/json",
+            json!({ "data": format!("\n  {inner}"), "q": "shoe" }).to_string(),
+        ),
+        (
+            "application/json",
+            json!({ "data": "\n{\"pin\": \"good1\"}", "q": "shoe" }).to_string(),
+        ),
+    ] {
+        let (tried, hidden) = tried_and_hidden(kind, &body);
+        assert!(["m/q", "q"].contains(&&*tried), "{body}: {tried}");
+        assert_eq!(hidden, ["good1"], "{body}");
+    }
+}
+
 // A report has the body as it was sent.
 #[test]
 fn a_password_of_xml_is_hidden_however_it_is_written() {

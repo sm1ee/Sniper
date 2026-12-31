@@ -596,11 +596,13 @@ fn read(text: &str, any: bool) -> Vec<Input> {
     });
     let mut found = Vec::new();
     let is_a_pair = |it: &str| it.contains('=') && !it.contains(char::is_whitespace);
-    if text.starts_with(['{', '[']) && from_str::<Value>(text).is_ok() {
+    // A document in another one mostly begins on a line of its own.
+    let begins = text.trim_start();
+    if begins.starts_with(['{', '[']) && from_str::<Value>(text).is_ok() {
         strings(text, "", text.trim(), &mut found);
     } else if text.split('&').all(is_a_pair) {
         pairs(text, 0, Part::Form, &mut found);
-    } else if any || text.starts_with('<') {
+    } else if any || begins.starts_with('<') {
         found.extend(NAMED.captures_iter(text).filter_map(|it| {
             let mut its = it.iter().skip(1).flatten();
             let (name, value) = (its.next()?.as_str(), its.next()?);
