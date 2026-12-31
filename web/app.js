@@ -40604,12 +40604,12 @@ function onHeldEnter(event) {
 }
 document.addEventListener("keydown", onHeldEnter, true);
 
-// ↑/↓ walk the menu that is open; the list behind it took them before. The
-// menus a button opens have keys of their own.
+// ↑/↓ walk the menu that is open; the list behind it took them before, and ←/→
+// too. The menus a button opens have keys of their own.
 let menuCameFrom = null;
 function onOpenMenuKeydown(event) {
-  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const step = { ArrowDown: 1, ArrowUp: -1, ArrowLeft: 0, ArrowRight: 0 }[event.key];
+  if (step === undefined || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
   // A field of the menu keeps them. One behind it, or an editor, does not.
   if (isSelectableTextTarget(event.target) && event.target.closest(".context-menu")) return;
   const drawn = (element) => element.getClientRects().length > 0;
@@ -40617,6 +40617,7 @@ function onOpenMenuKeydown(event) {
   if (!menu) return;
   event.preventDefault();
   event.stopPropagation();
+  if (!step) return;
   const items = Array.from(menu.querySelectorAll(".context-menu-item:not(:disabled)")).filter(drawn);
   const at = items.indexOf(document.activeElement);
   if (at < 0) menuCameFrom = document.activeElement;
