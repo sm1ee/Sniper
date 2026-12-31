@@ -65,3 +65,39 @@ test("Cmd+I in HTTP history and in Replay is as before", () => {
   assert.equal(replay.press(), true);
   assert.deepEqual([...history.sent, ...replay.sent], [["selection"], ["replay"]]);
 });
+
+test("Cmd+R and Cmd+I in Access are for the answer that is marked, as its menu says", async () => {
+  const start = appSource.indexOf("    // Cmd+R and Cmd+I in Access");
+  const end = appSource.indexOf("\n\n", start);
+  assert.ok(start > 0 && end > start, "missing shortcut block");
+  const opened = [], failed = [], record = (id) => ({ id });
+  let marked = "tx-7";
+  const c = vm.createContext({
+    state: { activeTool: "access" }, accessController: { marked: () => marked }, createRecordClipboardOwner: () => () => true,
+    loadTransactionRecordById: async (id) => (id === "gone" ? null : record(id)),
+    openTransactionRecordInReplay: (shown) => opened.push(["replay", shown.id]),
+    openFuzzerFromRecordLoader: async (load) => opened.push(["fuzzer", (await load()).id]),
+    handleSendActionError: (error) => failed.push(error.message),
+  });
+  vm.runInContext(`function shortcut(event) {${appSource.slice(start, end)}\n}`, c);
+  const press = async (key, extra = {}) => {
+    const event = { metaKey: true, ctrlKey: false, shiftKey: false, altKey: false, key, prevented: false, preventDefault() { this.prevented = true; }, ...extra };
+    c.shortcut(event);
+    await new Promise((resolve) => setImmediate(resolve));
+    return event.prevented;
+  };
+  assert.equal(await press("r"), true);
+  assert.equal(await press("i"), true);
+  assert.deepEqual(opened, [["replay", "tx-7"], ["fuzzer", "tx-7"]]);
+  assert.equal(await press("r", { shiftKey: true }), false);
+  assert.equal(await press("x"), false);
+  marked = "gone";
+  await press("r");
+  assert.deepEqual(failed, ["The request could not be loaded."]);
+  marked = undefined;
+  assert.equal(await press("r"), false, "no row is chosen");
+  c.state.activeTool = "map";
+  marked = "tx-7";
+  assert.equal(await press("r"), false);
+  assert.equal(opened.length, 2);
+});

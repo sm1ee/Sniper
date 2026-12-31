@@ -382,6 +382,12 @@
       compare();
     }
 
+    // The request of the answer that is marked.
+    function marked() {
+      const row = open?.rows.find((it) => it.request === selected?.request);
+      return row && (answerAt(row, selected.column)?.request || row.request);
+    }
+
     function closeDetail() {
       selected = null;
       drawRows();
@@ -437,21 +443,26 @@
       drawHead();
       drawRows();
     });
-    els.Rows.addEventListener("click", (event) => {
-      const row = event.target.closest("[data-request]");
-      if (row) select(row.dataset.request, event.target.closest("[data-column]")?.dataset.column);
-    });
-    els.Rows.addEventListener("contextmenu", (event) => {
+    // Marks the cell under the pointer. On an answer it is about the request
+    // that got it, and else about that of the row.
+    function pressed(event) {
       const line = event.target.closest("[data-request]");
-      if (!line) return;
-      event.preventDefault();
+      if (!line) return null;
       const column = event.target.closest("[data-column]")?.dataset.column;
       select(line.dataset.request, column);
-      const row = open.rows.find((it) => it.request === line.dataset.request);
-      // On an answer it is about the request that got it.
-      const answer = column && answerAt(row, column);
-      if (answer?.request) app.menu(event, answer.request, { method: row.method, status: answer.status });
-      else app.menu(event, row.request);
+      const row = open.rows.find((it) => it.request === line.dataset.request), answer = column && answerAt(row, column);
+      return answer?.request ? [answer.request, { method: row.method, status: answer.status }] : [row.request];
+    }
+    els.Rows.addEventListener("click", (event) => {
+      const at = pressed(event);
+      // The first click has drawn the row anew, so no dblclick comes from it.
+      if (at && event.detail === 2) app.jump(at[0]);
+    });
+    els.Rows.addEventListener("contextmenu", (event) => {
+      const at = pressed(event);
+      if (!at) return;
+      event.preventDefault();
+      app.menu(event, ...at);
     });
     els.Views.addEventListener("click", (event) => {
       const tab = event.target.closest("[data-access-view]");
@@ -499,7 +510,7 @@
       else if (!was) load();
     }
 
-    return { ask, close, openCheck, refresh: () => visible && load(), setVisible, syncSession };
+    return { ask, close, marked, openCheck, refresh: () => visible && load(), setVisible, syncSession };
   }
 
   const api = { answerAt, cellOf, columnOf, countsLine, createController, leftOutLine, nothingLine, sortRows };

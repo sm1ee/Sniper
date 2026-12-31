@@ -3715,6 +3715,27 @@ function bindEvents() {
       sendWsFrameToReplay(state.selectedFrameIdx);
     }
 
+    // Cmd+R and Cmd+I in Access send the request of the marked answer, as the
+    // menu that names them does.
+    if (
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      ["r", "i"].includes(event.key.toLowerCase()) &&
+      state.activeTool === "access" &&
+      accessController?.marked()
+    ) {
+      event.preventDefault();
+      const id = accessController.marked(), isCurrent = createRecordClipboardOwner();
+      if (event.key.toLowerCase() === "i") openFuzzerFromRecordLoader(() => loadTransactionRecordById(id)).catch(handleSendActionError);
+      else loadTransactionRecordById(id).then((record) => {
+        if (!isCurrent()) return;
+        if (!record) throw new Error("The request could not be loaded.");
+        openTransactionRecordInReplay(record);
+      }).catch(handleSendActionError);
+      return;
+    }
+
     // Cmd+R on Findings tab — send selected finding to Replay
     if (
       (event.metaKey || event.ctrlKey) &&
@@ -21340,6 +21361,7 @@ function accessHost() {
       renderToolPanels();
     },
     menu: (event, id, answered) => openContextMenu(event.clientX, event.clientY, id, answered),
+    jump: (id) => jumpToTransaction(id),
     row: getHistoryItem,
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
     toast: showToast,
