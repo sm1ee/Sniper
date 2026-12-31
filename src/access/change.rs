@@ -1030,7 +1030,8 @@ fn stood_by_name(
     let page = text(look.response.as_ref()).filter(|_| body.is_none());
     let page = entity_decode(&page.unwrap_or_default());
     let has = |value: &str| {
-        found.iter().any(|it| is_same(&it.1, value))
+        let is_there = found.iter().any(|it| is_same(&it.1, value));
+        !unquoted(value).is_empty() && is_there
             || forged::word_in(&page, &forged::plainly(value)).is_some()
     };
     let before = was.map(values_sent).unwrap_or_default();
@@ -1041,7 +1042,7 @@ fn stood_by_name(
     let is_its_id = |value: &str| address.split(['/', '?', '&', '=']).any(|it| it == value);
     let mut stood = Vec::new();
     for (name, value) in values_sent(write) {
-        if is_its_id(unquoted(&value)) {
+        if is_its_id(unquoted(&value)) || without::is_no_name(&name) {
             continue;
         }
         let its = found.iter().filter(|it| plain(&it.0) == plain(&name));

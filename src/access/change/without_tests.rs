@@ -129,7 +129,8 @@ fn the_rest_of_a_body_stays_as_it_is_written() {
             ("user[role]", "to=a%26b&tag=x&tag=y&flag"),
             ("tag (body, 1 of 2)", "to=a%26b&user%5Brole%5D=&tag=y&flag"),
             ("tag (body, 2 of 2)", "to=a%26b&user%5Brole%5D=&tag=x&flag"),
-            ("flag", "to=a%26b&user%5Brole%5D=&tag=x&tag=y"),
+            // It can be a token.
+            ("part 5 of the body", "to=a%26b&user%5Brole%5D=&tag=x&tag=y"),
         ]
     );
     assert_eq!(of(&bodies(FORM, "csrf=1")), [("csrf", "")]);
@@ -160,9 +161,58 @@ fn the_rest_of_a_body_stays_as_it_is_written() {
         (json, "{\"a\":"),
         (json, "7"),
         (FORM, ""),
+        // Another body with the type of a form, as `curl -d` sends it.
+        (FORM, "<user><password>hunter2xyz</password></user>"),
+        (FORM, "<user id=\"7\">a&amp;b=c</user>"),
+        (
+            FORM,
+            "{\"password\":\"hunter2xyz\"}\n{\"note\":\"a=b&c=d\"}",
+        ),
+        (FORM, "hunter2xyz"),
     ] {
         assert_eq!(bodies(kind, body), [], "{body}");
     }
+}
+
+/// Joomla has its token as the name of a field, and a cookie can be a value alone.
+#[test]
+fn what_can_be_a_secret_has_a_number_for_a_name() {
+    let token = "5b4a3c2d1e0f9a8b7c6d";
+    let path = format!("/?q=1&{token}=1&hunter2xyz");
+    let cookie = "sid=3f9a8b7c6d5e4f3a2b1c; bare9f8e7d6c5b4a3f2e1d; theme=dark";
+    let body = format!("name=eve&{token}=1&jform[{token}]=1&user[role]=a");
+    let asked = write(&path, &[("content-type", FORM), ("cookie", cookie)], &body);
+    let all = parts(&asked);
+    let names: Vec<_> = listed(&all, false).map(|it| &*it.name).collect();
+    assert_eq!(
+        names,
+        [
+            "name",
+            "part 2 of the body",
+            "part 3 of the body",
+            "user[role]",
+            "q",
+            "part 2 of the query",
+            "part 3 of the query",
+            "part 2 of the cookie",
+            "theme"
+        ]
+    );
+    // Whoever has only the names cannot ask whether a text is there.
+    for text in [token, "hunter2xyz", "bare9f8e7d6c5b4a3f2e1d"] {
+        assert!(find(&all, text, false).is_err(), "{text}");
+    }
+    let mut write = asked.clone();
+    let part = find(&all, "part 2 of the cookie", false).unwrap();
+    part.leave_out(&mut write);
+    let without = "sid=3f9a8b7c6d5e4f3a2b1c; theme=dark";
+    assert_eq!(write.headers[1].value, without);
+    assert!(!part.is_out(&write, &asked));
+
+    let json = format!(r#"{{"id":7,"{token}":{{"a":1}}}}"#);
+    let all = bodies("application/json", &json);
+    let names: Vec<_> = all.iter().map(|it| &*it.0).collect();
+    assert_eq!(names, ["id", "part 2 of the body", "part 3 of the body"]);
 }
 
 #[test]
@@ -552,6 +602,9 @@ fn what_a_look_had_before_is_told_by_name() {
             Some("name, commit"),
         ),
         (page, "", "id=7&note=hello", None),
+        // Neither is what can be a token.
+        (page, "", "5b4a3c2d1e0f9a8b7c6d=7&role=user", Some("role")),
+        (other, "", "5b4a3c2d1e0f9a8b7c6d=eve", None),
         // What the person typed over is there still, and the new value is not.
         (
             page,

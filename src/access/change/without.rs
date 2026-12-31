@@ -9,7 +9,7 @@ use super::*;
 use crate::{
     access::other_site::{OF_A_BROWSER, OF_ITS_KIND},
     model::{BodyEncoding, HeaderRecord},
-    response_changes::members,
+    response_changes::{is_random, members},
     sign_ins::who,
 };
 
@@ -40,7 +40,8 @@ impl In {
 /// One thing that a write can go without.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct Part {
-    /// What `leave_out` takes: with its place where another one has the name too.
+    /// What `leave_out` takes: with its place where another one has the name too, or by
+    /// its number where the name can be a secret.
     pub name: String,
     #[serde(rename = "in")]
     pub place: In,
@@ -60,6 +61,8 @@ pub(super) struct Part {
     header: usize,
     #[serde(skip)]
     is_the_sign_in: bool,
+    #[serde(skip)]
+    has_no_name: bool,
 }
 
 impl Part {
@@ -73,6 +76,7 @@ impl Part {
             cut: cut.into(),
             header: 0,
             is_the_sign_in: false,
+            has_no_name: false,
         }
     }
 
@@ -94,6 +98,13 @@ impl Part {
         };
         count(made) == count(went)
     }
+}
+
+/// Whether a name can be a secret by itself: Joomla has its token there, and a text that
+/// is no form is read as a name.
+pub(super) fn is_no_name(name: &str) -> bool {
+    let mut parts = name.split(['.', '[', ']', '/']).chain([name]);
+    name.contains(['"', '{', '}', '<', '>']) || parts.any(is_random)
 }
 
 /// What to take away so that one of several goes with the mark beside it, and all the
@@ -134,6 +145,7 @@ fn named(place: In, text: &[u8], from: usize, found: &mut Vec<Part>) {
                 _ => name.to_string(),
             },
             values: vec![value.into_owned()],
+            has_no_name: !pair.contains(&b'='),
             ..Part::new(place, name.into_owned(), cut)
         });
     }
@@ -203,7 +215,15 @@ fn of_body(write: &EditableRequest, found: &mut Vec<Part>) {
     }
     let body = write.body_bytes();
     if is_form(write) {
-        return named(In::Body, &body, 0, found);
+        // `curl -d` sends any text with the type of a form. No form has these in a name.
+        let is_other = |it: &u8| it.is_ascii_control() || b" \"{}<>".contains(it);
+        let all = pairs(&body, 0, b'&');
+        let mut names = all.iter().map(|it| it.1.split(|it| *it == b'=').next());
+        let is_text = names.any(|it| it.is_some_and(|it| it.iter().any(is_other)));
+        if !is_text && all.iter().any(|it| it.1.contains(&b'=')) {
+            named(In::Body, &body, 0, found);
+        }
+        return;
     }
     let kind = write.content_type().unwrap_or_default();
     for (range, name, value) in forged::all_parts(&body, &kind) {
@@ -243,6 +263,7 @@ fn of_headers(headers: &[HeaderRecord], found: &mut Vec<Part>) {
                 let name = pair.split_once('=').map_or(pair, |it| it.0).trim_end();
                 add(Part {
                     header,
+                    has_no_name: !pair.contains('='),
                     ..Part::new(In::Cookie, name.to_string(), cut)
                 });
             }
@@ -279,14 +300,18 @@ pub(super) fn parts(write: &EditableRequest) -> Vec<Part> {
         *all.entry((called(it), None)).or_default() += 1;
         *all.entry((called(it), Some(it.place.word()))).or_default() += 1;
     }
-    let mut turns = HashMap::<_, usize>::new();
+    let (mut turns, mut places) = (HashMap::<_, usize>::new(), HashMap::<_, usize>::new());
     for it in &mut found {
         let (name, word) = (called(it), it.place.word());
         let count = |place| all.get(&(name.clone(), place)).copied().unwrap_or_default();
         let (everywhere, here) = (count(None), count(Some(word)));
         let turn = turns.entry((name.clone(), word)).or_default();
         *turn += 1;
+        let nth = places.entry(word).or_default();
+        *nth += 1;
+        it.has_no_name |= it.place != In::Header && is_no_name(&it.path);
         it.name = match here {
+            _ if it.has_no_name => format!("part {nth} of the {word}"),
             _ if everywhere == 1 => it.path.clone(),
             1 => format!("{} ({word})", it.path),
             _ => format!("{} ({word}, {turn} of {here})", it.path),
@@ -314,7 +339,8 @@ pub(super) fn find<'a>(
         Some(it) => it,
         None => {
             let lower = asked.to_lowercase();
-            let of_name = |it: &&Part| it.path.to_lowercase() == lower;
+            // That a secret is there is told to nobody who tries one.
+            let of_name = |it: &&Part| !it.has_no_name && it.path.to_lowercase() == lower;
             let all: Vec<_> = parts.iter().filter(of_name).collect();
             match all[..] {
                 [] => return Err(format!("This request has no {asked} that can be left out.")),

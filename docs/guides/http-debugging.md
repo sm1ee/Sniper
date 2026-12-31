@@ -881,10 +881,11 @@ the added fields alone:
 
 **Leave out** sends the write without one thing that it has, to see whether the server asks
 for it: a token against forgery, `approved_by`, `price`. It lists the fields of the body,
-the values of the query, the headers of the app and the cookies, by name. **Changed** then
-means that the write takes effect without it. **Without what names the thing, such as an
-`id`, a write can change more than that one**, so choose with care. A write goes out with
-an added field or without one thing, not both.
+the values of the query, the headers of the app and the cookies, by name, or as
+`part 2 of the body` where the name can be a secret. **Changed** then means that the write
+takes effect without it. **Without what names the thing, such as an `id`, a write can
+change more than that one**, so choose with care. A write goes out with an added field or
+without one thing, not both.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
