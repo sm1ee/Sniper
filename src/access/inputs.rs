@@ -60,6 +60,7 @@ use crate::{
 
 mod accounts;
 mod addresses;
+mod entities;
 mod moves;
 mod operators;
 mod reaches;
@@ -70,6 +71,7 @@ pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warn
 pub(crate) use accounts::{
     hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
 };
+use entities::{Came as OfEntities, Entities};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
@@ -271,6 +273,8 @@ struct Values {
     signs_in: bool,
     /// Whether a few changed ones in a row can do harm.
     is_guarded: bool,
+    /// Where a DTD goes in a body of XML.
+    dtd: Option<xml::Dtd>,
 }
 
 fn is_a_file(part: &str) -> bool {
@@ -310,13 +314,14 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let is_other = !request.has_form_body() && !request.has_json_body();
     let xml = (is_other && body.len() <= LONGEST_BODY).then(|| xml::read(request));
     let (mut paths, mut asks_for, mut no_xml) = (HashMap::new(), String::new(), None);
+    let mut dtd = None;
     let xml = xml.flatten().and_then(|it| {
         it.map_err(|why| no_xml = Some(format!("the XML body ({why})")))
             .ok()
     });
     if let Some(xml) = xml {
         found.extend(xml.found);
-        (paths, asks_for) = (xml.shown, xml.asks_for);
+        (paths, asks_for, dtd) = (xml.shown, xml.asks_for, Some(xml.dtd));
     } else if !is_text {
     } else if request.has_form_body() {
         pairs(body, 0, Part::Form, &mut found);
@@ -404,6 +409,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         as_they_are: raw.chain(no_xml).collect(),
         secrets,
         signs_in,
+        dtd,
     }
 }
 
@@ -684,6 +690,8 @@ pub(crate) struct Plan {
     reaches: Vec<Vec<Reach>>,
     /// Whether an operator of a database is tried in them.
     operators: bool,
+    /// What is tried in a DTD, where the body is XML.
+    entities: Option<Entities>,
     /// How many values are more than one check takes.
     left_out: usize,
     /// The captured answer was one to somebody signed out.
@@ -765,6 +773,7 @@ impl CheckInputs {
             secrets,
             signs_in,
             is_guarded,
+            dtd,
         } = inputs(&request.request, is_graphql, &fields);
         if inputs.is_empty() {
             let why = [
@@ -795,6 +804,7 @@ impl CheckInputs {
             number: captured.sequence,
             sign_in,
             reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
+            entities: dtd.map(|it| Entities::of(it, &inputs, &captured)),
             inputs,
             not_tried,
             secrets,
@@ -840,7 +850,7 @@ impl Plan {
     fn changed(&self) -> usize {
         let signs = MOST_FOR_A_VALUE * self.inputs.len();
         let signs = signs + MOST_FOR_AN_OPERATOR * self.operators();
-        signs + self.reach_sends() + self.address_sends()
+        signs + self.reach_sends() + self.entity_sends() + self.address_sends()
     }
 
     /// What the person has to know of the password in it: at the end the request as it is
@@ -877,7 +887,8 @@ impl Plan {
     fn usual(&self) -> usize {
         // An operator has a wrong value beside it.
         let signs = self.inputs.iter().map(Input::usual).sum::<usize>() + 2 * self.operators();
-        let changed = signs + self.usual_reach_sends() + self.address_sends();
+        let entities = self.usual_entity_sends();
+        let changed = signs + self.usual_reach_sends() + entities + self.address_sends();
         AS_IT_IS + self.and_between(changed)
     }
 
@@ -1703,9 +1714,6 @@ impl Run {
             None => self.last(reacts).await,
         };
         self.asker.looked = true;
-        if !self.plan.is_guarded {
-            self.asker.own = None;
-        }
         if let (Err(why), true) = (&last, self.asker.is_lost) {
             let sure = values.iter().take(self.asker.sure).map(|(name, _)| name);
             checked = sure.collect::<HashSet<_>>().len();
@@ -1718,15 +1726,22 @@ impl Run {
             stopped = last.err();
             last = Err(NOT_SURE.to_string());
         }
-        let mut written = HashMap::new();
+        let (mut written, mut xml) = (HashMap::new(), OfEntities::default());
         if stopped.is_none() {
+            stopped = self.entities(&base, &mut xml).await.err();
+            proven.extend(xml.found.take().map(|(name, it)| (name, Some(it))));
+        }
+        if stopped.is_none() {
+            if !self.plan.is_guarded {
+                self.asker.own = None;
+            }
             // Before the addresses go out: the scan of their rows asks what is proven.
             for (_, judged) in &proven {
                 if let Some(Judged::Reacts(found)) = judged {
                     written.insert(found.finding.id, self.write(found).await);
                 }
             }
-            let (found, went) = self.addresses().await;
+            let (found, went) = self.addresses(xml.goes_on).await;
             proven.extend(found.into_iter().map(|(name, it)| (name, Some(it))));
             stopped = went.err();
         }
@@ -1797,7 +1812,7 @@ impl Run {
         let done = format!("{checked} of {of}");
         let stopped = stopped.map(|why| ended_early(&done, &why, self.asker.sent));
         let mut says = in_words(self.plan.inputs.len(), &told, stopped, refusal);
-        if let Some(it) = self.plan.not_tried() {
+        for it in xml.says.into_iter().chain(self.plan.not_tried()) {
             says += &format!(" {it}.");
         }
         says += &self.asker.made();
@@ -1813,8 +1828,8 @@ impl Run {
     /// turn comes, or the page is another one by now.
     async fn last(&mut self, reacts: bool) -> Result<(), String> {
         let times = if reacts { TURNS } else { 1 };
-        let addresses = self.plan.and_between(self.plan.address_sends());
-        let left = self.plan.sends() - addresses - self.asker.sent;
+        let later = self.plan.entity_sends() + self.plan.address_sends();
+        let left = self.plan.sends() - self.plan.and_between(later) - self.asker.sent;
         for _ in 0..times.min(left) {
             self.asker.look().await?;
         }

@@ -26,13 +26,14 @@ use super::{
 use crate::oast::{OastConfig, OastProvider};
 
 /// The values of a request with its headers, and what the shop makes of them:
-/// the calls that it makes, each with its protocol, and its answer.
-type Shop = fn(&HashMap<String, String>, &HeaderMap) -> (Vec<(&'static str, String)>, Response);
+/// the calls that it makes, each with its protocol, and its answer. Its body has no name.
+pub(in crate::access::inputs) type Shop =
+    fn(&HashMap<String, String>, &HeaderMap) -> (Vec<(&'static str, String)>, Response);
 
 /// The calls that came to an OAST server, as it lists them.
 #[derive(Clone)]
-struct Heard {
-    calls: Arc<Mutex<Vec<Value>>>,
+pub(in crate::access::inputs) struct Heard {
+    pub calls: Arc<Mutex<Vec<Value>>>,
     was_asked: Arc<AtomicBool>,
     /// A poll waits for one of these.
     polls: Arc<Semaphore>,
@@ -64,7 +65,7 @@ const TOKEN: &str = "token-of-the-server";
 const NO_ANSWER: &str = "x-no-answer";
 
 /// `opens` when a client of Sniper opens what the shop has called.
-async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
+pub(in crate::access::inputs) async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
     let heard = Heard {
         calls: Arc::default(),
         was_asked: Arc::default(),
@@ -72,7 +73,7 @@ async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
     };
     let (its, session) = (heard.clone(), Arc::new(OnceLock::new()));
     let here = Arc::clone(&session);
-    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: String| {
         let (its, here) = (its.clone(), Arc::clone(&here));
         async move {
             let query = uri.query().unwrap_or_default().as_bytes();
@@ -81,6 +82,7 @@ async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
             for name in ["url", "q", "page", "host", "image"] {
                 values.entry(name.to_string()).or_default();
             }
+            values.insert(String::new(), body);
             let (calls, answer) = shop(&values, &headers);
             for (protocol, address) in calls {
                 let called = its.call(protocol, &address);
@@ -118,7 +120,7 @@ fn opens(address: &str) -> Vec<(&'static str, String)> {
     vec![("http", address.to_string())]
 }
 
-fn hello() -> Response {
+pub(in crate::access::inputs) fn hello() -> Response {
     page("Hello".to_string())
 }
 

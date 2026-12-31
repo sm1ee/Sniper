@@ -1154,8 +1154,9 @@ The request as it is goes out three times, or six where the page changes by itse
 to seven times more after a reaction. For each value at most 18 requests go out in which
 it is changed, 22 in a sign-in with a password, and more where it is tried as a path (16),
 a redirect (11), a header (3) or an address at your OAST server (2, and one more for the
-check). A request that can change data, names a user or has a password, a code or a key
-goes out as it is once more after each two of these.
+check). An XML body gets up to 11 more, and 3 on top while OAST is on. A request that can
+change data, names a user or has a password, a code or a key goes out as it is once more after
+each two of these.
 
 | What goes out | What it finds |
 | --- | --- |
@@ -1170,8 +1171,9 @@ goes out as it is once more after each two of these.
 | An address at `example.com` in place of one that the answer leads to | Low, or Medium in a sign-in: a redirect to whatever site the value names |
 | A line break and a header behind it | Medium: the header comes back as one of the answer |
 | An address at your OAST server | High: the server opens it. Low: it only looks up the host |
+| A `DOCTYPE` in an XML body, with an entity of `/etc/passwd` or `win.ini`, or of an address at your OAST server | High: the parser opens external entities (XXE) |
 
-The last four go out only where they fit:
+The last five go out only where they fit:
 
 - **A path**: the value looks like one, as `invoice.pdf`, or has a name such as `file`.
   Where the request may change that file it gets `/proc/version`, which nothing can.
@@ -1179,6 +1181,10 @@ The last four go out only where they fit:
   has it in a header. Sniper does not open the address.
 - **OAST** is on, and the value is an address or has a name such as `webhook`. The check
   waits 10 seconds for callbacks. Later ones are in **Capture ▸ OAST**.
+- **A `DOCTYPE`**: the body is XML. An entity with a made-up word goes first, in the place of
+  one value at a time, at most five. The file is asked for only where that word comes back.
+  The finding needs the text of the file, or a call that the same address in a comment does
+  not get. That the server puts in the word is no fault, and the result says it.
 
 `$eq` goes out in no other request: an app that expects a text can ignore the whole
 filter, and a request that closes one account then closes all. To try it, write
@@ -1192,6 +1198,7 @@ dialog opens it. Other results:
 | `Nothing reacted` | The value can still be unsafe: an app can answer a failed query as it answers no result |
 | `2 values unclear` | Nothing is written, for example because the page changes too much by itself or a firewall answers for the app |
 | `Each request got 401`, or `the request as it is gets another answer now` | The session is over, the link was used or the server blocks the check. Capture it again |
+| `The server refuses a DOCTYPE` | No entity gets in. A firewall in front can be what refuses it |
 | `file is read as a path` | The server reads it as one, but gave no file outside its folder. Nothing is written |
 
 A 429 or 503 ends the check, as do three requests in a row without an answer. After

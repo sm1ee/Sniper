@@ -54,6 +54,26 @@ pub(super) struct Xml {
     pub shown: HashMap<usize, String>,
     /// The name of its element, and in SOAP of the one in the body: `LoginRequest`.
     pub asks_for: String,
+    pub dtd: Dtd,
+}
+
+/// Where a document has its DTD, or would have it.
+#[derive(Clone)]
+pub(super) struct Dtd {
+    root: usize,
+    name: String,
+    /// The end of the DOCTYPE that is there.
+    end: Option<usize>,
+}
+
+impl Dtd {
+    /// Puts this into the DTD of a document. All its values stand behind that.
+    pub(super) fn put(&self, body: &mut String, says: &str) {
+        match self.end {
+            Some(end) => body.insert_str(end - 1, &format!(" [{says}]")),
+            None => body.insert_str(self.root, &format!("<!DOCTYPE {} [{says}]>", self.name)),
+        }
+    }
 }
 
 struct Element<'a> {
@@ -110,7 +130,7 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     if body.contains(is_no_letter) {
         return Err(NOT_WELL_FORMED);
     }
-    let (elements, all) = pieces(body)?;
+    let (elements, all, dtd) = pieces(body)?;
     // An entity of a DTD can be anything.
     let is_read = |it: &Found| {
         let text = &body[it.at.clone()];
@@ -153,6 +173,7 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         found: Vec::new(),
         shown: HashMap::new(),
         asks_for: asks_for.map_or("", |it| it.name).to_string(),
+        dtd,
     };
     for it in &all {
         let mut chain: Vec<usize> =
@@ -227,8 +248,9 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     Ok(xml)
 }
 
-/// The elements of a document, and what stands in them.
-fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>), &'static str> {
+/// The elements of a document, what stands in them, and its DTD.
+#[allow(clippy::type_complexity)]
+fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>, Dtd), &'static str> {
     // One right behind the other.
     static PIECE: LazyLock<Regex> = LazyLock::new(|| {
         let text = r#"(?sx)
@@ -246,6 +268,11 @@ fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>), &'static str
         Regex::new(r#"([^\s"'=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).expect("valid")
     });
     let (mut elements, mut all) = (Vec::new(), Vec::new());
+    let mut dtd = Dtd {
+        root: 0,
+        name: String::new(),
+        end: None,
+    };
     let mut open: Vec<(usize, &str)> = Vec::new();
     let (mut end, mut opened_at) = (0, 0);
     for piece in PIECE.captures_iter(body) {
@@ -274,6 +301,9 @@ fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>), &'static str
                 return Err("it is nested too deep");
             }
             let (element, name) = (elements.len(), &body[name]);
+            if element == 0 {
+                (dtd.root, dtd.name) = (whole.start, name.to_string());
+            }
             elements.push(Element {
                 name: local(name),
                 within: within.map(|(it, _)| it),
@@ -310,12 +340,14 @@ fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>), &'static str
             if !its.trim().is_empty() {
                 add(start..start + its.trim().len(), Place::Text)?;
             }
-        } else if at("doctype").is_some() && !elements.is_empty() {
-            return Err(NOT_WELL_FORMED);
+        } else if at("doctype").is_some() {
+            if dtd.end.replace(whole.end).is_some() || !elements.is_empty() {
+                return Err(NOT_WELL_FORMED);
+            }
         }
     }
     match end == body.len() && open.is_empty() && !elements.is_empty() {
-        true => Ok((elements, all)),
+        true => Ok((elements, all, dtd)),
         false if body[end..].starts_with("<!DOCTYPE") => Err("it has a DTD of its own"),
         false => Err(NOT_WELL_FORMED),
     }

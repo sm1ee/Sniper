@@ -121,7 +121,9 @@ works.
   answer leads to a value, the proof is that a browser would go to another host, and
   where a header has it, that a line break makes a new header. With OAST on, a value
   that can be an address goes out with one at the OAST server, and a callback shows
-  the call.
+  the call. An XML body also goes out with a DOCTYPE, whose entity names a file of the
+  system or an address: the proof is the file in the answer, or a callback that the same
+  address in a comment does not get.
 - `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
   go out in one request, and a group that is answered in another way is halved until
   one is left. A made-up name beside it shows that any name does not do the same.

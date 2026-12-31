@@ -74,13 +74,13 @@ fn shown(address: &str, page_of: fn(&str) -> String) -> Response {
 }
 
 /// Checks the finding again, as the button in the window does.
-async fn retest(app: &App, id: Uuid) -> String {
+pub(in crate::access::inputs) async fn retest(app: &App, id: Uuid) -> String {
     let router = recheck::routes().with_state(Arc::clone(&app.state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });
     let session = app.session.id();
-    let url = format!("http://{at}/api/findings/{id}/retest?session_id={session}");
+    let url = format!("http://{at}/api/findings/{id}/retest?session_id={session}&once=true");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let answer = client.post(url).send().await.unwrap();
     let text = answer.text().await.unwrap();

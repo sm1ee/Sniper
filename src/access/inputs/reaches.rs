@@ -229,7 +229,9 @@ impl Plan {
         };
         let reaches = Reach::ALL.into_iter().filter_map(line);
         let warns = self.warns().into_iter();
-        warns.chain(reaches).chain(self.not_tried()).collect()
+        let entities = self.tries_entities();
+        let all = warns.chain(reaches).chain(entities);
+        all.chain(self.not_tried()).collect()
     }
 }
 
@@ -509,7 +511,7 @@ impl Run {
 
     /// The answer to a request and what in it is of a file of the system, by the
     /// patterns of the scanner.
-    async fn system_file(
+    pub(super) async fn system_file(
         &mut self,
         asks: &AtOnceRequest,
     ) -> Result<Option<(Answer, String)>, Ended> {
@@ -644,4 +646,4 @@ fn elsewhere(host: &str, from: &Url, own: &Url, is_glued: bool) -> Vec<String> {
 
 #[cfg(test)]
 #[path = "reaches_tests.rs"]
-mod tests;
+pub(super) mod tests;
