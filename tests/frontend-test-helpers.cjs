@@ -85,6 +85,12 @@ function loadFunctions(names, globals = {}) {
     context.showSearches ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
+  // Nor has it a place to come back to.
+  if (names.includes("reloadSessionWorkspace") && !names.includes("keepPlace")) {
+    context.keepPlace ??= () => {};
+    context.loadTransactionsWhereLeft ??= () => context.loadTransactions(false);
+  }
+  if (names.includes("loadTransactions")) names = [...new Set([...names, "heldHistoryRows"])];
   // A button that is still there after its work has the focus again. What the
   // focus goes to otherwise is in goes-on-focus.test.cjs.
   if (!names.includes("goOnHere")) {

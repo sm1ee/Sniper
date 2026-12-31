@@ -6549,6 +6549,31 @@ function keepUnsavedEdits() {
   }
 }
 
+// The request and the finding that were read in each session, and which rows of
+// HTTP were in view, for when the session is back on screen.
+const sessionPlaces = new Map();
+
+function keepPlace() {
+  const place = { ...sessionPlaces.get(currentSessionId()) };
+  if (state.items.length) {
+    state._historyScrollAnchor = null;
+    holdHistoryScroll({ live: !state.historyPaging.trimmedHeadCount });
+    Object.assign(place, { request: state.selectedId, anchor: state._historyScrollAnchor, held: heldHistoryRows() });
+    state._historyScrollAnchor = null;
+  }
+  if (selectedFindingId) place.finding = selectedFindingId;
+  sessionPlaces.set(currentSessionId(), place);
+}
+
+function loadTransactionsWhereLeft() {
+  const { request, anchor, held, finding } = sessionPlaces.get(currentSessionId()) || {};
+  state._findingLeft = finding;
+  if (!request) return loadTransactions(false);
+  state.selectedId = request;
+  state._historyScrollAnchor = anchor;
+  return loadTransactions(true, { held });
+}
+
 function showSearches(sessionId) {
   const of = (id) => sessionSearches.get(id) || ["", "", ""];
   const left = of(state.searchSessionId), own = of(sessionId);
@@ -6830,6 +6855,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
     await cleanupWsReplayTabsBeforeStateReset();
   }
   keepUnsavedEdits();
+  keepPlace();
   resetSessionScopedUiState();
   // A newer reset owns subsequent reads; an old retry must never relabel it.
   let generation = workspaceStateGeneration;
@@ -6872,7 +6898,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   // finish before a failure is reported, so one panel's error does not leave
   // the others showing the previous session.
   const results = await Promise.allSettled([
-    loadTransactions(false),
+    loadTransactionsWhereLeft(),
     loadIntercepts(false, { autoSwitch: false }),
     loadResponseIntercepts(false, { autoSwitch: false }),
     loadInterceptRules(),
@@ -7537,6 +7563,10 @@ function heldHistoryRange(held) {
     : { ...range, offset: held.head };
 }
 
+function heldHistoryRows() {
+  return { count: state.items.length, head: state.historyPaging.trimmedHeadCount, newest: state.items[0].sequence };
+}
+
 async function loadTransactions(preserveSelection = true, options = {}) {
   _historyFullLoadInFlight += 1;
   loadUnreadHosts();
@@ -7544,13 +7574,12 @@ async function loadTransactions(preserveSelection = true, options = {}) {
     const queryState = createHistoryQueryState();
     const querySignature = historyQuerySignature(queryState);
     const previousQuerySignature = state.historyPaging?.querySignature || "";
-    const queryChanged = Boolean(previousQuerySignature) && previousQuerySignature !== querySignature;
+    const queryChanged = !options.held && Boolean(previousQuerySignature) && previousQuerySignature !== querySignature;
     // A reload of a list that is scrolled down reads the rows it holds again,
     // and not the first page: that put the reader, and the selection, at the top.
-    let held = preserveSelection && !queryChanged && !options.resetScroll && state.items.length
+    let held = options.held || (preserveSelection && !queryChanged && !options.resetScroll && state.items.length
       && (state.historyPaging.trimmedHeadCount > 0 || state.items.length > state.historyPaging.pageSize)
-      ? { count: state.items.length, head: state.historyPaging.trimmedHeadCount, newest: state.items[0].sequence }
-      : null;
+      ? heldHistoryRows() : null);
     clearHistoryBackfill();
     state.historyPaging = createHistoryPagingState();
     state.historyPaging.generation = ++_historyPagingGeneration;
@@ -13885,7 +13914,11 @@ async function loadFindings() {
       // Nothing to look for, so nothing to look with.
       els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !(state._hiddenFindings || findings).length);
       state._findingsRead = true;
+      const left = state._findingLeft;
+      state._findingLeft = null;
+      if (left && !selectedFindingId) selectedFindingId = left;
       renderFindings();
+      if (left && selectedFindingId === left) loadFindingDetail(left);
       if (badgeAccepted) updateFindingsBadge();
       void refreshOpenFinding().catch(() => {});
     } catch (error) {

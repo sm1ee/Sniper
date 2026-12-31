@@ -62,7 +62,7 @@ function fixture({ total, sortKey = "index" }) {
     "loadTransactions", "fetchTransactionPage", "createHistoryPagingState", "resetHistoryScrollPosition",
     "renderHistory", "renderHistoryVirtual", "scheduleHistoryBackfill", "clearHistoryBackfill",
     "loadMoreTransactions", "loadNewerTransactions", "mergeHistoryItems", "replaceHistoryItemsForGap",
-    "trimHistoryCache", "adjustHistoryScrollAfterHeadTrim", "holdHistoryScroll", "heldHistoryRange", "keepEvictedSelection",
+    "trimHistoryCache", "adjustHistoryScrollAfterHeadTrim", "holdHistoryScroll", "heldHistoryRange", "keepPlace", "loadTransactionsWhereLeft", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing", "rebuildHistoryItemIndex",
     "getHistoryItem", "jsonArray", "canUseSequenceCursorForHistoryPaging", "canMergeRecentTransactions",
     "updateHistoryPagingCursor", "refreshHistoryPagingCursorFromItems", "isKnownCount", "getVisibleEntries",
@@ -76,6 +76,7 @@ function fixture({ total, sortKey = "index" }) {
     HTTP_HISTORY_PAGE_SIZE: PAGE, HTTP_HISTORY_MAX_LOADED_ITEMS: CAP, HTTP_HISTORY_BACKFILL_DELAY_MS: 80,
     HTTP_HISTORY_SCROLL_PREFETCH_ROWS: 120, HISTORY_BUFFER_ROWS: 30,
     measuredHistoryRowHeight: ROW, HISTORY_ROW_HEIGHT: ROW,
+    sessionPlaces: new Map(), selectedFindingId: null,
     _historyBackfillTimer: 0, _searchActiveUntil: 0, _historyFullLoadInFlight: 0, _historyPagingGeneration: 0,
     _incrementalTimer: 0, _transactionDeltaTimer: 0, _pendingTransactionSummaries: [], refreshTimer: null,
     buildTransactionsPageUrl: (query) => query,
@@ -100,7 +101,7 @@ function fixture({ total, sortKey = "index" }) {
     },
     countHiddenConnectItems: () => 0, describeHttpFilters: () => [], renderSortHeaders: noop,
     getHistoryRowHeight: () => ROW, renderHistoryCell: () => "", escapeHtml: String,
-    clearHttpHistorySelectionPreview: noop, isSessionEmpty: () => false, historyEmptyMessage: () => "",
+    clearHttpHistorySelectionPreview: () => { state.selectedId = null; }, isSessionEmpty: () => false, historyEmptyMessage: () => "",
     mountBrowserLaunchers: noop, prepareHistoryItem: noop, applyPendingAnnotationsToItems: noop, releaseDetachedHistoryNoteEdits: noop,
     precomputeItemIndexes: () => c.rebuildHistoryItemIndex(), renderEmptyDetail: noop, showToast: noop,
     summaryMatchesActiveHistoryFilters: () => true, canReuseSelectedHistoryRecord: () => true,
@@ -267,6 +268,45 @@ test("a reload keeps the place in the list", async () => {
   await f.c.loadTransactions(true, { resetScroll: true });
   await f.settle();
   assert.equal(f.top(), 2303);
+});
+
+for (const [name, total, deep] of [["", 300, false], [", far down a long list", 2300, true]]) {
+  test(`a session that is back on screen shows the request that was read, where it stood${name}`, async () => {
+    const f = fixture({ total });
+    await f.c.loadTransactions();
+    if (deep) await f.scrollPastFirstPages();
+    await f.scrollTo(Math.round(f.dom.max() / 2) + 5);
+    const [top, offset] = [f.top(), f.dom.shell.scrollTop % ROW];
+    f.state.selectedId = `r${top - 3}`;
+    // The window goes to another session, which empties the list.
+    f.c.keepPlace();
+    f.state.items = [];
+    f.state.selectedId = null;
+    f.state.historyPaging = { ...f.c.createHistoryPagingState(), querySignature: "the search of the other session" };
+    f.state._itemsVersion += 1;
+    f.c.invalidateVisibleEntriesCache();
+    f.c.renderHistory();
+    f.dom.shell.scrollTop = 0;
+    f.server.records.unshift(...[3, 2, 1].map((more) => record(total + more)));
+    await f.c.loadTransactionsWhereLeft();
+    await f.settle();
+    assert.equal(f.state.selectedId, `r${top - 3}`);
+    assert.equal(f.top(), top);
+    assert.equal(f.dom.shell.scrollTop % ROW, offset);
+    f.assertNoGap();
+  });
+}
+
+test("a session that was left at the top of its list goes on with the newest", async () => {
+  const f = fixture({ total: 300 });
+  await f.c.loadTransactionsWhereLeft();
+  assert.equal(f.state.selectedId, "r300", "one that was not on screen yet begins at the first row");
+  f.c.keepPlace();
+  f.server.records.unshift(record(301));
+  await f.c.loadTransactionsWhereLeft();
+  await f.settle();
+  assert.equal(f.top(), 301);
+  assert.equal(f.state.selectedId, "r300");
 });
 
 test("a reload at the top of a long list shows the new requests, and goes on following", async () => {
