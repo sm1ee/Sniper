@@ -3482,7 +3482,7 @@ function bindEvents() {
       !event.altKey &&
       !event.shiftKey &&
       state.activeTool === "proxy" &&
-      !isEditableTarget(event.target)
+      !(event.key === "Escape" ? isEditableTarget(event.target) : keepsArrows(event))
     ) {
       if (state.activeProxyTab === "http-history") {
         if (event.key === "ArrowUp") {
@@ -3504,6 +3504,10 @@ function bindEvents() {
           state.wsKeyboardFocus = "sessions";
           hideFrameDetail();
           return;
+        }
+
+        if (event.target?.type === "search" && ["ArrowUp", "ArrowDown"].includes(event.key)) {
+          state.wsKeyboardFocus = event.target === els.websocketFrameSearch ? "frames" : "sessions";
         }
 
         if (event.key === "ArrowUp") {
@@ -16645,7 +16649,7 @@ function bindFindingsEvents() {
     if (e.defaultPrevented || getActiveModalAction()) return;
     const upOrDown = { ArrowUp: -1, ArrowDown: 1 }[e.key];
     if (e.metaKey || e.ctrlKey || e.altKey || (e.shiftKey && !upOrDown)) return;
-    if (isEditableTarget(e.target)) return;
+    if (upOrDown && !e.shiftKey ? keepsArrows(e) : isEditableTarget(e.target)) return;
     if (e.key === "Delete" || e.key === "Backspace") {
       if (!selectedFindingId || state._hiddenFindings) return;
       e.preventDefault();
@@ -17750,6 +17754,15 @@ function moveFrameSelection(offset) {
 
   showFrameDetail(frame);
   target?.scrollIntoView({ block: "nearest" });
+}
+
+// One line has no use for ↑ and ↓, so in a search they go on through the list:
+// a word is looked for in one response after the other without the mouse.
+function keepsArrows(event) {
+  const { target } = event;
+  if (target?.type !== "search" && target?.id !== "findingsFilterSearch") return isEditableTarget(target);
+  // In a composition they choose among its words.
+  return Boolean(event.isComposing) || event.keyCode === 229;
 }
 
 function isEditableTarget(target) {
@@ -33565,7 +33578,7 @@ function tableArrowStep(event) {
   if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return 0;
   if (event.defaultPrevented || getActiveModalAction()) return 0;
   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return 0;
-  if (isEditableTarget(event.target)) return 0;
+  if (keepsArrows(event)) return 0;
   return event.key === "ArrowDown" ? 1 : -1;
 }
 

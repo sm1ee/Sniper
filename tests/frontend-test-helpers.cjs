@@ -90,6 +90,7 @@ function loadFunctions(names, globals = {}) {
     context.keepPlace ??= () => {};
     context.loadTransactionsWhereLeft ??= () => context.loadTransactions(false);
   }
+  if (names.some(name => ["tableArrowStep", "isEditableTarget"].includes(name))) names = [...new Set([...names, "keepsArrows"])];
   if (names.includes("loadTransactions")) names = [...new Set([...names, "heldHistoryRows"])];
   // A button that is still there after its work has the focus again. What the
   // focus goes to otherwise is in goes-on-focus.test.cjs.

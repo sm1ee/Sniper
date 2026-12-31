@@ -184,6 +184,33 @@ for (const key of ["ArrowUp", "ArrowDown"]) {
     }
   });
 
+  test(`${key} in a search goes on through the list, and the word stays`, () => {
+    const by = key === "ArrowDown" ? 1 : -1;
+    const search = (f, name) => Object.assign(f.node("INPUT"), { type: "search", id: name });
+    for (const [surface, name] of [["http-history", "searchInput"], ["http-history", "responseSearchInput"],
+      ["ws-sessions", "websocketSearchInput"], ["findings", "findingsResSearchInput"]]) {
+      const f = fixture(surface);
+      assert.equal(f.key(key, search(f, name)).defaultPrevented, true, name);
+      assert.deepEqual(f.selected, [[surface, by]]);
+      f.selected.length = 0;
+      // In a composition the arrows choose a word, and with a key they are the field's.
+      for (const more of [{ isComposing: true }, { keyCode: 229 }, { shiftKey: true }, { metaKey: true }]) {
+        assert.equal(f.key(key, search(f, name), more).defaultPrevented, false, JSON.stringify(more));
+      }
+      for (const other of ["ArrowLeft", "ArrowRight", "Backspace", "Escape"]) assert.equal(f.key(other, search(f, name)).defaultPrevented, false, other);
+      assertUnchanged(f);
+    }
+    const findings = fixture("findings");
+    findings.key(key, Object.assign(findings.node("INPUT"), { type: "text", id: "findingsFilterSearch" }));
+    assert.deepEqual(findings.selected, [["findings", by]]);
+    // After a look at the frames, the search over the list is of the list again.
+    const f = fixture("ws-frames");
+    f.els.websocketFrameSearch = search(f, "websocketFrameSearch");
+    f.key(key, f.els.websocketFrameSearch);
+    f.key(key, search(f, "websocketSearchInput"));
+    assert.deepEqual(f.selected, [["ws-frames", by], ["ws-sessions", by]]);
+  });
+
   test(`Findings: Shift+${key} selects one more`, () => {
     const f = fixture("findings");
     assert.equal(f.key(key, f.node(), { shiftKey: true }).defaultPrevented, true);
