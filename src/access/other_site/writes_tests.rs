@@ -255,6 +255,20 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
                 it.allows_but(204, "", "DELETE")
             })
         },
+        // Of a form a browser asks for no type, with any method.
+        Case {
+            came: "found",
+            says: "medium: Any site can read the answer to this PUT with the person's cookies: it allows http://{random}.example.net with credentials.",
+            count: (1, 1),
+            ..case(
+                "a form by PUT",
+                typed("PUT", "application/x-www-form-urlencoded; charset=UTF-8", "name=eve"),
+                |it| match it.asks() {
+                    true => it.allows_but(204, "", "content-type"),
+                    false => it.allows(200, SAVED),
+                },
+            )
+        },
         Case {
             says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header content-type. The POST did not go out.",
             ..case("not JSON", sends_json("POST"), |it| {

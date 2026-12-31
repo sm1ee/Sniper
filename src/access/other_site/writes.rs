@@ -38,6 +38,7 @@ impl Write {
         request.headers.extend(conditions.cloned());
         let kind = request.content_type().unwrap_or_default();
         let media = kind.split(';').next().unwrap_or_default().trim();
+        // Of these a browser asks for no type, with any method.
         let is_plain = [
             "",
             "text/plain",
@@ -62,7 +63,7 @@ impl Write {
         needs.extend(secret.map(|it| format!("the header {}", it.name.trim())));
         let names = own.iter().map(|it| it.name.trim().to_ascii_lowercase());
         let mut names: Vec<_> = names
-            .chain((!media.is_empty()).then(|| "content-type".to_string()))
+            .chain((!is_plain).then(|| "content-type".to_string()))
             .collect();
         names.sort();
         names.dedup();
