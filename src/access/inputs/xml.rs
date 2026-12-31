@@ -110,6 +110,10 @@ fn word_of(name: &str) -> Option<usize> {
     WORDS.iter().position(|it| name.eq_ignore_ascii_case(it))
 }
 
+fn naming<'a>(labels: &[&'a Label]) -> Option<&'a Label> {
+    labels.iter().copied().rfind(|it| it.word > 0)
+}
+
 fn is_a_value(name: &str) -> bool {
     name.eq_ignore_ascii_case("value")
 }
@@ -185,14 +189,16 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     let mut own: HashMap<usize, Vec<Label>> = HashMap::new();
     let mut within: HashMap<usize, Vec<(usize, Label)>> = HashMap::new();
     for it in &all {
-        let text = value(it);
+        // What is longer is no name, and it would stand in that of each value below.
+        let text: String = value(it).chars().take(LONGEST_NAME).collect();
         if text.is_empty() {
             continue;
         }
         let label = |word| Label { word, text };
         if let Some(name) = it.attribute {
             let its = own.entry(it.element).or_default();
-            its.extend(word_of(name).map(label));
+            let word = word_of(name).filter(|it| its.iter().all(|its| its.word != *it));
+            its.extend(word.map(label));
         } else if let Some((at, word)) =
             upwards(it.element).find_map(|at| Some((at, word_at(&at)?)))
         {
@@ -220,6 +226,23 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         let key = beside(at).filter(|it| WORDS[it.word] == "key" && word_at(&at).is_none());
         key.into_iter().chain(its(at)).collect()
     };
+    let is_key = |it: Option<&Label>| it.is_some_and(|it| WORDS[it.word] == "key");
+    let mut alike: HashMap<(Option<usize>, &str), Vec<usize>> = HashMap::new();
+    for (at, Element { name, within }) in elements.iter().enumerate() {
+        alike.entry((*within, name)).or_default().push(at);
+    }
+    // A key can be that of a licence. So it is not shown, and which one it is of many is.
+    let shown_as = |at: usize, label: Option<&Label>, is_keyed: bool| {
+        let Element { name, within } = elements[at];
+        let its = &alike[&(within, name)];
+        match label.filter(|it| WORDS[it.word] == "name") {
+            Some(label) => format!("{name}[{}]", label.text),
+            None if is_keyed && its.len() > 1 => {
+                format!("{name}[{}]", its.partition_point(|it| *it <= at))
+            }
+            None => name.to_string(),
+        }
+    };
     let mut xml = Xml {
         found: Vec::new(),
         others: Vec::new(),
@@ -242,10 +265,6 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         if it.attribute.is_some_and(is_a_namespace) {
             continue;
         }
-        let naming = |labels: &[&Label]| {
-            let its = labels.iter().rfind(|it| it.word > 0);
-            its.map(|it| it.text.clone())
-        };
         // What it is called by, and all that can be its name.
         let attribute = it.attribute.map(local);
         let own_name = attribute.unwrap_or(elements[it.element].name);
@@ -257,25 +276,31 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         for (depth, at) in chain.iter().enumerate() {
             let name = elements[*at].name;
             let mut its = labels(*at);
+            // `<entry><key>…</key><value>`: the one of many is the entry.
+            let next = chain.get(depth + 1);
+            let next = next.filter(|at| is_a_value(elements[**at].name));
+            let is_keyed = is_key(next.and_then(|at| naming(&labels(*at))));
             if *at == it.element {
                 if attribute.is_none() {
                     break;
                 }
                 its.retain(|_| !is_a_value(own_name) && word_of(own_name).is_none());
+                shown.push(shown_as(*at, None, is_key(label)));
+            } else {
+                let label = naming(&its);
+                let is_its_own = is_key(label) && !is_a_value(name);
+                shown.push(shown_as(*at, label, is_keyed || is_its_own));
             }
-            shown.push(match naming(&its).filter(|_| *at != it.element) {
-                Some(label) => format!("{name}[{label}]"),
-                None => name.to_string(),
-            });
             if depth > 0 || is_beside || is_only_a_value {
                 said.push(name);
             }
             said.extend(its.iter().map(|it| &*it.text));
         }
-        let sign = if attribute.is_some() { "@" } else { "" };
-        shown.push(match &label {
-            Some(label) => format!("{sign}{own_name}[{label}]"),
-            None => format!("{sign}{own_name}"),
+        let is_named = label.filter(|it| WORDS[it.word] == "name");
+        shown.push(match (attribute, is_named) {
+            (Some(name), Some(label)) => format!("@{name}[{}]", label.text),
+            (Some(name), None) => format!("@{name}"),
+            (None, _) => shown_as(it.element, label, is_key(label) && !is_a_value(own_name)),
         });
         if it.attribute.is_some_and(|it| it.contains(':')) {
             part = Part::Raw;
@@ -293,16 +318,17 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         };
         xml.shown.insert(it.at.start, shown);
         let name = |its: &str| [&*said, &[its]].concat().join(".");
-        let own = label.unwrap_or_else(|| own_name.to_string());
+        let own = label.map_or(own_name, |it| &*it.text);
+        // `<param><name>pin</name>4711</param>`.
         let inner = within.get(&it.element).filter(|_| attribute.is_none());
-        let inner = inner.into_iter().flatten().map(|(_, it)| it);
+        let inner = inner.and_then(|it| it.last()).map(|(_, it)| it);
         let others = its.into_iter().chain(inner).map(|it| &*it.text);
         let others = others.chain([own_name]);
         let others = others.filter(|it| *it != own);
         let place = xml.found.len();
         xml.others.extend(others.map(|it| (place, name(it))));
         xml.found.push(Input {
-            name: name(&own),
+            name: name(own),
             part,
             at: it.at.clone(),
             value: value(it),

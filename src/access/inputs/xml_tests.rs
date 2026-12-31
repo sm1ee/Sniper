@@ -493,11 +493,11 @@ fn a_key_names_what_stands_behind_it() {
     let cases = [
         (
             plist("<key>password</key><string>sunshine</string><key>username</key><string>bob</string>"),
-            "plist/@version plist/dict/key plist/dict/string[username]",
+            "plist/@version plist/dict/key plist/dict/string[2]",
         ),
         (
             plist("<key>q</key><string>shoe</string><key>logins</key><array><dict><key>pin</key><string>sunshine</string></dict></array>"),
-            "plist/@version plist/dict/key plist/dict/string[q] plist/dict/array[logins]/dict/key",
+            "plist/@version plist/dict/key plist/dict/string plist/dict/array/dict/key",
         ),
         (
             form("<field name=\"password\"><text>sunshine</text></field><field name=\"to\"><text>Ada</text></field>"),
@@ -536,6 +536,48 @@ fn a_key_names_what_stands_behind_it() {
         assert_eq!(names, tried, "{body}");
         assert!(hidden.contains(&"sunshine".into()), "{body}: {hidden:?}");
     }
+}
+
+// A name is one, and a key can be that of a licence. It goes into the title of a finding,
+// and the report hides it in the request.
+#[test]
+fn a_key_is_shown_in_no_name() {
+    let of = |inner: &str| format!("<order>{inner}</order>");
+    let cases = [
+        (
+            of("<license key=\"Zx81kQp0-22\">gold</license>"),
+            "order/license",
+        ),
+        (
+            of("<account key=\"sk_Zx81\">gold</account><account key=\"sk_Zx82\">blue</account>"),
+            "order/account/@key order/account[1] order/account[2]",
+        ),
+        (
+            of("<client><key>Zx81</key><value>gold</value></client>"),
+            "order/client/key order/client/value",
+        ),
+        (
+            of("<add key=\"Zx81\" value=\"gold\"/><add key=\"Zx82\" value=\"blue\"/>"),
+            "order/add/@key order/add[1]/@value order/add[2]/@value",
+        ),
+        (
+            of("<e><key>Zx81</key><value><s>gold</s></value></e><e><key>Zx82</key><value><s>blue</s></value></e>"),
+            "order/e/key order/e[1]/value/s order/e[2]/value/s",
+        ),
+        (
+            of("<d><key>Zx81</key><s>gold</s><key>Zx82</key><s>blue</s></d><d><q>1</q></d>"),
+            "order/d/key order/d/s[1] order/d/s[2] order/d/q",
+        ),
+    ];
+    for (body, tried) in cases {
+        let (names, _) = tried_and_hidden("text/xml", &body);
+        assert_eq!(names, tried, "{body}");
+    }
+    // Nor in what the person is told of a password.
+    let body = of("<pin key=\"Zx81kQp0\"><text>sunshine</text></pin><q>shoe</q>");
+    let secrets = values_of(&request("text/xml", &body)).secrets;
+    let names: Vec<_> = secrets.into_iter().map(|it| it.name).collect();
+    assert_eq!(names, ["order/pin/@key", "order/pin/text"]);
 }
 
 // The names are longer than the ones that a report had before the values were tried.

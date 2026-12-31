@@ -399,16 +399,22 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         && (writes || found.iter().any(is_left_out));
     let mut secrets = accounts.secrets(&request.headers, &found, signs_in);
     if is_xml {
-        // A report has the body as it was sent: `a&amp;b`.
-        let as_sent = |it: &Input| {
-            let text = &body[it.at.clone()];
-            let is_its = |its: &&Secret| its.value == it.value && text != it.value;
-            let mut its = secrets.iter().find(is_its)?.clone();
-            its.value = text.to_string();
-            Some(its)
-        };
         let in_body = found.iter().filter(|it| it.stands_in_the_body());
-        let more: Vec<_> = in_body.filter_map(as_sent).collect();
+        let mut more = Vec::new();
+        for it in in_body {
+            let of_it = secrets.iter_mut();
+            let of_it = of_it.filter(|its| its.name == it.name && its.value == it.value);
+            for its in of_it {
+                its.name = paths[&it.at.start].clone();
+                // A report has the body as it was sent: `a&amp;b`.
+                let text = &body[it.at.clone()];
+                if text != it.value {
+                    let mut its = its.clone();
+                    its.value = text.to_string();
+                    more.push(its);
+                }
+            }
+        }
         secrets.extend(more);
     }
     if no_xml.is_some() {
