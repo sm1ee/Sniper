@@ -120,7 +120,8 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "clearFindingDetail"].includes(name))) {
     names = [...new Set([...names, ...["showFindingCheck", "showFindingSending"].filter(name => !(name in globals))])];
   }
-  if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
+  if (names.includes("showFindingDetail")) names = [...new Set([...names, "showFindingText"])];
+  if (names.includes("loadFindings")) context.refreshOpenFinding ??= async () => {};
   // A send says which headers were typed without a space after the colon.
   if (["sendReplayTabsAtOnce", "runFuzzerAttack", "interceptForwardPayload"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["unspacedHeaders", "splitRawHttpMessage"].filter(name => !(name in globals))])];

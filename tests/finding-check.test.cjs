@@ -40,7 +40,7 @@ function fixture({ check, method } = {}) {
   line.querySelector = () => line.button;
   line.parentElement = element();
   const els = {
-    findingsDetailJump: element(), findingsDetailRetest: element(), findingsDetailCheck: line,
+    findingsDetailTitle: element(), findingsDetailDesc: element(), findingsDetailJump: element(), findingsDetailRetest: element(), findingsDetailCheck: line,
     findingsReqSearchInput: panes.left.input, findingsResSearchInput: panes.right.input,
     findingsReqCM: {}, findingsResCM: {}, findingsReqSearchMeta: {}, findingsResSearchMeta: {},
   };
@@ -49,7 +49,7 @@ function fixture({ check, method } = {}) {
   // What the server says to a call, by the start of its path.
   f.answers = { "/api/transactions/": (url) => answered(url.split("/")[3].split("?")[0]) };
   const c = loadFunctions([
-    "showFindingCheck", "findingNote", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshFindingCheck", "takeFindingCheck", "showFindingSending",
+    "showFindingCheck", "showFindingText", "renderFindingDescription", "severityLabel", "findingCategoryName", "escapeHtml", "findingNote", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshOpenFinding", "takeFindingCheck", "showFindingSending",
     "runFindingAction", "setFindingDetailActionsEnabled", "withButtonProgress", "requireOkResponse", "readApiErrorMessage",
     "formatStructuredApiErrorMessage", "handleFindingActionError", "updateFindingsCodePaneCM",
   ], {
@@ -75,6 +75,7 @@ function fixture({ check, method } = {}) {
     getCMView: () => null, findingEvidenceRanges: () => [],
     buildSearchMeta: (lines) => `${lines} lines`,
     buildFindingsRawMessage: (it, side) => `${side} of ${it.id}`,
+    FINDING_CATEGORY_NAMES: new Map(), loadFindingDetail(id) { f.read = id; },
     markFindingChanges(changes, it) { f.marked = [changes, it.id]; },
     showFindingDetail(it, its) { f.shown.push(it); c.setFindingDetailActionsEnabled(true); c.showFindingCheck(it, its); },
     showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options }; },
@@ -276,16 +277,47 @@ test("Retest stays off until its answer, whatever was looked at meanwhile", asyn
 test("a result from elsewhere comes to the open finding, and is left alone when it is the same", async () => {
   const f = fixture({ check: check() });
   f.answers["/api/findings/"] = { ...f.finding, check: check(reproduced) };
-  await f.c.refreshFindingCheck();
+  await f.c.refreshOpenFinding();
   assert.equal(f.line.button.textContent, "Reproduced 3 of 3 · Dec 24, 07:12");
   await f.c.compareFindingCheck();
-  await f.c.refreshFindingCheck();
+  await f.c.refreshOpenFinding();
   assert.equal(f.line.button.attributes["aria-pressed"], "true");
   // The two responses on screen are of the send before.
   f.answers["/api/findings/"] = { ...f.finding, check: check({ ...reproduced, at: "later", says: "Gone (403)" }) };
-  await f.c.refreshFindingCheck();
+  await f.c.refreshOpenFinding();
   assert.equal(f.line.button.attributes["aria-pressed"], "false");
   assert.equal(f.shown.length, 1);
+});
+
+// The list went by the new severity, and the detail below it still had the old
+// words. The agent, sniper-cli and another window can edit too.
+test("an edit from elsewhere comes to the open finding", async () => {
+  const f = fixture(), said = () => [f.els.findingsDetailTitle.textContent, f.els.findingsDetailDesc.innerHTML.replace(/<[^>]*>/g, " ").trim()];
+  f.c.showFindingText({ ...f.finding, severity: "high", detail: "The page answers.", note: "Mine." }, f.record);
+  assert.deepEqual(said(), ["The order of another user", "The page answers.  Note: Mine."]);
+  const newer = { ...f.finding, title: "Orders of others", severity: "critical", detail: "The page answers.", note: "From elsewhere", original: { severity: "high" } };
+  f.answers["/api/findings/"] = newer;
+  await f.c.refreshOpenFinding();
+  assert.deepEqual(said(), ["Orders of others", "The page answers.  Note: From elsewhere\nSeverity was High at first."]);
+  // The same once more draws nothing, so that what was opened in it stays open.
+  f.els.findingsDetailDesc.innerHTML = "as it was";
+  await f.c.refreshOpenFinding();
+  assert.equal(f.els.findingsDetailDesc.innerHTML, "as it was");
+  assert.equal(f.read, undefined);
+  // Found anew, it is about another request.
+  f.answers["/api/findings/"] = { ...newer, record_id: "newer" };
+  await f.c.refreshOpenFinding();
+  assert.equal(f.read, "finding");
+});
+
+test("an edit leaves the two responses on screen that are compared", async () => {
+  const f = fixture({ check: check(reproduced) });
+  await f.c.compareFindingCheck();
+  f.answers["/api/findings/"] = { ...f.finding, severity: "low", note: "Test data." };
+  await f.c.refreshOpenFinding();
+  assert.match(f.els.findingsDetailDesc.innerHTML, /Test data/);
+  assert.equal(f.line.button.attributes["aria-pressed"], "true");
+  assert.equal(f.shown.length, 0);
 });
 
 test("nothing is sent again for a request that History no longer has", () => {

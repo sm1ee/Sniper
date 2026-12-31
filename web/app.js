@@ -13885,7 +13885,7 @@ async function loadFindings() {
       els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !(state._hiddenFindings || findings).length);
       renderFindings();
       if (badgeAccepted) updateFindingsBadge();
-      void refreshFindingCheck().catch(() => {});
+      void refreshOpenFinding().catch(() => {});
     } catch (error) {
       if (
         sessionId !== currentSessionId()
@@ -14112,7 +14112,7 @@ function openFindingDetailPane() {
 // moves in between. What would act on it is off: a check of it that ends now
 // must not draw it again either.
 function renderFindingDetailLoading() {
-  state._findingCheck = null;
+  state._findingCheck = state._findingShown = null;
   setFindingDetailActionsEnabled(false);
   showFindingSending();
   for (const it of [els.findingsDetailEdit, els.findingsDetailHide]) if (it) it.disabled = true;
@@ -14629,8 +14629,8 @@ async function saveFindingEdit(id, changes, sessionId) {
   // One that is under way was perhaps read before.
   findingsLoadGeneration += 1;
   findingsLoadPromise = null;
+  // The open detail follows the list.
   await loadFindings();
-  if (selectedFindingId === id) loadFindingDetail(id);
 }
 
 function toggleFindingsSort(key) {
@@ -14879,14 +14879,7 @@ function showFindingDetail(finding, record) {
   setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
   for (const it of [els.findingsDetailEdit, els.findingsDetailHide]) if (it) it.disabled = false;
   openFindingDetailPane();
-
-  // Header info
-  els.findingsDetailTitle.textContent = finding.title;
-  els.findingsDetailTitle.title = [finding.title, severityLabel(finding.severity), findingCategoryName(finding.category)].join(" · ");
-
-  // Description + evidence
-  renderFindingDescription(finding);
-  showFindingCheck(finding, record);
+  showFindingText(finding, record);
 
   // Jump button — store record_id, which the keys and the panes' menu read too
   if (cleared) delete els.findingsDetailJump.dataset.recordId;
@@ -14952,6 +14945,13 @@ function showFindingDetail(finding, record) {
   }
 }
 
+function showFindingText(finding, record, compared = null) {
+  els.findingsDetailTitle.textContent = finding.title;
+  els.findingsDetailTitle.title = [finding.title, severityLabel(finding.severity), findingCategoryName(finding.category)].join(" · ");
+  renderFindingDescription(finding);
+  showFindingCheck(finding, record, compared);
+}
+
 // What came of sending a finding again, in the server's words. Only a finding
 // that was written with a control has it, and only that one has Retest.
 // `compared` has the records of the control and of the attack while their
@@ -14959,6 +14959,7 @@ function showFindingDetail(finding, record) {
 function showFindingCheck(finding, record, compared = null) {
   const check = finding?.check;
   state._findingCheck = check ? { finding, record, compared } : null;
+  state._findingShown = finding ? { finding, record } : null;
   if (!els.findingsDetailCheck) return;
   els.findingsDetailCheck.hidden = !check;
   // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
@@ -15080,15 +15081,23 @@ function takeFindingCheck(check) {
   (compared ? showFindingDetail : showFindingCheck)({ ...finding, check }, record);
 }
 
-// The agent and sniper-cli check a finding too, also the one that is open.
-async function refreshFindingCheck() {
-  const shown = state._findingCheck;
+// The agent, sniper-cli and another window check and edit a finding too, also the
+// one that is open.
+async function refreshOpenFinding() {
+  const shown = state._findingShown;
   if (!shown) return;
-  const { id, check } = shown.finding;
-  const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(id)}`));
+  const { finding, record } = shown;
+  const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(finding.id)}`));
   if (!response.ok) return;
-  const newer = (await response.json()).check;
-  if (state._findingCheck === shown && newer?.last?.at !== check.last?.at) takeFindingCheck(newer);
+  const newer = await response.json();
+  if (state._findingShown !== shown) return;
+  // Found anew, it is about another request.
+  if (newer.record_id !== finding.record_id) return loadFindingDetail(finding.id);
+  const isChecked = newer.check?.last?.at !== finding.check?.last?.at, compared = state._findingCheck?.compared;
+  const said = (it) => JSON.stringify([it.title, it.severity, it.detail, it.note, it.original]);
+  // The two responses on screen are of the send before.
+  if (isChecked && compared) showFindingDetail(newer, record);
+  else if (isChecked || said(newer) !== said(finding)) showFindingText(newer, record, compared);
 }
 
 // The evidence is its own decoration layer, not a search: drawn through the
