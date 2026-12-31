@@ -514,6 +514,17 @@ impl ScannerFinding {
         Ok(Some(edit).filter(|it| *it != FindingEdit::default()))
     }
 
+    /// What of its edit holds for `newer`, the same one as it was found since. A
+    /// severity was set in view of the one that it had, and what somebody has just
+    /// written has no older words over it.
+    fn edit_for(&self, newer: &ScannerFinding) -> Option<FindingEdit> {
+        let mut edit = self.edit.clone().filter(|_| !newer.is_added())?;
+        if newer.severity != self.severity {
+            edit.severity = None;
+        }
+        Some(edit).filter(|it| *it != FindingEdit::default())
+    }
+
     /// Whether a check of Sniper wrote it that sends what the passive scan can see.
     pub(crate) fn is_of_a_check(&self) -> bool {
         [INPUTS, OTHER_SITE, TOKEN].contains(&&*self.category)
@@ -756,7 +767,7 @@ impl ScannerStore {
         })?;
         let listed = entries.remove(index)?;
         (finding.id, finding.hidden) = (listed.id, listed.hidden);
-        finding.edit.clone_from(&listed.edit);
+        finding.edit = listed.edit_for(&finding);
         finding.seen_also_at(&listed);
         let id = finding.id;
         seen.remove(&dedup_key);
@@ -1614,11 +1625,21 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
             }
             Entry::Occupied(first) => {
                 let first = &mut distinct[*first.get()];
+                // A rescan has what was edited first, then as it is found today.
+                if first.edit.is_some() && finding.edit.is_none() {
+                    let edited = std::mem::replace(first, finding);
+                    (first.id, first.hidden) = (edited.id, edited.hidden);
+                    first.edit = edited.edit_for(first);
+                    if lists_addresses(&edited) {
+                        first.seen_also_at(&edited);
+                    }
+                    continue;
+                }
                 // An earlier version listed it for each host: what the person
                 // put away on one of them must not come back with another.
                 first.hidden |= finding.hidden;
                 if first.edit.is_none() {
-                    first.edit.clone_from(&finding.edit);
+                    first.edit = finding.edit_for(first);
                 }
                 if lists_addresses(&finding) {
                     first.seen_also_at(&finding);
@@ -19892,6 +19913,78 @@ mod tests {
         assert!(store.push(new("Dq9sample")).await);
         assert!(!store.push(found).await);
         assert_eq!(store.count().await, 2);
+    }
+
+    // Somebody called a Low one no bug. What is found since is not what they saw.
+    #[tokio::test]
+    async fn an_edit_holds_only_for_the_severity_that_it_was_made_for() {
+        let mut low = finding("Any site can read this answer");
+        (low.rule_id, low.category) = ("agent:other_site".into(), "other_site".into());
+        low.edit = Some(FindingEdit {
+            severity: Some(Severity::Info),
+            note: Some("Not a bug.".into()),
+            ..Default::default()
+        });
+        let again = |severity| {
+            let mut again = low.clone();
+            (again.id, again.record_id) = (Uuid::new_v4(), Uuid::new_v4());
+            (again.severity, again.edit) = (severity, None);
+            again
+        };
+        let store = ScannerStore::from_findings(10, vec![low.clone()]);
+        let found = |finding: ScannerFinding| {
+            let store = &store;
+            async move {
+                let gone = store.listed_request(&finding).await.unwrap();
+                let id = store
+                    .replace_listed(finding, gone, store.clear_generation())
+                    .await;
+                store.get(id.unwrap()).await.unwrap().read()
+            }
+        };
+        let same = found(again(Severity::Low)).await;
+        assert_eq!(
+            (same.finding.id, same.finding.severity),
+            (low.id, Severity::Info)
+        );
+        assert_eq!(same.original.unwrap().severity, Some(Severity::Low));
+        let worse = found(again(Severity::High)).await;
+        assert_eq!(worse.finding.severity, Severity::High);
+        assert_eq!((&*worse.note, worse.original), ("Not a bug.", None));
+
+        // As a rescan puts them together: what was edited, what is found today,
+        // and once more the edited one where its request is gone.
+        let one = |all: Vec<ScannerFinding>| {
+            let mut all = distinct_findings(all);
+            assert_eq!(all.len(), 1);
+            all.remove(0)
+        };
+        let today = one(vec![low.clone(), again(Severity::High), low.clone()]);
+        assert_eq!((today.id, today.severity_now()), (low.id, &Severity::High));
+        let today = one(vec![low.clone(), again(Severity::Low)]);
+        assert_eq!((today.id, today.severity_now()), (low.id, &Severity::Info));
+        assert_ne!(today.record_id, low.record_id);
+
+        // What somebody has just written is what the list says.
+        let mut guess = finding("Idor");
+        (guess.rule_id, guess.category) = ("agent:you".into(), YOU.into());
+        let mut written = guess.clone();
+        guess.edit = Some(FindingEdit {
+            title: Some("Orders of others".into()),
+            severity: Some(Severity::Info),
+            note: Some("Test data.".into()),
+        });
+        (written.record_id, written.detail) = (Uuid::new_v4(), "Alice reads Bob's.".into());
+        store.replace_all(vec![guess]).await;
+        let read = found(written).await;
+        assert_eq!(
+            (&*read.finding.title, &*read.finding.detail),
+            ("Idor", "Alice reads Bob's.")
+        );
+        assert_eq!(
+            (read.finding.severity, read.original),
+            (Severity::Low, None)
+        );
     }
 
     #[test]

@@ -537,8 +537,9 @@ findings** forgets them, and what you changed in a finding.
 of a finding and adds a note. The text of the rule stays above the note, with the
 severity it gave. A finding that you or the agent added gets another title and text in
 the same way. The list, the marks in HTTP and the report go by the change, and
-**Rescan** keeps it. In a terminal: `sniper-cli findings edit --id <finding-uuid>
---severity low --note "Only staff can reach this page." --yes`.
+**Rescan** keeps it. Once the rule or a check gives the finding another severity, that
+one shows, and your note stays. In a terminal: `sniper-cli findings edit --id
+<finding-uuid> --severity low --note "Only staff can reach this page." --yes`.
 
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
