@@ -33,6 +33,7 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
@@ -137,8 +138,10 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。`values` の各項目に付く `came` は、`reacts`、`nothing`、`unclear` のどれかです。`tries` と `addresses` には、ほかに何を送るか、リクエスト内のパスワードにどのような危険があるか、何を試さないかが入ります。
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。`from_the_cache` は、ヘッダーの値をキャッシュがほかの人に返したときの、HTTP履歴の行です。
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) と [`access around`](http-debugging.md#trying-ways-around-a-403)：`--dry-run` は、送信する件数を示します。
-- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) と [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` は `found`、`not_found`、`unclear` のどれかで、`shown_by` はそれを示すリクエストです。
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) と [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` は `found`、`not_found`、`unclear` のどれかで、`shown_by` はそれを示すリクエストです。書き込みの場合、`asks` はOPTIONSを送る回数です。`--ask-only` を付けると、書き込み自体は送りません。
 - [`access change --as-another-site`](http-debugging.md#as-another-site)：`says` はなく、検出結果も記録しません。`--dry-run` の `goes` は書き込みの送り方と外すものを、`went` は実際の送り方を示します。`verdict` は `sent` で、結果は `why` と `changes` に入ります。
+
+`findings edit` は、検出結果の重要度（`--severity`）とメモ（`--note`）を変更します。誰かが追加した検出結果では、タイトル（`--title`）も変更できます。指定しなかったものはそのまま残り、空のメモを指定するとメモが消えます。変更前の内容は、`findings get` の `original` に入ります。
 
 `findings hide` は、検出結果を一覧と件数から外します。再スキャンしても戻りません。`findings list --hidden` で非表示のものを一覧し、`findings unhide` で1件ずつ戻します。
 
