@@ -44,6 +44,7 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
@@ -252,10 +253,17 @@ escribió la comprobación:
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site) y
   [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` es
   `found`, `not_found` o `unclear`, y `shown_by`, la petición que lo demuestra.
+  Para una escritura, `asks` es cuántas veces sale OPTIONS, y con `--ask-only` la
+  escritura no se envía.
 - [`access change --as-another-site`](http-debugging.md#as-another-site) no
   tiene `says` y no escribe ningún hallazgo. `goes`, con `--dry-run`, indica
   cómo sale la escritura y qué no se envía, y `went`, cómo salió. `verdict` es
   `sent`, y `why` y `changes` indican qué ocurrió.
+
+`findings edit` cambia la severidad de un hallazgo (`--severity`) y su nota
+(`--note`), y el título (`--title`) de uno que añadió alguien. Lo que no indicas
+se conserva, y una nota vacía quita la nota. `findings get` muestra en
+`original` lo que había antes.
 
 `findings hide` saca un hallazgo de la lista y del recuento, y ningún nuevo
 análisis lo recupera. `findings list --hidden` lista los ocultos, y

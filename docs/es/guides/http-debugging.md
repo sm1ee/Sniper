@@ -316,6 +316,9 @@ perfil persistente, que mantiene el servidor nuevo.
   página. Por HTTP en claro el navegador omite esas cabeceras, así que unas
   pocas siguen apareciendo. Las que van a un host incluido en tu Scope se
   muestran siempre, igual que las de una app Electron.
+- Para leer lo que hizo la aplicación sin lo que probó Sniper, desmarca ahí
+  **Show requests sent by checks**. La lista deja entonces fuera lo que enviaron
+  las comprobaciones, el Fuzzer y Active Scan.
 
 ## Enviar tráfico por otro proxy
 
@@ -384,10 +387,10 @@ El resultado es un array JSON. En resumen, las dos peticiones anteriores son:
 ```
 
 `capture http list` también admite `--host`, `--method`, `--status`,
-`--status-range`, `--mime`, `--since`, `--hide-browser-requests` y `--query`,
-además de `--page` para metadatos de paginación. `--query` solo busca en
-metadatos de petición: método, host, ruta, estado y tipo MIME. Para buscar un
-valor en cabeceras o cuerpos, usa `search`:
+`--status-range`, `--mime`, `--since`, `--hide-browser-requests`,
+`--hide-sent-by-checks` y `--query`, además de `--page` para metadatos de
+paginación. `--query` solo busca en metadatos de petición: método, host, ruta,
+estado y tipo MIME. Para buscar un valor en cabeceras o cuerpos, usa `search`:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -470,6 +473,11 @@ La respuesta contiene `method`, `scheme`, `host`, `path`, `status`,
 `duration_ms` y los objetos `request` y `response`. Cada uno incluye `headers`,
 `body_preview`, `body_size`, `body_encoding`, `content_type` y
 `preview_truncated`.
+
+En la UI, **Inspector**, en el borde derecho, lista los valores de la query, de
+un formulario y de las cookies, y las cabeceras. Debajo de un valor que es
+Base64 de JSON o de texto plano, también un JWT, indica qué contiene. Si solo
+es posible que un valor sea Base64, ese texto no aparece.
 
 Un cuerpo gzip con varios miembros se decodifica completo. Una respuesta dañada,
 o que termina antes de tiempo, se decodifica hasta donde llega, y una nota lo
@@ -566,7 +574,17 @@ página que devuelve lo que envió la petición.
 **Hide**, o `Delete`, saca de la lista, del recuento y de las marcas en HTTP un
 hallazgo que aquí no significa nada; en una fila plegada, todos los que
 contiene. **Rescan** no lo recupera. **⋯ ▸ Hidden** lista los ocultos, con
-**Show again**. **Clear findings** los olvida.
+**Show again**. **Clear findings** los olvida, y también lo que cambiaste en un
+hallazgo.
+
+**Edit…**, en el menú de una fila y en **⋯** junto a su detalle, cambia la
+severidad de un hallazgo y añade una nota. El texto de la regla se queda encima
+de la nota, con la severidad que dio. En un hallazgo que añadiste tú o el
+agente, el título y el texto se cambian de la misma forma. La lista, las marcas
+en HTTP y el informe siguen el cambio, y **Rescan** lo conserva. Si la regla o
+una comprobación da después otra severidad al hallazgo, se muestra esa, y tu
+nota se queda. En un terminal: `sniper-cli findings edit --id <finding-uuid>
+--severity low --note "Only staff can reach this page." --yes`.
 
 **Copy report**, en el menú de una fila, redacta el hallazgo en Markdown para un
 programa de bug bounty: qué falla, la petición que hay que enviar, la parte de
@@ -648,7 +666,8 @@ Scope solo compara hosts:
 - `log-*.example.com` es un glob.
 - `api.example.com` es coincidencia exacta.
 - El puerto o la ruta en un patrón se descartan: `127.0.0.1:18911/api/*` se
-  guarda como `127.0.0.1`.
+  guarda como `127.0.0.1`, y cubre todos sus puertos y rutas. El campo lo indica
+  debajo, y `set-scope`, en `note`.
 - Un nombre que no es ASCII se guarda como lo envía un navegador:
   `bücher.example.com` como `xn--bcher-kva.example.com`.
 - Una línea puede llevar varios hosts, separados por comas o espacios.
@@ -963,10 +982,20 @@ de los campos añadidos:
   escritura; el servidor lo convirtió en otro valor; o tu valor ya estaba ahí
   antes, o solo lo tiene algo nuevo.
 
+**Leave out** envía la escritura sin una de las cosas que lleva, para ver si el
+servidor la exige: un token anti-CSRF, `approved_by`, `price`. Lista los campos
+del cuerpo, los valores de la query, las cabeceras de la aplicación y las
+cookies, por su nombre, o como `part 2 of the body` si el nombre puede ser un
+secreto. **Changed** significa entonces que la escritura tiene efecto sin ella.
+**Sin lo que nombra el objeto, como un `id`, una escritura puede cambiar más que
+ese objeto**, así que elige con cuidado. Una escritura sale con un campo añadido
+o sin una de sus cosas, no con ambos cambios.
+
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
 sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
+sniper-cli access change --tab-id <tab-id> --look 118 --leave-out approved_by --yes
 ```
 
 `--dry-run` lista las peticiones que sirven de lectura, y sin `--look` se usa la
@@ -1012,12 +1041,15 @@ como `(hidden)`. Abre la última lectura para verlo.
 
 Si algo cambió y una página así no tiene que saber nada secreto, cualquier sitio
 puede hacer el cambio: **Add finding…** empieza un hallazgo, y tú eliges su
-severidad. Para ver si el servidor exige un token, quítalo de la petición y
-envíala otra vez.
+severidad. Para ver si el servidor exige un token que salió con la escritura,
+elige **Leave out…** debajo del resultado y después **Send**: la misma escritura
+sale una vez más, sin él. Si la primera cambió algo, escribe antes otros valores
+en la pestaña, porque la lectura no puede mostrar dos veces el mismo cambio.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
 sniper-cli access change --tab-id <tab-id> --as-another-site --yes
+sniper-cli access change --tab-id <tab-id> --as-another-site --leave-out _token --yes
 ```
 
 Sin `--look` usa un GET capturado de lo que cambia la petición. Si el historial
@@ -1072,7 +1104,8 @@ con las cookies de la persona. **Try as another site** indica si una página as�
 puede además leer la respuesta (CORS), o abrir un WebSocket. Haz clic derecho en
 un GET con sesión iniciada que recibió un 2xx, o en un WebSocket con estado 101,
 en el historial HTTP y elige **Check ▸ Try as another site…**. También está en
-el menú **⋯** de un hallazgo de CORS. El host tiene que estar en Scope.
+el menú **⋯** de un hallazgo de CORS. El host tiene que estar en Scope. Para un
+POST, PUT, PATCH o DELETE, consulta [más abajo](#a-write-as-another-site).
 
 **Try** envía 15 peticiones como máximo: la petición tal cual, la misma sin
 sesión iniciada, y la misma sin las cabeceras que añade la aplicación, como la
@@ -1118,6 +1151,47 @@ Con `sniper-cli`, o pídeselo al agente:
 ```bash
 sniper-cli access other-site --request 12 --dry-run
 sniper-cli access other-site --request 12 --yes
+```
+
+<a id="a-write-as-another-site"></a>
+#### Una escritura como otro sitio
+
+Un POST, PUT, PATCH o DELETE puede cambiar datos, así que sale **una vez como
+máximo**. Antes, Sniper pregunta al servidor por OPTIONS, como hace un
+navegador, para cada uno de los orígenes anteriores. Eso no cambia nada. La
+escritura sale desde el primero que el servidor deja pasar.
+
+- Si el servidor no deja pasar ninguno, un navegador no envía la escritura, y
+  Sniper tampoco. Solo un POST con un formulario o texto plano y sin ninguna
+  cabecera de la aplicación no necesita la pregunta, y sale en cualquier caso.
+- Una página también puede enviar así cualquier otro POST: como texto plano y
+  sin las cabeceras de la aplicación. No se probó si el servidor lo acepta, así
+  que el resultado no es concluyente.
+- La escritura conserva todo lo que lleva, porque sin lo que nombra el objeto
+  podría cambiar más que ese objeto. Una cookie que un navegador retiene no se
+  envía, y el diálogo la nombra antes de empezar, igual que `goes` con
+  `--dry-run`.
+- Hay un hallazgo cuando la respuesta a la escritura también permite ese origen,
+  es la misma que recibiste tú, salvo una hora o un valor aleatorio, y el
+  historial HTTP muestra la misma escritura rechazada sin sesión iniciada:
+  **Medium**, o **Low** para un subdominio, una página por http o una respuesta
+  que solo contiene un valor true o false. No hay **Retest**, porque la enviaría
+  una vez más.
+- La comprobación no envía la escritura sin sesión iniciada. Si el historial
+  HTTP no tiene ese rechazo, el resultado no es concluyente, porque puede que
+  cualquiera reciba esa respuesta. Si tiene la misma respuesta sin sesión
+  iniciada, no sale nada.
+- Un token en la dirección, el cuerpo o una cabecera, como `X-CSRF-Token`,
+  también se envía. Entonces el resultado no es concluyente y nombra el token,
+  porque una página así tiene que saberlo.
+
+**Leave the POST out** solo pregunta por OPTIONS. Un origen que el servidor deja
+pasar es entonces una pista, y no un hallazgo. El resultado trata de la
+respuesta. Si la escritura tuvo efecto lo indica [Check
+change](#as-another-site).
+
+```bash
+sniper-cli access other-site --request 21 --ask-only --yes
 ```
 
 <a id="checking-the-token-of-a-request"></a>
@@ -1210,25 +1284,35 @@ Con una contraseña, un PIN o un código, no sale nada si la respuesta capturada
 es un 4xx o falta, y la comprobación termina si la primera respuesta no es la
 capturada.
 
-Los valores son los de la query, los de un formulario y los de JSON, y los ID de
-la ruta: 10 en total como máximo. Las cookies y las cabeceras no se prueban.
-Tampoco estos, que el diálogo nombra, como en `Not tried: pin`:
+Los valores son los de la query, los de un formulario, los de JSON y los de XML,
+y los ID de la ruta: 10 en total como máximo. Los de XML se nombran por su lugar
+en el documento: `order/item` es un texto y `order/@id`, un atributo, y en SOAP
+ese camino empieza en el cuerpo. Un valor detrás de un `<key>`, como en un
+plist, lleva ahí su posición, `dict/string[2]`, porque la clave puede ser un
+secreto. Las cookies y las cabeceras no se prueban. Tampoco estos, que el
+diálogo nombra, como en `Not tried: pin`:
 
 - contraseñas, PIN, códigos de un solo uso, claves de API y tokens, por su
   nombre;
 - en un inicio de sesión, todo menos el nombre del usuario;
+- `arg0`, `arg1` y similares de una operación en XML como `signOn` o
+  `checkPassword`. Para otra operación, el diálogo dice que nada los nombra,
+  porque uno puede ser una contraseña;
 - en una petición que puede cambiar datos, un número de cuatro a ocho dígitos,
   salvo que su nombre diga que cuenta algo;
-- los números en JSON, y todos los valores en XML y en formularios multipart.
+- los números en JSON, y todos los valores en formularios multipart;
+- una cabecera de SOAP, y un cuerpo XML con un DTD propio, en una codificación
+  distinta de UTF-8 o con un error.
 
 La petición sin cambios sale tres veces, o seis si la página cambia por sí sola,
 y hasta siete veces más después de una reacción. Por cada valor salen como
 máximo 18 peticiones con ese valor cambiado, o 22 en un inicio de sesión con
 contraseña, y más si se prueba como una ruta (16), una redirección (11), una
-cabecera (3) o una dirección de tu servidor OAST (2, y una más para toda la
-comprobación). Una petición que puede cambiar datos, nombra a un usuario o lleva
-una contraseña, un código o una clave sale además una vez sin cambios después de
-cada dos de esas peticiones.
+cabecera (3) o una dirección de tu servidor OAST (2, una más para toda la
+comprobación, y cuatro si el servidor la llamó). Con un cuerpo XML salen hasta
+11 más, y otras 3 a 7 si OAST está activado. Una petición que puede cambiar
+datos, nombra a un usuario o lleva una contraseña, un código o una clave sale
+además una vez sin cambios después de cada dos de esas peticiones.
 
 | Qué sale | Qué detecta |
 | --- | --- |
@@ -1238,13 +1322,14 @@ cada dos de esas peticiones.
 | `x/../1002` en lugar de un ID | Medium: el valor se pone en la dirección de otra petición |
 | Un cálculo en `{{ }}`, `${ }`, `#{ }` y `<%= %>` | High: un motor de plantillas lo resuelve |
 | `{"$eq":"bob"}` o `name[$eq]=bob` para el usuario, en un inicio de sesión con contraseña | High: una base de datos como MongoDB lee un operador, así que `$ne` inicia sesión sin el nombre |
-| `<`, `"`, `'` y `</script` | Medium: vuelven en la página sin escapar |
+| `<`, `"`, `'` y `</script` | Medium: vuelven en la página sin escapar. No se prueba en XML |
 | `/etc/passwd`, `win.ini` o `/proc/version` en lugar de una ruta | High: el servidor abre archivos fuera de la carpeta prevista |
 | Una dirección en `example.com` en lugar de una a la que lleva la respuesta | Low, o Medium en un inicio de sesión: una redirección a cualquier sitio que nombre el valor |
 | Un salto de línea y una cabecera detrás | Medium: la cabecera vuelve como una más de la respuesta |
 | Una dirección de tu servidor OAST | High: el servidor la abre. Low: solo resuelve el host |
+| Un `DOCTYPE` en un cuerpo XML, con una entidad de `/etc/passwd` o `win.ini`, o de una dirección de tu servidor OAST | High: el parser abre entidades externas (XXE). Low: solo resuelve el host |
 
-Lo de las cuatro últimas filas solo sale donde encaja:
+Lo de las cinco últimas filas solo sale donde encaja:
 
 - **Una ruta**: el valor parece una, como `invoice.pdf`, o tiene un nombre como
   `file`. Si la petición puede cambiar ese archivo, recibe `/proc/version`, que
@@ -1253,8 +1338,16 @@ Lo de las cuatro últimas filas solo sale donde encaja:
   navegador a la dirección del valor, o tiene el valor en una cabecera. Sniper
   no abre la dirección.
 - **OAST** está activado, y el valor es una dirección o tiene un nombre como
-  `webhook`. La comprobación espera callbacks durante 10 segundos. Los que
-  llegan más tarde están en **Capture ▸ OAST**.
+  `webhook`. La comprobación espera callbacks durante 10 segundos. Si llega uno,
+  prueba esa dirección dos veces más, 10 segundos cada una, junto a otra que
+  nada debería llamar: un filtro puede llamar a todo lo que ve cuando le llega
+  el turno. Los callbacks que llegan más tarde están en **Capture ▸ OAST**.
+- **Un `DOCTYPE`**: el cuerpo es XML. Primero sale una entidad con una palabra
+  inventada, en lugar de un valor cada vez, cinco como máximo. El archivo solo
+  se pide donde vuelve esa palabra. El hallazgo necesita el texto del archivo, o
+  una llamada. Una dirección en una entidad que el cuerpo no usa delata a un
+  filtro que llama a todas. Que el servidor ponga la palabra no es un fallo, y
+  el resultado lo dice.
 
 `$eq` no sale en ninguna otra petición: una aplicación que espera un texto puede
 ignorar el filtro entero, y entonces una petición que cierra una cuenta las
@@ -1268,6 +1361,7 @@ diálogo lo abre. Otros resultados:
 | `Nothing reacted` | El valor aún puede ser inseguro: una aplicación puede responder a una consulta fallida igual que a una sin resultados |
 | `2 values unclear` | No se anota nada, por ejemplo porque la página cambia demasiado por sí sola o porque un firewall responde en lugar de la aplicación |
 | `Each request got 401`, o `the request as it is gets another answer now` | La sesión terminó, el enlace ya se usó o el servidor bloquea la comprobación. Captura la petición otra vez |
+| `The server refuses a DOCTYPE` | Ninguna entidad entra. Puede que lo rechace un firewall situado delante |
 | `file is read as a path` | El servidor lo lee como una ruta, pero no dio ningún archivo de fuera de su carpeta. No se anota nada |
 
 Un 429 o 503 termina la comprobación, igual que tres peticiones seguidas sin
@@ -1318,7 +1412,10 @@ petición sale cada vez y puede bloquear la cuenta, como en [Check
 inputs](#checking-the-values-of-a-request).
 
 Un nombre cuenta cuando hace lo mismo cinco veces y uno inventado, en una
-petición aparte, no hace nada. Su línea abre la petición en el historial HTTP:
+petición aparte, no hace nada. Su línea abre la petición en el historial HTTP, y
+**Check inputs**, junto a un nombre de la query, sigue con esa petición. En un
+terminal: `sniper-cli findings check-inputs --request` con el `number` del
+nombre. El resultado puede ser:
 
 - `include_deleted changes the answer`, o `debug=1 changes the answer`.
 - `lang comes back in the page`: su valor aparece en la página, así que mira

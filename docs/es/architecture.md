@@ -110,7 +110,9 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
 - `src/access/other_site.rs`, `web/other-site.js`: Try as another site. Una
   petición con sesión iniciada sale como la enviaría la página de otro sitio. El
   origen que permite la respuesta, el `Set-Cookie` de la cookie y la respuesta
-  sin sesión iniciada indican juntos si una página así obtiene los datos.
+  sin sesión iniciada indican juntos si una página así obtiene los datos. Antes
+  de una escritura, `src/access/other_site/writes.rs` pregunta por OPTIONS, y la
+  envía una vez como máximo.
 - `src/access/token.rs`, `web/check-token.js`: Check token. Un GET autenticado
   con un JWT sale con tokens que nadie firmó. Uno aceptado solo cuenta si la
   respuesta no se da sin el token, y si el servidor rechaza uno roto o la falta
@@ -127,7 +129,10 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   la respuesta lleva a un valor, la prueba es que un navegador iría a otro host,
   y si lo tiene una cabecera, que un salto de línea crea una cabecera nueva. Con
   OAST activado, un valor que puede ser una dirección sale con una del servidor
-  OAST, y un callback demuestra la llamada.
+  OAST, y un callback demuestra la llamada. Un cuerpo XML sale además con un
+  DOCTYPE cuya entidad nombra un archivo del sistema o una dirección: la prueba es
+  el archivo en la respuesta, o un callback que no recibe la dirección de una
+  entidad que nada usa.
 - `src/access/params.rs`: Guess parameters, en el diálogo de Check inputs. Cada
   petición lleva muchos nombres, y un grupo que recibe otra respuesta se divide
   por la mitad hasta que queda un nombre. Otro inventado a su lado demuestra que
