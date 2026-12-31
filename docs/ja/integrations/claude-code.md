@@ -51,7 +51,7 @@ SNIPER_PROXY_ADDR=127.0.0.1:18904 \
 SNIPER_DATA_DIR=/tmp/sniper-test sniper-cli --output compact session list
 ```
 
-そのディレクトリを使うインスタンスが動いていない場合、CLIは `could not discover` を出して終了コード `6` で終了します。macOSでヘッドレスの `sniper` バイナリが得られるのはソースチェックアウトからのみで、アプリバンドルに含まれるのは `sniper-desktop` と `sniper-cli` です。
+そのディレクトリを使うインスタンスが動いていない場合、CLIは `could not discover` を出して終了コード `6` で終了します。インストール版にもヘッドレスサーバーが含まれています。macOSでは `sniper-server` で、アプリの中にあり、Homebrewで導入した場合は `PATH` にも入ります。WindowsとLinuxでは `sniper` です。
 
 `--api http://127.0.0.1:PORT` または同じ値の `SNIPER_API_ADDR` を指定すると、自動検出を飛ばしてそのアドレスへ直接接続します。Claude Codeにポートを一度伝えれば、以降の呼び出しで `--api` を付けて実行します。
 
@@ -80,7 +80,7 @@ sniper-cli --output compact capture intercept list
 sniper-cli --output compact capture intercept forward --id <uuid> --yes
 ```
 
-`intercept_scope_only` の既定値は `true` のため、スコープ外のリクエストはエラーを出さずそのまま通過します。先にスコープを設定してください。`capture intercept off` はUIのスイッチと同様に、保留中のリクエストをすべて転送します。
+`intercept_scope_only` の既定値は `true` のため、スコープ外のリクエストはエラーを出さずそのまま通過します。先にスコープを設定してください。リクエストを転送すると、次はそのレスポンスが保留されます。`capture response-intercept list` と `capture response-intercept forward --id <uuid> --yes` で通すか、保留をオフにしてください。`capture intercept off --yes` は、UIのスイッチと同様に、保留中のものをすべて転送します。
 
 **「さっきの404を再送して再現するか確認して。」**
 

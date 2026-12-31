@@ -270,7 +270,7 @@ test('the Service Map filter rides on every read; changing it re-reads, re-ranks
   payload.snapshot.filtered_rows = 7;
   f.requests.at(-1).resolve(response(payload)); await reading;
   assert.deepEqual([...f.state.order.slice(0, 4)], [app, api, cdn, login], 'cards are ranked again for the rows that remain');
-  assert.match(f.els.status.textContent, /7 hidden by the filter/);
+  assert.match(f.els.status.textContent, / · 7 hidden · /);
 });
 
 test("the selected card's own gold arrows flow toward their targets, and only when motion is allowed", async () => {

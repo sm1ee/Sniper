@@ -22,8 +22,9 @@ function fixture(rows = [http, tunnel], query = "") {
     "describeHttpFilters", "isSessionEmpty", "emptySessionMessage", "historyEmptyMessage", "escapeHtml",
     "createHistoryQueryState", "historyQuerySignature", "isCurrentHistoryQuerySignature",
     "buildTransactionsPageUrl", "searchHistoryBodies", "renderHistoryFirst", "hiddenExtensionOfSearch", "showHiddenExtension",
+    "countHiddenByFilter", "hiddenByFilterMessage", "clearHistoryFilters", "clearedHistoryFilters",
   ], {
-    state, els, formatTimestamp: () => "", isInScopeHost: () => true,
+    state, els, URLSearchParams, fetch: async () => ({ ok: false }), formatTimestamp: () => "", isInScopeHost: () => true,
     SERVICE_MAP_FILTER_MIME_LABELS: { html: "HTML", script: "script", json: "JSON", css: "CSS", image: "images", websocket: "WebSocket", other: "other types" },
     SERVICE_MAP_FILTER_STATUS_LABELS: { success: "2xx", redirect: "3xx", clientError: "4xx", serverError: "5xx", other: "other status" },
     currentSessionId: () => "fixture-session",
@@ -81,7 +82,7 @@ test("the list says nothing until its first page is here", () => {
   f.state.items = [];
   f.state.historyPaging = { querySignature: "", total: 0, filteredTotal: null, hiddenConnectTotal: null, fullyLoaded: false, loading: true, hasMore: true };
   assert.equal(f.render(), "");
-  assert.equal(f.els.historyMeta.textContent, "Loading requests… · hiding browser requests, png, ico +8");
+  assert.equal(f.els.historyMeta.title, "Loading requests… · hiding browser requests, png, ico +8");
 });
 
 // It used to read "Filter settings: 1 loaded item visible | 1 CONNECT tunnel
@@ -89,20 +90,29 @@ test("the list says nothing until its first page is here", () => {
 test("the filter summary is the match count and what the filter dialog hides", () => {
   const f = fixture();
   f.render();
-  assert.equal(f.els.historyMeta.textContent, "1 request · hiding browser requests, png, ico +8");
+  assert.equal(f.els.historyMeta.title, "1 request · hiding browser requests, png, ico +8");
+  // One of the two is in sight, by the width of the centre.
+  assert.equal(f.els.historyMeta.innerHTML, '1 request · <span class="filter-names">hiding browser requests, png, ico +8</span><span class="filter-short">filtered</span>');
   f.state.filterSettings.hideBrowserRequests = false;
   f.render();
-  assert.equal(f.els.historyMeta.textContent, "1 request · hiding png, ico, css +7");
+  assert.equal(f.els.historyMeta.title, "1 request · hiding png, ico, css +7");
   f.state.filterSettings.hideWithoutResponses = true;
   f.state.filterSettings.hiddenExtensions = "";
   f.state.method = "GET";
   f.state.historyPaging = { ...f.state.historyPaging, filteredTotal: null, fullyLoaded: false, hasMore: true };
   f.render();
   // The method has its own control beside the summary; more rows load on scroll.
-  assert.equal(f.els.historyMeta.textContent, "1+ requests · responses only");
+  assert.equal(f.els.historyMeta.title, "1+ requests · responses only");
+  f.state.filterSettings = { ...f.state.filterSettings, hideWithoutResponses: false, searchTerm: "<img>" };
+  f.render();
+  assert.match(f.els.historyMeta.innerHTML, /with "&lt;img&gt;"|with &quot;&lt;img&gt;&quot;/, "what is searched for is no markup");
+  f.state.filterSettings = { ...f.state.filterSettings, searchTerm: "" };
+  f.render();
+  assert.equal(f.els.historyMeta.innerHTML, "1+ requests");
+  f.state.filterSettings.hideWithoutResponses = true;
   f.state.items = [];
   f.render();
-  assert.equal(f.els.historyMeta.textContent, "Loading requests… · responses only");
+  assert.equal(f.els.historyMeta.title, "Loading requests… · responses only");
 });
 
 test("what the browser sent by itself is listed only when the filter shows it", () => {
@@ -120,6 +130,23 @@ test("what the browser sent by itself is listed only when the filter shows it", 
   assert.notEqual(f.c.historyQuerySignature(), signature);
   assert.deepEqual(shown(), ["http", "own"]);
   assert.equal(asked(), null);
+});
+
+test("what checks sent leaves the list only by the filter's switch, and Clear filters brings it back", () => {
+  const checked = { ...http, id: "checked", sent_by_check: true };
+  const f = fixture([http, checked]);
+  const shown = () => { f.render(); return Array.from(f.visibleRows); };
+  const asked = () => new URLSearchParams(f.c.buildTransactionsPageUrl({ limit: 100 }).split("?")[1]).get("hide_sent_by_checks");
+  Object.assign(f.c, { URLSearchParams });
+  f.state.items = [http, checked];
+  assert.deepEqual(shown(), ["http", "checked"]);
+  assert.equal(asked(), null);
+  const signature = f.c.historyQuerySignature();
+  f.state.filterSettings.hideSentByChecks = true;
+  assert.notEqual(f.c.historyQuerySignature(), signature);
+  assert.deepEqual(shown(), ["http"]);
+  assert.equal(asked(), "true");
+  assert.equal(f.c.clearedHistoryFilters().hideSentByChecks, false);
 });
 
 test("exact complete counts allow a conditional CA hint for an entirely tunnel-only session", () => {
@@ -252,6 +279,58 @@ test("a path whose extension the filter hides says so, and one press shows it", 
   assert.match(f.render(), /Not found in hosts, paths and headers\./);
 });
 
+// The session hides .css from the start, and its rows were said to be nowhere.
+test("a text that only hidden rows have says how many, and one press shows them", async () => {
+  const style = { ...http, id: "style", path: "/account/profile.css" };
+  const f = fixture([http, style, tunnel], "http.example.com/account");
+  const asked = [], refreshes = [];
+  let count = 2;
+  Object.assign(f.c, {
+    URLSearchParams, HTTP_HISTORY_PAGE_SIZE: 100, syncColorTagFilterUI() {}, syncHttpInScopePill() {}, scheduleUiSettingsSave() {},
+    fetch: async (url) => { asked.push(new URL(url, "http://127.0.0.1").searchParams); return { ok: true, json: async () => ({ filtered_total: count }) }; },
+    scheduleRefresh: (options) => refreshes.push(options),
+  });
+  Object.assign(f.els, { searchInput: { value: f.state.query }, historySinceLabel: {} });
+  f.els.methodFilter = { value: "POST" };
+  Object.assign(f.state, { method: "POST", historySince: new Map([["fixture-session", "2026-12-31T00:00:00Z"]]) });
+  f.state.items = [];
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  f.state.historyPaging.querySignature = "of another text";
+  f.render();
+  assert.equal(asked.length, 0, "the list is not that of this text yet");
+  f.state.historyPaging.querySignature = f.c.historyQuerySignature();
+  f.render();
+  await settle();
+  assert.match(f.render(), /The filter hides 2 requests\.[^]*<button[^>]*data-clear-filters[^>]*>Clear filters<\/button>/);
+  assert.equal(asked.length, 1);
+  const [query] = asked;
+  assert.deepEqual(["q", "session_id", "method", "since", "hidden_extensions", "hide_browser_requests", "hide_connect"].map((name) => query.get(name)),
+    ["http.example.com/account", "fixture-session", null, null, null, null, "true"]);
+  // The server stops counting where it can go by the number of a row.
+  assert.notEqual(query.get("sort_key"), "index");
+
+  // A row that came since can be hidden too.
+  count = 3;
+  f.state.historyPaging.total += 1;
+  f.render();
+  await settle();
+  assert.match(f.render(), /The filter hides 3 requests\./);
+
+  f.c.clearHistoryFilters(f.state.query);
+  assert.deepEqual([f.state.query, f.els.searchInput.value], ["http.example.com/account", "http.example.com/account"], "it is what the rows are looked for by");
+  assert.deepEqual([f.state.method, f.state.filterSettings.hiddenExtensions, f.state.historySince.size], ["", "", 0]);
+  assert.ok(f.c.summaryMatchesActiveHistoryFilters(style));
+  f.c.clearHistoryFilters();
+  assert.equal(f.state.query, "");
+
+  // None is hidden: then it is said where the text was looked for.
+  const none = fixture([http], "access_token");
+  Object.assign(none.c, { URLSearchParams, HTTP_HISTORY_PAGE_SIZE: 100, fetch: async () => ({ ok: true, json: async () => ({ filtered_total: 0 }) }) });
+  none.render();
+  await settle();
+  assert.match(none.render(), /Not found in hosts, paths and headers\./);
+});
+
 function bodySearchFixture(outcome) {
   const f = fixture([{ ...http, sequence: 7 }], "access_token");
   const calls = [], refreshes = [], toasts = [];
@@ -293,10 +372,11 @@ test("the list has the focus after a button of the empty list was pressed", () =
   const source = readFileSync(join(__dirname, "../web/app.js"), "utf8").replaceAll("\r\n", "\n");
   const start = source.lastIndexOf('  els.historyTableBody.addEventListener("click"', source.indexOf("const bodies = event.target"));
   const handler = source.slice(start, source.indexOf("\n  });\n", start) + 7);
-  for (const [button, runs] of [["search-bodies", "search"], ["show-extension", "extension"]]) {
+  for (const [button, runs] of [["search-bodies", "search"], ["show-extension", "extension"], ["clear-filters", "list"]]) {
     const did = [];
     let press;
-    new Function("els", "withButtonProgress", "searchHistoryBodies", "showHiddenExtension", "handleWorkspaceActionError", handler)(
+    new Function("state", "clearHistoryFilters", "scheduleRefresh", "els", "withButtonProgress", "searchHistoryBodies", "showHiddenExtension", "handleWorkspaceActionError", handler)(
+      { query: "kettle" }, (text) => assert.equal(text, "kettle"), () => did.push("list"),
       { historyTableBody: { addEventListener: (_, listener) => { press = listener; } }, trafficRegion: { focus() { did.push("focus"); } } },
       (_, work) => Promise.resolve(work()), () => did.push("search"), () => did.push("extension"), assert.fail,
     );
@@ -316,8 +396,9 @@ test("Enter in the search looks in the bodies once hosts, paths and headers have
     const did = [];
     let listener;
     const state = { query: "kettle", historyPaging: { loading, querySignature: drawnFor } };
-    new Function("els", "state", "withButtonProgress", "searchHistoryBodies", "isCurrentHistoryQuerySignature", "scheduleRefresh", "handleWorkspaceActionError",
+    new Function("openTypedRequest", "typedHistoryQuery", "els", "state", "withButtonProgress", "searchHistoryBodies", "isCurrentHistoryQuerySignature", "scheduleRefresh", "handleWorkspaceActionError",
       "clearTimeout", "scheduleUiSettingsSave", "clearHttpHistorySelectionPreview", `let _searchDebounce;${handler}`)(
+      () => typed.startsWith("#") && did.push("row"), () => typed,
       { searchInput: { value: typed, addEventListener: (_, added) => { listener = added; } }, historyTableBody: { querySelector: () => (offered ? {} : null) } },
       state, (_, work) => Promise.resolve(work()), () => did.push("bodies"), (signature) => signature === state.query, () => did.push("list"), assert.fail,
       () => {}, () => {}, () => {},
@@ -333,6 +414,33 @@ test("Enter in the search looks in the bodies once hosts, paths and headers have
   assert.deepEqual(press({ loading: true }), ["list"]);
   assert.deepEqual(press({ key: { keyCode: 229 } }), ["list"], "it ends a composition");
   assert.deepEqual(press({ key: { key: "a" } }), []);
+  assert.deepEqual(press({ typed: "#1891" }), ["row"]);
+  assert.deepEqual(press({ typed: "#1891", key: { isComposing: true } }), ["list"]);
+});
+
+// As the list and the answers of the checks write it.
+test("#1891 in the search goes to that request, and hides no row while it is typed", async () => {
+  const went = [], toasts = [], els = { searchInput: { value: "" } };
+  const c = loadFunctions(["typedHistoryQuery", "openTypedRequest"], {
+    els, openRequestNumber: async (number) => { if (number > 1891) throw new Error(`HTTP has no request #${number}.`); went.push(number); },
+    showToast: (...args) => toasts.push(args),
+  });
+  for (const [typed, query] of [["#", ""], [" #18 ", ""], ["#1891", ""], ["1891", "1891"], ["#top", "#top"], [" kettle", "kettle"]]) {
+    els.searchInput.value = typed;
+    assert.equal(c.typedHistoryQuery(), query, typed);
+  }
+  els.searchInput.value = "kettle";
+  assert.equal(c.openTypedRequest(), false);
+  els.searchInput.value = "#";
+  assert.equal(c.openTypedRequest(), false);
+  els.searchInput.value = " #1891 ";
+  assert.equal(c.openTypedRequest(), true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([went, els.searchInput.value], [[1891], ""], "the list has every row again");
+  els.searchInput.value = "#1892";
+  c.openTypedRequest();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([toasts[0][0], els.searchInput.value], ["HTTP has no request #1892.", "#1892"]);
 });
 
 test("a search of the bodies that finds nothing says what it looked at", async () => {
@@ -375,7 +483,7 @@ test("the line above the list says that the bodies are searched, then where the 
     assert.deepEqual([first.textContent, first.disabled, first.classList.contains("hidden")], [line, false, !line]);
     assert.equal(/could not be searched/.test(first.title), !!line && !outcome.complete);
     if (!outcome.stopped_by) {
-      const asked = Object.fromEntries(f.calls[1].searchParams);
+      const asked = Object.fromEntries(f.calls.at(-1).searchParams);
       assert.deepEqual([asked.q, asked.sort_key, asked.sort_direction, asked.limit], ["access_token", "index", "asc", "1"]);
       assert.equal(asked.body_hits, outcome.transactions.length ? "7" : undefined, "the rows of the list, and no others");
     }

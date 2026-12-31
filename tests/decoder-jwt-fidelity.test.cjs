@@ -60,9 +60,9 @@ test("a WebSocket Replay frame shows its JSON as it was sent", () => {
       getWsReplayFrames: () => [frame],
       formatWsFrameSize: String,
       escapeHtml: String,
-      renderCodeHtml: text => text,
+      highlightBodyLine: line => line, wrapCodeLine: line => `${line}\n`,
     }).renderWsFrameDetail();
-    return els.wsFrameDetailView.innerHTML;
+    return els.wsFrameDetailView.innerHTML.slice(0, -1);
   };
   assert.equal(show('{"id":1234567890123456789,"v":1.0,"a":1,"a":2}'),
     '{\n  "id": 1234567890123456789,\n  "v": 1.0,\n  "a": 1,\n  "a": 2\n}');

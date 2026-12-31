@@ -2,6 +2,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const SniperOtherSite = require("../web/other-site.js");
 
 const base64 = (...parts) => Buffer.concat(parts.map((part) => Buffer.from(part))).toString("base64");
 const FRAMES = [
@@ -12,7 +13,7 @@ const FRAMES = [
 ];
 
 function fixture({ frames = FRAMES, connection = {}, fetch } = {}) {
-  const said = [], copied = [], opened = [], jumped = [];
+  const said = [], copied = [], opened = [], jumped = [], tried = [];
   const shell = { clientHeight: 0, scrollTop: 90, getBoundingClientRect: () => ({ height: 0 }) };
   const body = {
     innerHTML: "", querySelector: () => null, querySelectorAll: () => [],
@@ -29,7 +30,7 @@ function fixture({ frames = FRAMES, connection = {}, fetch } = {}) {
     "normalizeWebsocketFrames", "normalizeWebsocketFrame", "normalizeWebsocketFrameIndex", "websocketFirstRetainedFrameIndex", "websocketRetainedFrameCount", "normalizeWebsocketCount",
     "websocketRenderedFrameWindow", "websocketFramesShell", "resetWebsocketFrameScroll", "ensureWebsocketFramePositionInView",
     "renderFramePreview", "renderBinaryFrameDetailText", "toHexDumpFromBytes", "base64ToBytes", "escapeHtml", "formatSize", "clamp",
-    "copyWebsocketFrame", "showWebsocketConnectionMenu", "showWebsocketHandshakeInHttp", "copyMenuTargetUrl", "createRecordClipboardOwner",
+    "copyWebsocketFrame", "showWebsocketConnectionMenu", "websocketHandshakeRow", "copyMenuTargetUrl", "createRecordClipboardOwner",
     "transactionUrlFromSource", "buildUrlFromTarget", "normalizeRepeaterTargetInput", "authorityToTargetState", "defaultHttpPortForScheme", "isDefaultPortForScheme", "joinAuthority", "stripIpv6Brackets", "normalizePortValue", "sessionQueryPath"], {
     state, els, Uint8Array, TextDecoder, URL, URLSearchParams, fetch, atob: (value) => Buffer.from(value, "base64").toString("latin1"),
     WEBSOCKET_MAX_LOADED_FRAMES: 5000, WEBSOCKET_FRAME_ROW_HEIGHT: 25, WEBSOCKET_MAX_RENDERED_FRAME_ROWS: 20, WEBSOCKET_FRAME_BUFFER_ROWS: 5,
@@ -38,11 +39,12 @@ function fixture({ frames = FRAMES, connection = {}, fetch } = {}) {
     showFrameDetail(frame) { opened.push(frame.index); }, showToast: (message) => said.push(message), console: { error() {} },
     copyTextToClipboard: async (text) => { copied.push(text); }, jumpToTransaction: (id) => jumped.push(id),
     selectWebsocketSession: async (id) => { opened.push(id); }, openTransactionRecordInReplay: (record) => opened.push(["replay", record.id]),
+    SniperOtherSite: { fits: SniperOtherSite.fits, open: (_app, id) => tried.push(id) }, replayDialogHost: () => ({}), openFinding() {},
     openReplayStripMenu: (event, items) => { context.items = items; }, requireOkResponse: async (response) => response,
   });
   const listed = () => [...body.innerHTML.matchAll(/data-frame-index="(\d+)"/g)].map(([, index]) => Number(index));
   const search = (value) => { els.websocketFrameSearch.value = value; context.searchWebsocketFrames(); return listed(); };
-  return { context, state, els, body, shell, listed, search, said, copied, opened, jumped };
+  return { context, state, els, body, shell, listed, search, said, copied, opened, jumped, tried };
 }
 
 test("the search leaves the frames that have its text, a binary one by what it holds", () => {
@@ -101,7 +103,7 @@ test("Copy takes the text of a frame, and a binary one as its detail shows it", 
   assert.deepEqual(f.said, ["Copied frame", "Copied frame", "Copied frame preview", "The frame is empty.", "That WebSocket frame is no longer loaded."]);
 });
 
-test("the row of a connection has a menu: Replay, its row in HTTP, its URL", async () => {
+test("the row of a connection has a menu: Replay, its row in HTTP, the check of that row, its URL", async () => {
   const asked = [];
   const rows = [{ id: "other", started_at: "2026-10-19T12:34:56.123456Z", host: "example.com", path: "/other" },
     { id: "http-9", started_at: "2026-10-19T12:34:56.123456Z", host: "example.com", path: "/live" }];
@@ -110,8 +112,8 @@ test("the row of a connection has a menu: Replay, its row in HTTP, its URL", asy
   let stopped = 0;
   f.context.showWebsocketConnectionMenu({ preventDefault() { stopped += 1; }, stopPropagation() { stopped += 1; } }, "ws-1");
   assert.equal(stopped, 2);
-  assert.deepEqual([...f.context.items].map(([label]) => label), ["Send to Replay", "Show in HTTP", "Copy URL"]);
-  const [replay, http, url] = [...f.context.items].map(([, run]) => run);
+  assert.deepEqual([...f.context.items].map(([label]) => label), ["Send to Replay", "Show in HTTP", "Try as another site…", "Copy URL"]);
+  const [replay, http, tryIt, url] = [...f.context.items].map(([, run]) => run);
   await replay();
   assert.deepEqual([...f.opened.at(-1)], ["replay", "ws-1"]);
   await http();
@@ -119,16 +121,27 @@ test("the row of a connection has a menu: Replay, its row in HTTP, its URL", asy
   assert.match(asked[0], /status=101/);
   assert.match(asked[0], /since=2026-10-19T12%3A34%3A56.123456Z/);
   assert.deepEqual(f.jumped, ["http-9"]);
+  await tryIt();
+  assert.deepEqual(f.tried, ["http-9"], "the check is of a row of HTTP");
   url();
   assert.deepEqual(f.copied, ["wss://example.com/live"]);
   // One that is not encrypted has port 80, and got 443.
   Object.assign(f.state.websocketSessions[0], { scheme: "http", host: "example.com:80" });
   f.context.showWebsocketConnectionMenu({ preventDefault() {}, stopPropagation() {} }, "ws-1");
-  f.context.items[2][1]();
+  f.context.items.at(-1)[1]();
   assert.equal(f.copied.at(-1), "ws://example.com/live");
   // HTTP was not recorded, or its row is gone.
   rows.length = 1;
   await http();
   assert.deepEqual(f.jumped, ["http-9"]);
-  assert.equal(f.said.at(-1), "HTTP has no row for this connection.");
+  assert.equal(f.said.pop(), "HTTP has no row for this connection.");
+  await tryIt();
+  assert.equal(f.said.pop(), "HTTP has no row for this connection.");
+  assert.equal(f.tried.length, 1);
+  // Refused, or still opening: the row of HTTP does not have the check either.
+  for (const status of [403, null]) {
+    f.state.websocketSessions[0].status = status;
+    f.context.showWebsocketConnectionMenu({ preventDefault() {}, stopPropagation() {} }, "ws-1");
+    assert.deepEqual([...f.context.items].map(([label]) => label), ["Send to Replay", "Show in HTTP", "Copy URL"]);
+  }
 });

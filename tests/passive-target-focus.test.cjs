@@ -522,6 +522,10 @@ test("legacy sitemap responses remain captured, and an empty site map says so", 
   const f = targetFixture(["example.com"]);
   f.button("example.com").click();
   assert.match(f.tree.innerHTML, /<button class="target-path-item"[^]*?target-path-status[^>]*>200</);
+  // A session that is loading has none that is known.
+  f.state.targetSiteMap = null;
+  f.render();
+  assert.equal(f.tree.innerHTML, "");
   f.setHosts([]);
   f.render();
   assert.match(f.tree.innerHTML, /No hosts yet/);

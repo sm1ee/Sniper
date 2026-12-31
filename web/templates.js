@@ -622,6 +622,7 @@
         severityCell.append(element("span", `severity-badge ${severityClass(meta.severity)}`, meta.severity || "unknown"));
         const nameCell = element("td");
         nameCell.append(element("div", "templates-name", meta.name || meta.id), element("div", "recon-help", meta.id));
+        nameCell.title = `${meta.name || meta.id}\n${meta.id}`;
         const modeCell = element("td", "", supportLabel(meta));
         modeCell.title = meta.active_supported ? "A scan can send it" : meta.passive_supported ? "Only checks captured traffic" : "";
         const tagsCell = element("td", "templates-tags", (meta.tags || []).join(", "));

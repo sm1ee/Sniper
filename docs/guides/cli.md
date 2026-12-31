@@ -33,6 +33,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -40,10 +42,15 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` opens the request in a Replay tab and sends nothing;
+`replay send` sends it. In a Fuzzer template, `§` stands on both sides of what
+the payloads replace.
 
 The TCP and UDP relay is under `sniper-cli tcp`; see the
 [TCP and UDP relay guide](tcp-relay.md).
@@ -178,7 +185,7 @@ with `--async`). Do not send it again for that.
 ## Findings and the event log
 
 The `findings` and `event-log` commands but `findings add`, `retest`, `check-inputs`,
-`guess-parameters`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
+`guess-parameters`, `edit`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
@@ -220,15 +227,21 @@ and what its results mean. Where an answer has `says`, that is the result in wor
   what a password in it risks and what is not tried.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values` has the
   names that did something, and `came` is `changes`, `comes_back` or `unclear`.
+  `from_the_cache` is the row where a cache gave the value of a header to others.
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) and
   [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run` counts what
   they send.
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site) and
   [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` is `found`,
-  `not_found` or `unclear`, and `shown_by` the request that shows it.
+  `not_found` or `unclear`, and `shown_by` the request that shows it. For a write, `asks` is
+  how often OPTIONS goes out, and `--ask-only` leaves the write itself out.
 - [`access change --as-another-site`](http-debugging.md#as-another-site) has no `says` and
   writes no finding. `goes` of `--dry-run` says how the write goes and what stays behind,
   and `went` how it went. `verdict` is `sent`, and `why` and `changes` say what came of it.
+
+`findings edit` changes the `--severity` of a finding and its `--note`, and the `--title`
+of one that somebody added. What you leave out stays, and an empty note takes the note
+away. `findings get` has what it was in `original`.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.

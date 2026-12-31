@@ -8,7 +8,8 @@
   // "GET /search: q, sort, page"
   const valuesLine = ({ method, path, values, left_out: more }) => (
     `${method} ${path.split("?")[0]}: ${values.join(", ")}${more ? `. ${more} more are left out` : ""}`);
-  const sendsLine = ({ usual, planned }) => `About ${usual} requests, at most ${planned}, one after the other.`;
+  const sendsLine = ({ usual, planned, sign_in: name }) => (
+    `About ${usual} requests, at most ${planned}, one after the other${name ? `, as ${name}` : ""}.`);
   // "GET /search: 1,462 names, 12 of them from this session"
   const namesLine = ({ method, path, in: place, names, of_the_session: own }) => {
     const count = names.toLocaleString("en-US"), what = place === "headers" ? "headers" : "names";
@@ -94,17 +95,27 @@
       say(result.says);
       const [first] = result.values;
       // The line above has said it of them all, unless the check did not come to some.
-      const isSaid = !(plan.values?.length > result.values.length) && result.values.every(({ came, says: why }) => came === "unclear" && why === first.says);
+      const isSaid = !(plan.values?.length > result.values.length) && result.values.every(({ came, says: why, request }) => came === "unclear" && !request && why === first.says);
       const told = isSaid ? [] : result.values.filter(({ came }) => came !== "nothing");
       values.replaceChildren(...told.map(({ name, came, says: how, finding, request }) => {
-        if (came === "unclear") return element("p", "recon-help at-once-what", `${name}: ${how}`);
-        const node = button("secondary-action", how, () => {
+        const line = came === "unclear" ? `${name}: ${how}` : how;
+        // One that is unclear has a row where it showed something once.
+        if (!finding && !request) return element("p", "recon-help at-once-what", line);
+        const node = button("secondary-action", line, () => {
           close();
           if (finding) app.openFinding(finding);
           else app.openRow(request);
         });
         node.title = finding ? "Open in Findings" : "Open in HTTP";
-        return node;
+        // A name that was found is one more value to check, and its row has it.
+        if (kind !== NAMES || place !== "query" || came === "unclear" || !request) return node;
+        const next = button("secondary-action is-sentence", "Check inputs", () => {
+          close();
+          open(app, request);
+        }), both = element("div", "at-once-answers");
+        next.setAttribute("aria-label", `Check inputs of the request with ${name}`);
+        both.append(node, next);
+        return both;
       }));
       values.hidden = !told.length;
       if (result.finding) {

@@ -21,7 +21,7 @@ function setup() {
     sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0, resetFindingsUiState() {},
     handleWorkspaceActionError: error => f.errors.push(error),
     requireOkResponse: async response => assert.equal(response.ok, true),
-    keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
+    keepPlace() {}, loadTransactionsWhereLeft: () => f.context.loadTransactions(false), keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
     flushSequenceDraft: async () => true, flushAllPendingAnnotations: async () => {},
     cleanupWsReplayTabsBeforeStateReset: async () => {}, loadSettings: async () => {},
     renderDashboard() {}, normalizeFuzzerAttackRecord: () => null,

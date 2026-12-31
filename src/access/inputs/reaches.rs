@@ -229,7 +229,9 @@ impl Plan {
         };
         let reaches = Reach::ALL.into_iter().filter_map(line);
         let warns = self.warns().into_iter();
-        warns.chain(reaches).chain(self.not_tried()).collect()
+        let entities = self.tries_entities();
+        let all = warns.chain(reaches).chain(entities);
+        all.chain(self.not_tried()).collect()
     }
 }
 
@@ -242,14 +244,30 @@ impl Run {
         found: &mut Vec<Judged>,
     ) -> Result<(), Ended> {
         for reach in reaches {
-            self.asker.doubt = None;
+            (self.asker.doubt, self.asker.once) = (None, None);
             let judged = match reach {
-                Reach::File => self.file(asked, false).await?,
-                Reach::Unchangeable => self.file(asked, true).await?,
-                Reach::Redirect => self.redirect(asked).await?,
-                Reach::Header => self.header(asked).await?,
+                Reach::File => self.file(asked, false).await,
+                Reach::Unchangeable => self.file(asked, true).await,
+                Reach::Redirect => self.redirect(asked).await,
+                Reach::Header => self.header(asked).await,
             };
-            found.extend(judged.or_else(|| self.asker.doubt.take().map(Judged::Unclear)));
+            let once = |(says, answer): (String, Answer), why: &str| {
+                Judged::Once(format!("{says} once: {why}"), answer)
+            };
+            let came = self.asker.once.take();
+            match judged {
+                Ok(Some(Judged::Unclear(why))) => found.push(match came {
+                    Some(came) => once(came, &why),
+                    None => Judged::Unclear(why),
+                }),
+                Ok(judged) => {
+                    found.extend(judged.or_else(|| self.asker.doubt.take().map(Judged::Unclear)));
+                }
+                Err(why) => {
+                    found.extend(came.map(|it| once(it, NOT_SURE)));
+                    return Err(why);
+                }
+            }
         }
         Ok(())
     }
@@ -297,6 +315,12 @@ impl Run {
             let Some((answer, shown)) = self.system_file(&attack).await? else {
                 continue;
             };
+            let known_way = match way {
+                "/" => written(way, file),
+                way => way.to_string(),
+            };
+            let says = format!("{known_way} gave {shown}");
+            self.asker.once = Some((says, Arc::clone(&answer)));
             // A page about the file has its text, whatever folder it is in.
             let beside = written(way, &format!("{aside}/{file}"));
             let beside = asked.input.only(&whole, &beside);
@@ -307,11 +331,7 @@ impl Run {
                 return Ok(Some(Judged::Unclear(self.asker.unclear())));
             }
             let title = format!("{name} opens {known_as}");
-            let way = match way {
-                "/" => written(way, file),
-                way => way.to_string(),
-            };
-            let says = format!("{title}: {way} gives {shown}");
+            let says = format!("{title}: {known_way} gives {shown}");
             let why =
                 "The server opens whatever file the value names, as far as the app can read: \
                        its settings, its keys and its source code too.";
@@ -359,7 +379,15 @@ impl Run {
                     before.is_some_and(|it| it.is_empty() || it.ends_with('.'))
                 };
                 match answer.zip(leads.filter(is_there)) {
-                    Some((answer, leads)) => shown = Some((answer, leads, value)),
+                    Some((answer, leads)) => {
+                        let says = format!(
+                            "{} sent a browser to {}",
+                            value.replace('\t', "\\t"),
+                            &leads.to[..Position::AfterPath]
+                        );
+                        self.asker.once = Some((says, Arc::clone(&answer)));
+                        shown = Some((answer, leads, value));
+                    }
                     None if round == 0 => break,
                     None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
                 }
@@ -367,7 +395,7 @@ impl Run {
             let Some((answer, leads, value)) = shown else {
                 continue;
             };
-            let title = format!("{} leads to another site", input.name);
+            let title = format!("{}{LEADS_AWAY}", input.name);
             // Without what the server puts behind it: that can be the code of a sign-in.
             let site = &leads.to[..Position::AfterPath];
             let says = format!(
@@ -434,7 +462,11 @@ impl Run {
                     response.is_some_and(|it| it.header_value(&header).is_some())
                 };
                 match answer.filter(has) {
-                    Some(answer) => shown = Some((answer, header)),
+                    Some(answer) => {
+                        let says = format!("{written}{header}: 1 came back as a header");
+                        self.asker.once = Some((says, Arc::clone(&answer)));
+                        shown = Some((answer, header));
+                    }
                     None if round == 0 => break,
                     None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
                 }
@@ -479,7 +511,7 @@ impl Run {
 
     /// The answer to a request and what in it is of a file of the system, by the
     /// patterns of the scanner.
-    async fn system_file(
+    pub(super) async fn system_file(
         &mut self,
         asks: &AtOnceRequest,
     ) -> Result<Option<(Answer, String)>, Ended> {
@@ -614,4 +646,4 @@ fn elsewhere(host: &str, from: &Url, own: &Url, is_glued: bool) -> Vec<String> {
 
 #[cfg(test)]
 #[path = "reaches_tests.rs"]
-mod tests;
+pub(super) mod tests;

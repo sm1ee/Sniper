@@ -131,3 +131,22 @@ test("requireOkResponse leaves successful response bodies unread", async () => {
   assert.equal(await c.requireOkResponse(res, fallback), undefined);
   assert.equal(res.bodyUsed, false);
 });
+
+// The server names what is gone by its ID, for sniper-cli. In the window that
+// is a number nobody knows.
+test("a person reads what is gone, and not its ID", async () => {
+  const c = fixture(), id = "2d915c96-0b1c-4a53-9d8e-7c1f0a5b6e21";
+  for (const [body, said] of [
+    [`There is no held request ${id}.`, "This held request is no longer there."],
+    [`There is no WebSocket connection ${id}.`, "This WebSocket connection is no longer there."],
+    [`session ${id} was not found`, "This session is no longer there."],
+    [`failed to load session ${id}: session ${id} was not found`, "This session is no longer there."],
+    [`failed to load session ${id}: the disk is full`, "failed to load session: the disk is full"],
+    // What the person typed or named stays as it is.
+    ["There is no sign-in with the name ada.", "There is no sign-in with the name ada."],
+    [`Could not reach http://example.com/${id}`, `Could not reach http://example.com/${id}`],
+  ]) {
+    assert.equal(await c.readApiErrorMessage(response(body), fallback), said);
+    assert.equal(await c.readApiErrorMessage(response(JSON.stringify({ error: body }), "application/json"), fallback), said);
+  }
+});

@@ -102,7 +102,7 @@ update, and counts it in `snapshot.filtered_rows`. One to a host that the Scope
 names stays. To see the others, untick **Hide browser requests** in the HTTP
 history filter.
 
-**Show only requests with a query string** (`only_parameterized`) matches a
+**With a query string only** (`only_parameterized`) matches a
 `?` in the captured URL, including an empty query.
 JSON, form and multipart body fields do not match.
 
@@ -320,7 +320,9 @@ scripts and in the scripts of pages, forms, and the operations of captured OpenA
 documents, for the hosts in Scope, also for one that the Scope names and no request went
 to yet. Where the site had a GraphQL request, it lists the
 operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
-with its text, the fragments it uses and null for each variable. A path in a script is
+with its text, the fragments it uses and null for each variable. A path in a script has
+its method where the script writes one beside it, as `api('POST', '/x')` and
+`fetch('/x', {method: 'POST'})` do. A path in a script is
 listed at the origin of its page, or at another one, such as `api.example.com`, where
 every request went whose path begins as it does (`/v1` begins as `/v2`). `{id}` is where
 a script puts a value. A row
@@ -386,7 +388,7 @@ field names with their types, and response statuses and media types. The
 credentials seen appear as alternative security schemes. No captured value is
 copied. Each operation's `x-sniper-requests` counts its rows, and
 `x-sniper-newest-transaction` names the newest (`capture http get --id`).
-**Send newest row to Replay** opens that row in Replay. **Copy OpenAPI JSON**
+**Send newest request to Replay** opens that row in Replay. **Copy OpenAPI JSON**
 and **Open in Swagger Editor** export the document. At most 500 operations are
 listed; `info.description` says what was left out.
 

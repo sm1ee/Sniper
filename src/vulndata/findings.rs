@@ -105,6 +105,7 @@ pub fn for_record(index: &VulnIndex, record: &TransactionRecord) -> Vec<ScannerF
                 hidden: false,
                 also_at: Vec::new(),
                 digest: String::new(),
+                edit: None,
             })
         })
         .collect()

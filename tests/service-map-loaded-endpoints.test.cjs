@@ -313,5 +313,5 @@ test('a truly empty fresh result clamps both pages after transient invalidation'
   assert.equal(f.state.pageAnchor, null); assert.equal(f.state.detailPageAnchor, null);
   assert.deepEqual(rows(f.els.catalog), []); assert.deepEqual(rows(f.els.detail), []);
   assert.equal(f.els.catalog.innerHTML, '<div class="service-map-api-list"><p class="empty-copy">No endpoints</p></div>', 'nothing is hidden, so there is nothing to filter');
-  await f.load(snapshot([])); assert.match(f.els.catalog.innerHTML, /^<div class="service-map-api-list"><p class="empty-copy">No requests yet</);
+  await f.load(snapshot([])); assert.match(f.els.catalog.innerHTML, /^<div class="service-map-api-list"><p class="empty-copy">No requests yet:/);
 });

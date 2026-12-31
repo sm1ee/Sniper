@@ -36,8 +36,14 @@ function fixture(message = {}, mode = "hex", legacy = false) {
   const editorOptions = [];
   let destroyed = 0;
   class CodeView {
-    constructor(container, options) { editorOptions.push(options); }
-    setContent(text) { shown = text; }
+    constructor(container, options) {
+      editorOptions.push(options);
+      this.view = { scrollDOM: { clientHeight: 400, scrollTop: 0 } };
+    }
+    setContent(text) {
+      shown = text;
+      this.view.scrollDOM.scrollTop = 0;
+    }
     applySearch() {}
     destroy() { destroyed += 1; }
   }
@@ -210,4 +216,39 @@ test("the full Replay renderer keeps the no-tab prompt as text in Hex mode", () 
     assert.equal(input.validationMessage, "");
     assert.equal(input.attributes["aria-invalid"], "false");
   }
+});
+
+test("a request that is sent again shows its response where the last one was read", () => {
+  const f = fixture({ body_preview: "{}" }, "raw");
+  const pane = () => f.c._replayResponseCMView.view.scrollDOM;
+  const answer = (status, content_type = f.record.response.content_type) => {
+    // The pane is empty while the answer is out.
+    f.tab.responseRecord = null;
+    f.c.renderReplayResponseView("");
+    f.tab.responseRecord = { ...f.record, id: `answer-${status}`, status, response: { ...f.record.response, content_type } };
+    f.c.renderReplayResponseOnly(f.tab);
+  };
+  f.c.renderReplayResponseOnly(f.tab);
+  pane().scrollTop = 900;
+  answer(200);
+  assert.equal(pane().scrollTop, 900);
+  // Another status or type is what there is to see, and the head says it.
+  answer(403);
+  assert.equal(pane().scrollTop, 0);
+  pane().scrollTop = 500;
+  answer(403, "text/html");
+  assert.equal(pane().scrollTop, 0);
+  answer(200);
+  pane().scrollTop = 700;
+  // Hex is another text, and has a place of its own.
+  f.state.replayMessageViews.response = "hex";
+  f.c.renderReplayViewContent("response");
+  assert.equal(pane().scrollTop, 0);
+  f.state.replayMessageViews.response = "raw";
+  f.c.renderReplayViewContent("response");
+  assert.equal(pane().scrollTop, 700);
+  // A pane that is not on screen says nothing of where it was read.
+  Object.assign(pane(), { clientHeight: 0, scrollTop: 0 });
+  f.c.renderReplayResponseOnly(f.tab);
+  assert.equal(pane().scrollTop, 700);
 });

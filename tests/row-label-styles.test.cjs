@@ -108,7 +108,7 @@ test("what colours code in the Paper theme can be read on the editor's backgroun
 });
 
 // Its fill can have the wash of a colour or a finding in it.
-test("the status and the quiet text of a marked row can be read on its fill in all themes", () => {
+test("the method, the status and the quiet text of a marked row can be read on its fill in all themes", () => {
   const defaults = themeProperties(css.match(/:root\s*\{([^}]+)\}/)[1]);
   const themes = [["charcoal", defaults], ...[...css.matchAll(/body\[data-theme="([^"]+)"\]\s*\{([^}]+)\}/g)]
     .map(match => [match[1], { ...defaults, ...themeProperties(match[2]) }])];
@@ -129,6 +129,13 @@ test("the status and the quiet text of a marked row can be read on its fill in a
       quiet: themeProperties(rule(".history-row.selected"))["--text-dim"] || "var(--text-dim)",
       ...Object.fromEntries([["ok", "success"], ["info", "info"], ["warn", "warning"], ["error", "danger"]].map(([tone, token]) =>
         [tone, css.match(new RegExp(`\\.status-pill-row\\.${tone} \\{ color: ([^;]+);`))?.[1] || `var(--${token})`])),
+      ...Object.fromEntries([["is-get", "accent-strong"], ["is-post", "warning"], ["is-put", "info"], ["is-patch", "info"], ["is-delete", "danger"]].map(([method, token]) =>
+        [method, css.match(new RegExp(`^\\.history-row\\.selected \\.method-pill\\.${method}[^{]*\\{ color: ([^;]+);`, "m"))?.[1] || `var(--${token})`])),
+      ...Object.fromEntries(["critical", "high", "medium"].map((severity) =>
+        [severity, css.match(new RegExp(`^\\.history-row\\.selected \\.severity-${severity} \\{ color: ([^;]+);`, "m"))?.[1] || `var(--severity-${severity})`])),
+      tls: css.match(/^\.history-row\.selected \.tls-badge[^{]*\{ color: ([^;]+);/m) ? themeProperties(rule(".history-row.selected"))["--text-dim"] : "var(--text-soft)",
+      more: (css.match(/^\.history-row\.selected \.note-more \{ color: ([^;]+);/m)?.[1] || "var(--point-text, var(--point))")
+        .replace("var(--point-text, var(--point))", theme["--point-text"] ? "var(--point-text)" : "var(--point)"),
     };
     const point = rgba(theme["--point-soft"]);
     for (const [kind, wash] of washes) {
@@ -136,7 +143,9 @@ test("the status and the quiet text of a marked row can be read on its fill in a
       const fill = [0, 1, 2].map(index => (part * wash[index] + (1 - part) * point[3] * point[index]) / alpha).concat(alpha);
       const ground = composite(fill, rgba(theme["--panel-elevated"]));
       for (const [text, value] of Object.entries(texts)) {
-        const at = contrast(color(value), ground);
+        // The badge of a severity has a fill of its own.
+        const box = css.match(new RegExp(`^\\.severity-${text} \\{[^}]*background: (rgba[^;]+);`, "m"))?.[1];
+        const at = contrast(color(value), box ? composite(rgba(box), ground) : ground);
         if (at < 4.5) low.push(`${name} ${kind} ${text} ${at.toFixed(2)}`);
       }
     }

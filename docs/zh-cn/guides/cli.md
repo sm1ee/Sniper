@@ -24,6 +24,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -31,10 +33,13 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` 只在 Replay 标签页中打开请求，不发送任何内容；发送请使用 `replay send`。在 Fuzzer 模板中，要由 payload 替换的内容前后各写一个 `§`。
 
 TCP 与 UDP 中继位于 `sniper-cli tcp` 子命令下，详见 [TCP 与 UDP 中继指南](../../guides/tcp-relay.md)。
 
@@ -112,7 +117,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findings 与事件日志
 
-除 `findings add`、`retest`、`check-inputs`、`guess-parameters`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+除 `findings add`、`retest`、`check-inputs`、`guess-parameters`、`edit`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
 
 `findings report` 以 Markdown 输出发现项，内容与 [Findings](http-debugging.md#findings-in-the-history) 中的 **Copy report** 相同。从名称看用于登录的值会替换为 `[hidden]`；文件、机密或错误的正文会略去。
 
@@ -131,10 +136,12 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 请求菜单中的各项检查也有对应的命令。以下链接说明每项检查发送什么，以及结果的含义。如果返回内容中有 `says`，它就是文字形式的结果；`finding` 是检查写入的发现项：
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：如果请求可能修改数据（如 POST），需要传入 `--can-change`。`values` 中每一项都有 `came`：`reacts`、`nothing` 或 `unclear`。`tries` 和 `addresses` 说明还会发送什么、请求中的密码会带来什么风险，以及哪些内容不会尝试。
-- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` 列出有效果的名称，其中 `came` 为 `changes`、`comes_back` 或 `unclear`。`from_the_cache` 是缓存把请求头的值返回给其他人的那条记录。
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) 和 [`access around`](http-debugging.md#trying-ways-around-a-403)：`--dry-run` 给出将发送的请求数。
-- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) 和 [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` 为 `found`、`not_found` 或 `unclear`，`shown_by` 是能证明问题的请求。
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) 和 [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` 为 `found`、`not_found` 或 `unclear`，`shown_by` 是能证明问题的请求。对于写请求，`asks` 是 OPTIONS 的发送次数，`--ask-only` 则不发送写请求本身。
 - [`access change --as-another-site`](http-debugging.md#as-another-site) 没有 `says`，也不写入发现项。`--dry-run` 返回的 `goes` 说明写请求将如何发送、哪些内容不会发送，`went` 说明它实际如何发送。`verdict` 为 `sent`，`why` 和 `changes` 说明结果。
+
+`findings edit` 修改发现项的 `--severity` 和 `--note`；如果发现项是由人或 Agent 添加的，还可以修改 `--title`。没有传入的内容保持不变，传入空的备注会删除备注。`findings get` 在 `original` 中给出修改前的内容。
 
 `findings hide` 把发现项从列表和计数中去掉，重新扫描也不会让它再次出现。`findings list --hidden` 列出已隐藏的发现项，`findings unhide` 恢复其中一条。
 

@@ -41,10 +41,11 @@ La CLI no recurre a la detección automática si ya fijaste una dirección. Si e
 esa dirección no hay un Sniper, el comando falla con `API_UNAVAILABLE` y código
 de salida `6`.
 
-Códigos de salida: `0` éxito, `1` error de CLI, `2` entrada inválida, `5` error
-4xx de la API (como un ID de registro inexistente), `6` la API no responde o
-devolvió 5xx. El código `2` más frecuente para un agente es
-`CONFIRMATION_REQUIRED`, una escritura ejecutada sin `--dry-run` ni `--yes`.
+Códigos de salida: `0` éxito, `1` error de CLI (como un número que no está en el
+historial HTTP), `2` entrada inválida, `5` error 4xx de la API (como un UUID
+inexistente), `6` la API no responde o devolvió 5xx. El
+código `2` más frecuente para un agente es `CONFIRMATION_REQUIRED`, una
+escritura ejecutada sin `--dry-run` ni `--yes`.
 
 Cuando un subcomando como `session list` recibe un error HTTP, informa
 `HTTP_STATUS_ERROR` con el estado en `error.details.status`. Cuando Sniper
@@ -176,8 +177,9 @@ envoltorio JSON y los códigos de salida son idénticos en ambos agentes.
 
 ## Límites
 
-- La mayoría de comandos necesitan un `sniper-desktop` o un `sniper` sin
-  ventana en ejecución. `skills install`, `manifest`, `schema` y `examples` no.
+- La mayoría de comandos necesitan un `sniper-desktop` o un `sniper` sin ventana
+  (`sniper-server` en macOS) en ejecución. `skills install`, `manifest`,
+  `schema` y `examples` no.
 - Sniper bloquea su directorio de datos, así que una segunda instancia con el
   mismo `SNIPER_DATA_DIR` no arranca. Dale a cualquier instancia controlada por
   agentes su propio directorio de datos.

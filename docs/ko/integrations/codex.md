@@ -25,7 +25,7 @@ export SNIPER_API_ADDR=http://127.0.0.1:23001
 
 이때 CLI는 다른 인스턴스를 찾지 않습니다. 그 주소에 Sniper가 없으면 명령은 `API_UNAVAILABLE`과 종료 코드 `6`으로 실패합니다.
 
-종료 코드는 `0` 성공, `1` CLI 오류, `2` 잘못된 입력, `5` 없는 기록 ID 같은 API의 4xx, `6` API에 연결할 수 없거나 API가 5xx로 답한 경우입니다. 에이전트가 가장 자주 받는 `2`는 `--dry-run`과 `--yes` 없이 쓰기를 실행했을 때의 `CONFIRMATION_REQUIRED`입니다.
+종료 코드는 `0` 성공, `1` HTTP 기록에 없는 번호 같은 CLI 오류, `2` 잘못된 입력, `5` 없는 UUID 같은 API의 4xx, `6` API에 연결할 수 없거나 API가 5xx로 답한 경우입니다. 에이전트가 가장 자주 받는 `2`는 `--dry-run`과 `--yes` 없이 쓰기를 실행했을 때의 `CONFIRMATION_REQUIRED`입니다.
 
 `session list` 같은 서브커맨드가 HTTP 오류를 받으면 `HTTP_STATUS_ERROR`를 돌려주고, 상태 코드는 `error.details.status`에 있습니다. Sniper가 읽기를 거부하면 `error.message` 끝에 이유가 나옵니다. 읽기는 5xx일 때만 `retryable`입니다. `session create`, `rename`, `switch`, `delete`도 이유를 알려 주지만 `retryable`이 되는 일은 없고 `outcome: "unknown"`을 돌려줍니다. 상태 코드로는 변경이 적용되었는지 알 수 없으므로 다시 쓰기 전에 `session list`를 확인하세요.
 
@@ -92,7 +92,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 ## 제한 사항
 
-- 명령은 대부분 실행 중인 `sniper-desktop`이나 headless `sniper`가 필요합니다. `skills install`, `manifest`, `schema`, `examples`는 필요 없습니다.
+- 명령은 대부분 실행 중인 `sniper-desktop`이나 headless `sniper`(macOS에서는 `sniper-server`)가 필요합니다. `skills install`, `manifest`, `schema`, `examples`는 필요 없습니다.
 - Sniper는 데이터 디렉터리를 잠그므로 같은 `SNIPER_DATA_DIR`로는 두 번째 인스턴스가 시작되지 않습니다. 에이전트가 조작할 인스턴스에는 데이터 디렉터리를 따로 주세요.
 - 이 문서의 경로는 macOS 기준입니다. Windows에도 같은 실행 파일 세 개가 들어 있습니다. [packaging/windows/README.md](../../../packaging/windows/README.md)를 참고하세요.
 - 로컬 API는 같은 머신의 클라이언트를 인증하지 않으므로 UI는 기본으로 루프백에서만 접속을 받습니다. `SNIPER_UI_ADDR`을 루프백이 아닌 주소로 지정하면 다른 호스트를 인증합니다([아키텍처](../architecture.md)). 에이전트는 루프백 인스턴스에 연결하세요.

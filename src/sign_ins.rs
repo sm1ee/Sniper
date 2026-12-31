@@ -14,10 +14,11 @@ use std::{
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
 use crate::{
+    access::plan::{only_reads, signs_out},
     agent::hidden::{looks_random, SHORTEST},
     model::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
@@ -254,6 +255,89 @@ impl SignIns {
         self.whose(headers, place, &[is_carried, was_carried, is_all_its_own])
     }
 
+    /// As whom a check sends a request again: the sign-in that it had, or for one that
+    /// only reads the one whose account its own token names. All else that says who sent it
+    /// has to be what the sign-in has now, as it can say for whom an admin works. Nobody
+    /// saved that token, so somebody can have made it to try it: in doubt it is None, and
+    /// the request goes out as it is. Not for a check of the token itself.
+    pub(crate) async fn goes_on_as(
+        &self,
+        request: &EditableRequest,
+        place: &str,
+        only_reads: bool,
+        taken: &Taken<'_>,
+    ) -> Option<String> {
+        let headers = &request.headers;
+        let had = self.had(headers, place);
+        if had.is_some() || !only_reads {
+            return had;
+        }
+        let name = self.owner(headers, place)?;
+        let (own, host) = (
+            identity(headers),
+            self.with_host(&name, place, Host::clone)?,
+        );
+        let now = identity(&host.headers);
+        for old in own.difference(&now) {
+            // `renew` puts a value in the place of the one with its name.
+            let is_renewed = now.iter().any(|it| it.0 == old.0);
+            if !is_renewed || !taken.gave(place, old).await {
+                return None;
+            }
+        }
+        let mut renewed = request.clone();
+        renew(&mut renewed.headers, &host.headers);
+        let is_it = own.iter().any(is_session) && !is_renewed_in_part(headers, &renewed);
+        is_it.then_some(name)
+    }
+
+    /// The same for the request of a finding that was written without a sign-in. That an
+    /// old token still works can be what it is about, so its token has to be one that
+    /// has ended since, and was the newest of its account when the request went out.
+    pub(crate) async fn retested_as(
+        &self,
+        record: &TransactionRecord,
+        place: &str,
+        history: &TransactionStore,
+    ) -> Option<String> {
+        let request = record.editable_request();
+        let carried = self.carried(&request.headers, place);
+        if carried.is_some() || !only_reads(record) {
+            return carried;
+        }
+        let taken = Taken::of(history);
+        let name = self.goes_on_as(&request, place, true, &taken).await?;
+        let now = self.with_host(&name, place, |host| identity(&host.headers))?;
+        let mut old = identity(&request.headers);
+        old.retain(|it| !now.contains(it) && account(it).is_some());
+        let (sent, now) = (record.started_at, Utc::now());
+        let had_ended =
+            |at: DateTime<Utc>| old.iter().any(|it| ends(it).is_some_and(|it| it <= at));
+        if !had_ended(now) || had_ended(sent) {
+            return None;
+        }
+        let taken = taken.tokens().await;
+        let mut before = taken
+            .iter()
+            .filter(|((at, _), first)| at == place && **first < sent);
+        let is_newer = |it: &Pair| {
+            let mut old = old.iter().filter(|old| account(old) == account(it));
+            old.any(|old| ends(old) < ends(it))
+        };
+        if before.any(|((_, it), _)| is_newer(it)) {
+            return None;
+        }
+        let first = |it: &Pair| taken.get(&(place.to_string(), it.clone())).copied();
+        let since = old.iter().filter_map(first).min();
+        let left = |it: &TransactionRecord| {
+            it.started_at < sent
+                && since.is_none_or(|since| since <= it.started_at)
+                && signs_out(it)
+                && place_of(it).is_ok_and(|it| it == place)
+        };
+        history.newest(left).await.is_none().then_some(name)
+    }
+
     /// Whose a request is that a finding was made of, when `name` was the sign-in
     /// that it had: also by a session of it that was replaced since, and by a
     /// token of the account. The name tells it only for what was saved under it
@@ -387,11 +471,7 @@ impl SignIns {
         };
         let mut newer = Vec::new();
         for old in hosts {
-            let is_it = |record: &TransactionRecord| {
-                let new = identity(&by_client(record).headers);
-                old.is_renewed_by(record) && !old.is_not_of(&new)
-            };
-            let record = history.newest(is_it).await;
+            let record = old.newer_in(history).await;
             // The newest one counts. An older one would sign in as somebody
             // who has left meanwhile.
             let new = record.and_then(|it| Host::of(&it, by_client(&it)).ok());
@@ -423,11 +503,31 @@ impl SignIns {
         let since = read.map_or(captured_at, |it| it.at - SLOWEST);
         let at = Utc::now();
         if old.names_its_account() {
-            let is_it = |it: &TransactionRecord| it.started_at > since && old.is_followed_by(it);
-            let found = history.newest(is_it).await;
-            let newer = found.and_then(|it| Host::of(&it, by_client(&it)).ok());
-            let is_other = |it: &Host| identity(&it.headers) != identity(&old.headers);
-            if let Some(newer) = newer.filter(is_other) {
+            let mut refused = BTreeSet::new();
+            let newer = loop {
+                let is_it = |it: &TransactionRecord| {
+                    it.started_at > since
+                        && old.is_followed_by(it)
+                        && identity(&by_client(it).headers).is_disjoint(&refused)
+                };
+                let found = history.newest(is_it).await;
+                let newer = found.and_then(|it| Host::of(&it, by_client(&it)).ok());
+                let Some(newer) = newer else { break None };
+                let (new, so_far) = (identity(&newer.headers), refused.len());
+                let new = &new - &identity(&old.headers);
+                if new.is_empty() {
+                    break None;
+                }
+                for token in new {
+                    if old.saw_refused(&token, history).await {
+                        refused.insert(token);
+                    }
+                }
+                if refused.len() == so_far {
+                    break Some(newer);
+                }
+            };
+            if let Some(newer) = newer {
                 let home = self.session_of(name);
                 if let Ok(home) = home {
                     // What went wrong is in the log, and the old value stays.
@@ -678,6 +778,15 @@ impl Host {
             && identity(&by_client(record).headers) == identity(&record.request.headers)
     }
 
+    /// The request that Update takes newer values from.
+    async fn newer_in(&self, history: &TransactionStore) -> Option<TransactionRecord> {
+        let is_it = |record: &TransactionRecord| {
+            let new = identity(&by_client(record).headers);
+            self.is_renewed_by(record) && !self.is_not_of(&new)
+        };
+        history.newest(is_it).await
+    }
+
     /// Whether a token of other headers names somebody else than the one here of
     /// the same name does, or than all here where none has that name: an admin
     /// who acts as somebody sends a token of each.
@@ -699,6 +808,27 @@ impl Host {
         names_the_account(&own, &own)
     }
 
+    /// Whether the server refused a token that had not ended, at an address where it took
+    /// one of these. A page that is for everybody takes any that somebody signed to try it.
+    async fn saw_refused(&self, token: &Pair, history: &TransactionStore) -> bool {
+        let (end, mut own) = (ends(token), self.values());
+        own.retain(|it| account(it).is_some());
+        let answered = |it: &TransactionRecord| {
+            let (sent, is_out) = (identity(&it.request.headers), looks_signed_out(it));
+            let is_it = match is_out {
+                true => sent.contains(token) && end.is_none_or(|end| it.started_at < end),
+                false => it.status? < 400 && !sent.is_disjoint(&own),
+            };
+            let is_here = is_it && place_of(it).is_ok_and(|it| it == self.host);
+            is_here.then(|| (is_out, (it.method.clone(), it.path.clone())))
+        };
+        let ids: Vec<_> = history.ids().await.into_iter().map(Some).collect();
+        let all = history.read_without_bodies(&ids, answered).await;
+        let (out, taken): (Vec<_>, Vec<_>) = all.into_iter().flatten().partition(|it| it.0);
+        let taken: BTreeSet<_> = taken.into_iter().map(|it| it.1).collect();
+        out.iter().any(|(_, at)| taken.contains(at))
+    }
+
     /// Whether a later request of a client is of the same account: its tokens
     /// name it, and all else that says who sent it is there and the same: a
     /// token can be that of an app, whose cookie tells who uses it. A token from
@@ -712,12 +842,12 @@ impl Host {
         }
         let old = identity(&self.headers);
         let new = identity(&by_client(record).headers);
-        let ends = |it: &Pair| claims(it)?.get("exp")?.as_f64();
         let signed = |it: &Pair| {
             let token = credentials(&it.1).1.trim_matches('"');
             token.rsplit('.').next().unwrap_or_default().to_string()
         };
         // What it had is no newer and no older one. Two cookies can have one name.
+        // One that somebody made can end long after the real ones.
         let is_no_newer = |it: &Pair| {
             let was = old.iter().find(|(name, _)| *name == it.0);
             let is_changed = |was: &Pair| {
@@ -725,7 +855,8 @@ impl Host {
                 let is_forged = signed(it).is_empty() || signed(it) == signed(was);
                 claims(it).is_some() && (claims(it) == claims(was) || is_signed && is_forged)
             };
-            let is_it = |was: &Pair| ends(it) < ends(was) || is_changed(was);
+            let is_older = |was: &Pair| ends(it) < ends(was) && made(it) <= made(was);
+            let is_it = |was: &Pair| is_older(was) || is_changed(was);
             !old.contains(it) && was.is_some_and(is_it)
         };
         let has = |(name, _): &Pair| new.iter().any(|(it, _)| it == name);
@@ -768,6 +899,99 @@ impl<'a> Known<'a> {
     /// account replaced.
     fn has_had(&self, it: &Pair) -> bool {
         self.now.contains(it) || self.named.contains(it) && self.host.earlier.contains(it)
+    }
+}
+
+/// The tokens that the clients of a session had from its servers.
+pub(crate) struct Taken<'a> {
+    history: &'a TransactionStore,
+    /// When each that a server took came first, by the place.
+    tokens: OnceCell<HashMap<(String, Pair), DateTime<Utc>>>,
+    /// What `gave` found.
+    given: AsyncMutex<HashMap<(String, Pair), bool>>,
+}
+
+impl<'a> Taken<'a> {
+    pub(crate) fn of(history: &'a TransactionStore) -> Self {
+        Self {
+            history,
+            tokens: OnceCell::new(),
+            given: AsyncMutex::default(),
+        }
+    }
+
+    /// Whether a client had a token from a server: an answer had it before it came first.
+    /// Any program can send one that somebody signed to try it, and a page that is for
+    /// everybody takes each. It comes out of no answer, but of one to a request that had it.
+    async fn gave(&self, place: &str, token: &Pair) -> bool {
+        // A server can have another time than this machine.
+        const WRONG_BY: chrono::Duration = chrono::Duration::minutes(5);
+        let at = (place.to_string(), token.clone());
+        let Some(first) = self.tokens().await.get(&at).copied() else {
+            return false;
+        };
+        let mut given = self.given.lock().await;
+        if let Some(is_given) = given.get(&at) {
+            return *is_given;
+        }
+        // It says when it was made, so few bodies are read.
+        let since = made(token).map(|made| made.min(first) - WRONG_BY);
+        let may_have = |it: &TransactionRecord| {
+            let is_in_time = since.is_none_or(|since| since <= it.started_at);
+            (it.response.is_some() && is_in_time && it.started_at <= first).then_some(it.id)
+        };
+        let ids: Vec<_> = self.history.ids().await.into_iter().map(Some).collect();
+        let ids = self.history.read_without_bodies(&ids, may_have).await;
+        let newest_first = ids.into_iter().flatten().rev().collect();
+        let text = credentials(&token.1).1.trim_matches('"').to_string();
+        let has_it = move |it: &TransactionRecord| {
+            let answer = it.response.as_ref();
+            let in_head = |it: &MessageRecord| it.headers.iter().any(|it| it.value.contains(&text));
+            answer.is_some_and(|it| in_head(it) || it.text_or_bytes().contains(&text))
+                && !Said::by(&it.editable_request()).text.contains(&text)
+        };
+        let ahead = |_, _, _: crate::store::ReadBodies| None::<()>;
+        let read = self.history.visit_with_bodies(
+            newest_first,
+            false,
+            ahead,
+            move |found, _, _, _, read| {
+                *found = *found || read().is_some_and(|it| has_it(&it));
+            },
+        );
+        let is_given = read.await.is_some_and(|(found, _)| found);
+        given.insert(at, is_given);
+        is_given
+    }
+
+    /// Reads all of the history, once and only when it is asked for.
+    async fn tokens(&self) -> &HashMap<(String, Pair), DateTime<Utc>> {
+        let read = |record: &TransactionRecord| {
+            let is_taken = !record.is_sent_by_sniper()
+                && record.status.is_some_and(|it| it < 400)
+                && !looks_signed_out(record);
+            let mut own = is_taken.then(|| who(&by_client(record).headers))?;
+            own.retain(|it| account(it).is_some());
+            // A Replace rule can have made it.
+            let sent = record.original_request.as_ref();
+            let sent = sent.map(|_| who(&record.request.headers));
+            own.retain(|it| sent.as_ref().is_none_or(|sent| sent.contains(it)));
+            let place = (!own.is_empty()).then(|| place_of(record).ok())??;
+            Some((place, own, record.started_at))
+        };
+        let all = async {
+            let ids: Vec<_> = self.history.ids().await.into_iter().map(Some).collect();
+            let found = self.history.read_without_bodies(&ids, read).await;
+            let mut tokens = HashMap::new();
+            for (place, own, at) in found.into_iter().flatten() {
+                for token in own {
+                    let first = tokens.entry((place.clone(), token)).or_insert(at);
+                    *first = at.min(*first);
+                }
+            }
+            tokens
+        };
+        self.tokens.get_or_init(|| all).await
     }
 }
 
@@ -875,6 +1099,38 @@ pub(crate) async fn newest(state: &AppState, name: &str, place: &str) -> Answer<
     state.sign_ins.headers(name, place)
 }
 
+/// What a check says where a request looks signed out that went out as `name`: which one
+/// Update would take. Nothing tells for sure that it is of the same account, so nothing
+/// takes it by itself. One that another name has or had is not.
+pub(crate) async fn newer_one(
+    state: &AppState,
+    session: &SessionContext,
+    name: &str,
+    place: &str,
+) -> Option<String> {
+    let home = state.sign_ins.session_of(name).ok()?;
+    let its = match home == session.id() {
+        true => "HTTP",
+        false => "HTTP of its session",
+    };
+    let home = state.session_in_memory(home).await?;
+    let old = state.sign_ins.with_host(name, place, Host::clone)?;
+    let newer = old.newer_in(&home.store).await?;
+    let new = identity(&by_client(&newer).headers);
+    let has_ended = |it: &Pair| ends(it).is_some_and(|at| at <= Utc::now());
+    let is_anothers = {
+        let saved = state.sign_ins.saved();
+        let others = each(&saved).filter(|(_, it)| it.name != name);
+        let mut hosts = others.flat_map(|(_, it)| &it.hosts);
+        hosts.any(|it| it.host == place && new.is_subset(&it.values()))
+    };
+    let is_help = new != identity(&old.headers) && !is_anothers && !new.iter().any(has_ended);
+    let number = newer.sequence;
+    is_help.then(|| {
+        format!("{its} has a newer sign-in in #{number}: if it is {name}'s, update {name}")
+    })
+}
+
 /// Gives a request the newest values of the sign-in whose own it has.
 pub(crate) async fn renew_as(
     state: &AppState,
@@ -925,13 +1181,20 @@ pub fn put(headers: &mut Vec<HeaderRecord>, sign_in: &[HeaderRecord]) {
 /// Gives a request the values that its sign-in has now, each in the place of
 /// the old one. What else it says stays, as `put` does not let it: a cookie that
 /// was changed to try it is what the request is about. So does a cookie against
-/// forgery: a sign-in does not have the header that must say the same. Of two
+/// forgery: a sign-in does not have the header that must say the same. So does one
+/// that is a word there or here: `acting_user` says as whom an admin works. Of two
 /// with one name either can be what is tried.
 pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
     let own = pairs(headers);
     let is_twice = |name: &str| own.iter().filter(|((it, _), _)| it == name).count() > 1;
+    let is_a_word = |(name, value): &Pair| {
+        let cookie = name.strip_prefix(COOKIE);
+        cookie.is_some_and(|name| !is_secret(name, value))
+    };
+    let was_a_word = |name: &str| own.iter().any(|(it, _)| it.0 == name && is_a_word(it));
     let new = pairs(sign_in).into_iter().filter(|(_, is_who)| *is_who);
-    let new = new.map(|(pair, _)| pair).filter(|it| !is_twice(&it.0));
+    let new = new.map(|(pair, _)| pair);
+    let new = new.filter(|it| !is_twice(&it.0) && !is_a_word(it) && !was_a_word(&it.0));
     let new: BTreeMap<String, String> = new.collect();
     for header in headers {
         let name = header.name.trim().to_ascii_lowercase();
@@ -948,6 +1211,14 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
         });
         header.value = cookies.collect::<Vec<_>>().join(";");
     }
+}
+
+/// Whether a request still has a value that `renew` replaced in `old`: a link, a header
+/// or a body can have to say the same, and an app that refuses the two says nothing then.
+pub(crate) fn is_renewed_in_part(old: &[HeaderRecord], request: &EditableRequest) -> bool {
+    let (old, now) = (identity(old), identity(&request.headers));
+    let said = Said::by(request);
+    old.difference(&now).any(|it| said.has(it))
 }
 
 /// The words that a token against forgery has in its name.
@@ -1415,7 +1686,7 @@ fn is_session((name, value): &Pair) -> bool {
 
 /// What a JSON Web Token says of its account: all that a new one for the same
 /// account has too. None when it names none.
-fn account(pair: &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn account(pair: &Pair) -> Option<Claims> {
     let mut claims = claims(pair)?;
     for name in ["iat", "exp", "nbf", "auth_time", "jti"] {
         claims.remove(name);
@@ -1442,8 +1713,10 @@ fn subjects(pairs: &BTreeSet<Pair>) -> BTreeSet<String> {
     subjects.map(|it| it.to_string()).collect()
 }
 
+type Claims = serde_json::Map<String, serde_json::Value>;
+
 /// What a JSON Web Token says.
-fn claims((_, value): &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn claims((_, value): &Pair) -> Option<Claims> {
     let token = credentials(value).1.trim_matches('"');
     let parts: Vec<_> = token.split('.').collect();
     let [_, claims, _] = parts[..] else {
@@ -1451,6 +1724,21 @@ fn claims((_, value): &Pair) -> Option<serde_json::Map<String, serde_json::Value
     };
     let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
     serde_json::from_slice(&claims).ok()
+}
+
+/// When a JSON Web Token ends, if it does.
+fn ends(token: &Pair) -> Option<DateTime<Utc>> {
+    time_in(token, "exp")
+}
+
+/// When it was made, if it says so.
+fn made(token: &Pair) -> Option<DateTime<Utc>> {
+    time_in(token, "iat")
+}
+
+fn time_in(token: &Pair, claim: &str) -> Option<DateTime<Utc>> {
+    let at = claims(token)?.get(claim)?.as_f64()?;
+    DateTime::from_timestamp(at as i64, 0)
 }
 
 fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {

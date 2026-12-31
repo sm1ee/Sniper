@@ -2339,7 +2339,10 @@ async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
     const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
-    // Written and closed before Sniper reads any of it.
+    // Written and closed before Sniper reads any of it: Sniper runs on this
+    // thread too, and on a busy machine the end of a connection can arrive after
+    // the request.
+    let both_arrive = || std::thread::sleep(Duration::from_millis(50));
     let at_once = [
         format!("GET http://{address}/plain"),
         "GET /named".to_string(),
@@ -2357,6 +2360,7 @@ async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
             .await
             .unwrap();
         client.shutdown().await.unwrap();
+        both_arrive();
         let mut nothing = Vec::new();
         client.read_to_end(&mut nothing).await.unwrap();
     }
@@ -2368,6 +2372,7 @@ async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
         let poll = format!("GET {path} HTTP/1.1\r\nHost: out.example.com\r\n\r\n");
         let mut client = send_through(proxy, poll).await;
         client.shutdown().await.unwrap();
+        both_arrive();
         let mut nothing = Vec::new();
         client.read_to_end(&mut nothing).await.unwrap();
     }
@@ -2375,6 +2380,7 @@ async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
     let inside = request("GET /tunnel", "\r\n");
     tunnel.write_all(inside.as_bytes()).await.unwrap();
     tunnel.shutdown().await.unwrap();
+    both_arrive();
 
     // Later: when the server has it, and while Intercept holds it.
     let mut client = send_through(proxy, plain_get(address, "/sent")).await;

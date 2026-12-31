@@ -7,7 +7,7 @@ use axum::{http::Uri, response::Html};
 use serde_json::json;
 
 use super::{
-    super::tests::{renewing, token, App, Stops, ADA, BOB},
+    super::tests::{from_before, renewing, token, with_a_newer_one, App, Stops, ADA, BOB},
     *,
 };
 use crate::{model::AROUND_NOTE, runtime::RuntimeSettingsUpdate};
@@ -261,6 +261,29 @@ async fn a_token_that_was_renewed_meanwhile_is_taken() {
     let (before, since) = seen.split_at(4);
     assert!(before.iter().all(|it| *it == token(1)));
     assert!(since.len() > 10 && since.iter().all(|it| *it == token(301)));
+}
+
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let (app, _, seen) = from_before(|_| forbidden()).await;
+    let request = refused(&app, PATH, 403, &[("cookie", &token(2))]).await;
+    let answer = run(&app, request, false).await.unwrap();
+    assert_eq!(answer["sign_in"], "ada", "{answer}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 10 && seen.iter().all(|it| *it == token(301)));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    // From before the newer sign-in.
+    let mut request = app.session.store.get(id).await.unwrap();
+    (request.id, request.status) = (Uuid::new_v4(), Some(403));
+    request.started_at -= chrono::Duration::hours(1);
+    let id = request.id;
+    app.session.store.insert(request).await;
+    let answer = run(&app, id, false).await.unwrap();
+    assert_eq!(answer["says"], format!("{says}."));
 }
 
 #[tokio::test]

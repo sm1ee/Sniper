@@ -32,6 +32,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{
+    access::Going,
     agent::Step,
     api,
     event_log::{count_of, requests_sent, EventLevel},
@@ -446,6 +447,10 @@ pub struct SentAtOnce {
     /// one that got no connection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_sent: Option<usize>,
+    /// How many had no answer yet when the person stopped it. Before the ends
+    /// went, `together` is 0 and the server has none of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<usize>,
     /// The most frequent first.
     pub answers: Vec<AnswerKind>,
 }
@@ -463,13 +468,14 @@ type Ended = (
     Result<crate::model::TransactionRecord, proxy::ReplaySendError>,
 );
 
-/// Sends them all, and comes back with their answers. Dropping it closes every
-/// connection.
+/// Sends them all, and comes back with their answers, or once the person stopped
+/// it with those that came. Dropping it closes every connection.
 pub(crate) async fn send(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     sends: Vec<AtOnceRequest>,
     by_agent: bool,
+    going: &Going,
 ) -> SentAtOnce {
     let asked = sends.len();
     let mut lanes: Vec<(AtOnceRequest, VecDeque<usize>)> = Vec::new();
@@ -535,6 +541,9 @@ pub(crate) async fn send(
     }
     let mut server_takes = None;
     let mut ended: Vec<Ended> = Vec::new();
+    let stop = going.stopped();
+    tokio::pin!(stop);
+    let mut is_stopped = false;
     let too_long = tokio::time::sleep(READY);
     tokio::pin!(too_long);
     loop {
@@ -571,16 +580,22 @@ pub(crate) async fn send(
             Some(end) = running.next() => {
                 moment.now().slots[end.0].ended = true;
                 ended.push(end);
+                going.has_sent_one();
             }
             () = moment.changed.notified() => {}
             () = &mut too_long => break,
+            () = &mut stop => {
+                is_stopped = true;
+                break;
+            }
         }
     }
     let (together, over) = {
         let mut now = moment.now();
-        now.open = true;
+        now.open = !is_stopped;
         Moment::wake(&mut now);
-        let held = now.slots.iter().filter(|slot| slot.held && !slot.ended);
+        let held = now.slots.iter();
+        let held = held.filter(|slot| now.open && slot.held && !slot.ended);
         let ways = |http2| {
             now.lanes.iter().any(|lane| {
                 lane.way
@@ -592,8 +607,15 @@ pub(crate) async fn send(
         (held.count(), over.collect::<Vec<_>>())
     };
     let answered_early = ended.iter().filter(|(_, end)| end.is_ok()).count();
-    while let Some(end) = running.next().await {
-        ended.push(end);
+    while !is_stopped {
+        tokio::select! {
+            end = running.next() => {
+                let Some(end) = end else { break };
+                ended.push(end);
+                going.has_sent_one();
+            }
+            () = &mut stop => is_stopped = true,
+        }
     }
     // A server can answer and read on. What it has not got yet goes with the
     // connections, and with the last answer there is nothing else to wait for.
@@ -602,7 +624,9 @@ pub(crate) async fn send(
             moment.changed.notified().await;
         }
     };
-    let _ = tokio::time::timeout(REST, rest).await;
+    if !is_stopped {
+        let _ = tokio::time::timeout(REST, rest).await;
+    }
     ended.sort_by_key(|(at, _)| *at);
     // A row has the host that its request went to.
     let row = ended.iter().find_map(|(_, end)| match end {
@@ -618,7 +642,9 @@ pub(crate) async fn send(
     if sends.iter().any(differs) {
         what += &format!(" and {}", count_of(asked - 1, "other"));
     }
-    let not_sent = Some(asked - ended.len()).filter(|not_sent| *not_sent > 0);
+    let some = |count: usize| Some(count).filter(|count| *count > 0);
+    let not_sent = some(asked - ended.len() - running.len());
+    let stopped = some(running.len());
     let answers = kinds(ended);
     let sent = SentAtOnce {
         session_id: session.id(),
@@ -628,6 +654,7 @@ pub(crate) async fn send(
         over,
         server_takes,
         not_sent,
+        stopped,
         answers,
     };
     log(session, &what, &sent).await;
@@ -687,6 +714,7 @@ async fn log(session: &SessionContext, what: &str, sent: &SentAtOnce) {
             None => format!("{} × no answer", kind.count),
         })
         .chain(sent.not_sent.map(|count| format!("{count} not sent")))
+        .chain(sent.stopped.map(|count| format!("{count} stopped")))
         .collect();
     let message = format!(
         "{} at the same moment, {what}: {}",
@@ -723,8 +751,12 @@ pub async fn start(
         Ok(owner) => owner,
         Err(response) => return response,
     };
+    let going = match Going::begin(&state, &headers) {
+        Ok(going) => going,
+        Err(response) => return response,
+    };
     let by_agent = crate::agent::is_from_agent(&headers);
-    let sent = send(&state, &session, sends, by_agent).await;
+    let sent = send(&state, &session, sends, by_agent, &going).await;
     if let Some(token) = api::agent_token(&headers) {
         tell(&state, token, &asked.requests, &sent);
     }

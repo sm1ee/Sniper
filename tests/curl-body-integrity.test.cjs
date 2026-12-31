@@ -291,17 +291,12 @@ test("shell syntax is imported as text without evaluating substitutions", () => 
   assert.deepEqual(Array.from(c.splitShellWords('"$HOME $(printf unsafe) `printf unsafe`"')), ['$HOME $(printf unsafe) `printf unsafe`']);
 });
 
-test("unsupported cURL body sources and captured binary or truncated bodies stay blocked", () => {
+test("unsupported cURL body sources and captured truncated bodies stay blocked", () => {
   for (const option of ["--data @fixture.txt", "--data-binary @fixture.txt", "--data-urlencode @fixture.txt"]) {
     assert.ok(c.parseCurlCommand(`curl https://example.com ${option}`).error);
   }
   assert.ok(c.parseCurlCommand("curl https://example.com --data-binary $'\\x01'").error);
   assert.equal(c.parseCurlCommand("curl https://example.com --data-raw '@literal'").body, "@literal");
-  for (const request of [
-    { body_preview: "AQ==", body_encoding: "base64" },
-    { body_preview: "partial", body_encoding: "utf8", preview_truncated: true },
-  ]) {
-    assert.equal(c.recordToFormat({ request }, "curl"), "");
-  }
-  assert.equal(toasts.length, 2);
+  assert.equal(c.recordToFormat({ request: { body_preview: "partial", body_encoding: "utf8", preview_truncated: true } }, "curl"), "");
+  assert.equal(toasts.length, 1);
 });

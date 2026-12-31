@@ -155,7 +155,7 @@ test("HTTP inspector renders zero duration and a missing response without invali
   ].map(key => [key, node()]));
   let notesHidden = null;
   els.notesPanel = { classList: { toggle(name, on) { assert.equal(name, "hidden"); notesHidden = on; } } };
-  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "recordProtocol"], {
+  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "renderInspectorValues", "nameValuePairs", "headerSaid", "startOfValue", "readableBase64", "recordProtocol"], {
     els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, renderViewTabs() {}, renderMessagePanes() {},
   });
   const record = Object.freeze({
@@ -218,6 +218,11 @@ test("drawing the WebSocket list again leaves the space just typed in its search
   c.websocketFilterIsActive = () => false;
   c.renderWebsocketSessionTable([]);
   assert.equal(els.wsHideClosed.hidden, true);
+  // A session that was just opened has not read its list.
+  assert.match(els.websocketTableBody.innerHTML, /Loading WebSocket connections…/);
+  state.websocketPaging = { loading: false, querySignature: "read" };
+  c.renderWebsocketSessionTable([]);
+  assert.match(els.websocketTableBody.innerHTML, /No WebSocket connections yet/);
 });
 
 for (const duration_ms of [null, 0, 1250]) {

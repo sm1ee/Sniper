@@ -24,6 +24,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -31,10 +33,13 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` は、リクエストをReplayタブで開くだけで、何も送信しません。送信するのは `replay send` です。Fuzzerのテンプレートでは、ペイロードに置き換える部分の両側に `§` を付けます。
 
 TCP・UDPリレーは `sniper-cli tcp` 配下にあります。詳細は [TCP・UDPリレーガイド](../../guides/tcp-relay.md) を参照してください。
 
@@ -112,7 +117,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findingsとイベントログ
 
-`findings` と `event-log` コマンドは、`findings add`、`retest`、`check-inputs`、`guess-parameters`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
+`findings` と `event-log` コマンドは、`findings add`、`retest`、`check-inputs`、`guess-parameters`、`edit`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
 
 `findings report` は検出結果をMarkdownで出力します。内容は [Findings](http-debugging.md#findings-in-the-history) の **Copy report** と同じです。サインインに使うと名前から分かる値は `[hidden]` に置き換わり、ファイル、シークレット、エラーのボディは省かれます。
 
@@ -131,10 +136,12 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 リクエストのメニューにある検査には、コマンドもあります。それぞれが何を送るかと、結果の意味は、リンク先を参照してください。出力に `says` があれば、それが結果を文で表したものです。`finding` は、その検査が記録した検出結果です。
 
 - [`findings check-inputs`](http-debugging.md#checking-the-values-of-a-request)：POSTのようにデータを変える可能性があるリクエストには `--can-change` が必要です。`values` の各項目に付く `came` は、`reacts`、`nothing`、`unclear` のどれかです。`tries` と `addresses` には、ほかに何を送るか、リクエスト内のパスワードにどのような危険があるか、何を試さないかが入ります。
-- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。
+- [`findings guess-parameters`](http-debugging.md#guessing-parameters)：`values` には効果のあった名前が入り、`came` は `changes`、`comes_back`、`unclear` のどれかです。`from_the_cache` は、ヘッダーの値をキャッシュがほかの人に返したときの、HTTP履歴の行です。
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) と [`access around`](http-debugging.md#trying-ways-around-a-403)：`--dry-run` は、送信する件数を示します。
-- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) と [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` は `found`、`not_found`、`unclear` のどれかで、`shown_by` はそれを示すリクエストです。
+- [`access other-site`](http-debugging.md#trying-a-request-as-another-site) と [`access token`](http-debugging.md#checking-the-token-of-a-request)：`came` は `found`、`not_found`、`unclear` のどれかで、`shown_by` はそれを示すリクエストです。書き込みの場合、`asks` はOPTIONSを送る回数です。`--ask-only` を付けると、書き込み自体は送りません。
 - [`access change --as-another-site`](http-debugging.md#as-another-site)：`says` はなく、検出結果も記録しません。`--dry-run` の `goes` は書き込みの送り方と外すものを、`went` は実際の送り方を示します。`verdict` は `sent` で、結果は `why` と `changes` に入ります。
+
+`findings edit` は、検出結果の重要度（`--severity`）とメモ（`--note`）を変更します。誰かが追加した検出結果では、タイトル（`--title`）も変更できます。指定しなかったものはそのまま残り、空のメモを指定するとメモが消えます。変更前の内容は、`findings get` の `original` に入ります。
 
 `findings hide` は、検出結果を一覧と件数から外します。再スキャンしても戻りません。`findings list --hidden` で非表示のものを一覧し、`findings unhide` で1件ずつ戻します。
 

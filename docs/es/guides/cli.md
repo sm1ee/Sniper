@@ -35,6 +35,8 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli capture http replay --id <id> --yes
 sniper-cli scope set-scope --pattern '*.example.com' --yes
 sniper-cli scope set-scope --block-out-of-scope true --yes
+sniper-cli fuzzer set-template --request-file request.txt --yes
+sniper-cli fuzzer set-payloads --file payloads.txt --yes
 sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
@@ -42,10 +44,15 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
+
+`capture http replay` abre la petición en una pestaña de Replay y no envía nada;
+`replay send` la envía. En una plantilla del Fuzzer, `§` va a ambos lados de lo
+que sustituyen los payloads.
 
 El relé TCP y UDP está en `sniper-cli tcp`; consulta la
 [guía de relé TCP y UDP](../../guides/tcp-relay.md).
@@ -190,8 +197,8 @@ la respuesta está en `error.details.record` (`error.details.attack` con
 ## Hallazgos y registro de eventos
 
 Los comandos `findings` y `event-log`, salvo `findings add`, `retest`,
-`check-inputs`, `guess-parameters`, `hide` y `unhide`, solo leen y no necesitan
-`--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
+`check-inputs`, `guess-parameters`, `edit`, `hide` y `unhide`, solo leen y no
+necesitan `--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
 ella; `call` devuelve el ID usado en `meta.session_id`. Las listas devuelven las
 100 entradas más recientes por defecto, `--limit` debe ser positivo y no hay
 paginación. `findings get` devuelve la evidencia tal como se capturó, sin
@@ -238,17 +245,25 @@ escribió la comprobación:
   que lleve la petición y qué no se prueba.
 - [`findings guess-parameters`](http-debugging.md#guessing-parameters): `values`
   contiene los nombres que hicieron algo, y `came` es `changes`, `comes_back` o
-  `unclear`.
+  `unclear`. `from_the_cache` es la fila en la que una caché dio a otros el
+  valor de una cabecera.
 - [`access check`](http-debugging.md#checking-who-else-gets-the-same) y
   [`access around`](http-debugging.md#trying-ways-around-a-403): `--dry-run`
   cuenta lo que envían.
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site) y
   [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` es
   `found`, `not_found` o `unclear`, y `shown_by`, la petición que lo demuestra.
+  Para una escritura, `asks` es cuántas veces sale OPTIONS, y con `--ask-only` la
+  escritura no se envía.
 - [`access change --as-another-site`](http-debugging.md#as-another-site) no
   tiene `says` y no escribe ningún hallazgo. `goes`, con `--dry-run`, indica
   cómo sale la escritura y qué no se envía, y `went`, cómo salió. `verdict` es
   `sent`, y `why` y `changes` indican qué ocurrió.
+
+`findings edit` cambia la severidad de un hallazgo (`--severity`) y su nota
+(`--note`), y el título (`--title`) de uno que añadió alguien. Lo que no indicas
+se conserva, y una nota vacía quita la nota. `findings get` muestra en
+`original` lo que había antes.
 
 `findings hide` saca un hallazgo de la lista y del recuento, y ningún nuevo
 análisis lo recupera. `findings list --hidden` lista los ocultos, y

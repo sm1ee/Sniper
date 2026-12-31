@@ -47,6 +47,11 @@ directory. Without its own `SNIPER_DATA_DIR`, an instance either refuses to
 start (`another Sniper runtime is already using data dir ...`) or, if nothing
 else is running, attaches to the operator's real session.
 
+The commands use a release build: run `cargo build --release --bins` in a
+checkout first, and write `./target/release/sniper-cli` for `sniper-cli`. With
+an installed copy, write `sniper-server` on macOS and `sniper` elsewhere for
+`./target/release/sniper`.
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-harness \
 SNIPER_UI_ADDR=127.0.0.1:18927 \
@@ -98,7 +103,8 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 `api.body` is what the call sends. A dry run does not read a file or stdin, so
 lines that come from one are named there, not shown. `--pattern` and
 `--exclude` each replace their list; a pattern that names no host is refused
-before anything is sent.
+before anything is sent. A pattern has no port and no path: this one covers every port
+of `127.0.0.1`, and `note` says so in the answer once you apply it.
 
 Instead of `--api`, the CLI can take `SNIPER_API_ADDR=http://127.0.0.1:18927`,
 or `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, from which it finds the running
@@ -146,7 +152,7 @@ clients on another host, which need the one-time token Sniper prints at startup.
 
 ## Limits
 
-- Use the headless `sniper` binary in a harness.
+- Use the headless `sniper` binary (`sniper-server` on macOS) in a harness.
 - `sniper-cli` does not start an instance. It exits with `API_UNAVAILABLE` when
   nothing is listening.
 - Parallel harness instances need one data directory and one port pair each.

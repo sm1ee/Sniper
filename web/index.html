@@ -339,6 +339,27 @@
                         <dl class="summary-list" id="summaryList"></dl>
                       </div>
                     </section>
+                    <section class="inspector-section hidden" id="querySection">
+                      <button class="section-toggle" type="button">
+                        <span>Query</span>
+                        <span class="section-count">0</span>
+                      </button>
+                      <div class="section-body"></div>
+                    </section>
+                    <section class="inspector-section hidden" id="formSection">
+                      <button class="section-toggle" type="button">
+                        <span>Form</span>
+                        <span class="section-count">0</span>
+                      </button>
+                      <div class="section-body"></div>
+                    </section>
+                    <section class="inspector-section hidden" id="cookiesSection">
+                      <button class="section-toggle" type="button">
+                        <span>Cookies</span>
+                        <span class="section-count">0</span>
+                      </button>
+                      <div class="section-body"></div>
+                    </section>
                     <section class="inspector-section">
                       <button class="section-toggle" type="button">
                         <span>Request headers</span>
@@ -820,6 +841,7 @@
                         <button class="context-menu-item" id="findingsDetailJump" type="button" role="menuitem">Show in HTTP</button>
                         <button class="context-menu-item" id="findingsDetailOtherSite" type="button" role="menuitem" hidden>Try as another site…</button>
                         <button class="context-menu-item" id="findingsDetailSendFuzzer" type="button" role="menuitem" data-shortcut="mod+i">Send to Fuzzer</button>
+                        <button class="context-menu-item" id="findingsDetailEdit" type="button" role="menuitem">Edit…</button>
                         <button class="context-menu-item" id="findingsDetailHide" type="button" role="menuitem">Hide</button>
                       </div>
                     </details>
@@ -2182,6 +2204,7 @@
               <input id="filterPort" type="text" placeholder="443" />
             </label>
             <label class="settings-toggle"><input id="filterHideBrowserRequests" type="checkbox" checked /><span>Hide browser requests</span></label>
+            <label class="settings-toggle"><input id="filterSentByChecks" type="checkbox" checked /><span>Show requests sent by checks</span></label>
           </section>
         </div>
 
@@ -2596,6 +2619,7 @@
         <div class="context-menu-divider"></div>
         <div class="context-menu-section">
           <button class="context-menu-item" data-pane-action="report-finding">Copy report</button>
+          <button class="context-menu-item" id="paneEditFinding" data-pane-action="edit-finding">Edit…</button>
           <button class="context-menu-item" data-pane-action="hide-finding">Hide</button>
         </div>
       </div>

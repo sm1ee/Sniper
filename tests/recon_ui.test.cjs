@@ -1174,7 +1174,7 @@ for (const phase of ["fetch", "json", "error body"]) {
         reconController: f.controller, currentSessionId: () => f.session,
         // The full production reset is stopped immediately after its UI owner
         // hooks, before unrelated replay cleanup or state-saving machinery.
-        clearReplaySendInFlight() { throw reachedLegacyReset; }, takeBackReplaySends() {}, keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
+        clearReplaySendInFlight() { throw reachedLegacyReset; }, takeBackReplaySends() {}, keepPlace() {}, keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
         fetch: async path => {
           assert.ok(["/api/sessions", "/api/workspace-state?session_id=a"].includes(path));
           return { ok: true, json: async () => path === "/api/sessions"
@@ -1189,7 +1189,7 @@ for (const phase of ["fetch", "json", "error body"]) {
         cloneWorkspaceSnapshotForBaseline: value => value,
         scheduleWorkspaceStateSave: forbidden("workspace save"), cleanupWsReplayTab: forbidden("replay cleanup"),
         cleanupWsReplayTabsBeforeStateReset: forbidden("pre-reset cleanup"),
-        loadTransactions: async () => { throw historyFailure; },
+        loadTransactionsWhereLeft: async () => { throw historyFailure; },
         // The other panels are read and drawn all the same; none of them is Recon's.
         ...Object.fromEntries(["loadIntercepts", "loadResponseIntercepts", "loadInterceptRules", "loadWebsockets", "loadEventLog",
           "loadMatchReplaceRules", "loadSequences", "loadTargetSiteMap", "refreshScannerQuickToggle"].map(name => [name, async () => {}])),

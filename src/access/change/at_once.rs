@@ -128,6 +128,7 @@ fn says(sent: &SentAtOnce, seen: &Judged, look: &Look) -> String {
         })
         .collect();
     answers.extend(sent.not_sent.map(|count| format!("{count} not sent")));
+    answers.extend(sent.stopped.map(|count| format!("{count} stopped")));
     let seen = what_changed(seen, look);
     format!("{}. {}.", answers.join(", "), seen.trim_end_matches('.'))
 }
@@ -271,10 +272,8 @@ async fn go(sends: Vec<AtOnceRequest>, looking: &mut Looking) -> (Option<SentAtO
     let wrote = sends.iter().flat_map(|it| forged::all_sent(&it.request));
     let wrote = wrote.map(|it| it.1).collect();
     let by_agent = sender.agent.is_some();
-    let sent = at_once::send(&sender.state, &sender.session, sends, by_agent).await;
-    let went = sent.answers.iter().map(|kind| kind.transaction_ids.len());
-    let progress = &sender.going.progress.sent;
-    progress.fetch_add(went.sum(), Ordering::Relaxed);
+    let (state, session, going) = (&sender.state, &sender.session, &sender.going);
+    let sent = at_once::send(state, session, sends, by_agent, going).await;
     // A queue can have done half of them by the last answer, and the amount is
     // what tells.
     tokio::time::sleep(LATER).await;

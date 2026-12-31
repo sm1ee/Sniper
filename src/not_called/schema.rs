@@ -20,7 +20,11 @@ const MAX_FIELDS: usize = 500;
 const MAX_SELECTION: usize = 16 * 1024;
 
 /// The schema of an answer, or of a file that has what stands in its `data`.
+/// Several questions in one request have a list of answers.
 pub(crate) fn of(document: &Value) -> Option<&Value> {
+    if let Some(answers) = document.as_array() {
+        return answers.iter().find_map(of);
+    }
     let schema = document.pointer("/data/__schema");
     let schema = schema.or_else(|| document.get("__schema"));
     schema.filter(|it| it.is_object())
@@ -384,6 +388,9 @@ pub(crate) mod tests {
     fn a_part_of_a_schema_is_read_too() {
         let whole = shop();
         assert_eq!(read(&whole["data"]).0, read(&whole).0);
+        // Several questions in one request are answered by a list.
+        let among = json!([{ "data": { "me": null } }, whole, { "data": null }]);
+        assert_eq!(read(&among).0, read(&whole).0);
         let bare = json!({ "__schema": { "types": [
             { "name": "Query", "fields": [{ "name": "me" }] },
             { "name": "Mutation", "fields": [{ "name": "wipe" }] },
@@ -395,6 +402,7 @@ pub(crate) mod tests {
             json!({ "__schema": null }),
             json!({ "data": null }),
             json!([]),
+            json!([{ "data": { "__schema": null } }, 7]),
         ] {
             assert!(of(&none).is_none());
         }

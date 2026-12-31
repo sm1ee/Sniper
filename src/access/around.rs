@@ -23,9 +23,11 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    credentials, ended_early, is_conditional, named, random_name, session_load_error,
+    credentials, ended_early, is_conditional, named,
+    plan::only_reads,
+    random_name, session_load_error,
     verdict::{graphql_error, in_body, is_time_spent, judge, visible, Verdict, SIGNED_OUT},
-    wait_for, with_why, AccessAnswer, Sender, Sent,
+    wait_for, with_newer, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
@@ -36,7 +38,7 @@ use crate::{
     scanner::percent_decode,
     scope::is_host_in_scope,
     session::SessionContext,
-    sign_ins::{self, looks_signed_out, may_sign_in, place_of},
+    sign_ins::{self, looks_signed_out, may_sign_in, place_of, Taken},
     state::AppState,
 };
 
@@ -245,7 +247,9 @@ impl TryAround {
         let place = place_of(&captured)?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
-        let sign_in = state.sign_ins.had(&request.headers, &place);
+        let taken = Taken::of(&session.store);
+        let (sign_ins, reads) = (&state.sign_ins, only_reads(&captured));
+        let sign_in = sign_ins.goes_on_as(&request, &place, reads, &taken).await;
         if let Some(name) = &sign_in {
             sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
         }
@@ -608,6 +612,12 @@ impl Run {
         }
     }
 
+    async fn not_refused(&self, sent: &Sent, was: u16) -> Option<String> {
+        let Sender { state, session, .. } = &self.sender;
+        let why = self.plan.not_refused(sent, was)?;
+        Some(with_newer(state, session, self.who, &self.plan.place, why).await)
+    }
+
     async fn renewed(&self, request: &EditableRequest) -> EditableRequest {
         sign_ins::renewed(&self.sender.state, self.who, &self.plan.place, request).await
     }
@@ -630,7 +640,7 @@ impl Run {
             Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => return Ok(ended(&self, ended_early("", &why, self.sent))),
         };
-        if let Some(why) = self.plan.not_refused(&first, self.plan.status) {
+        if let Some(why) = self.not_refused(&first, self.plan.status).await {
             return Ok(ended(&self, why));
         }
         let Some(refusal) = first.record.map(Arc::new) else {
@@ -684,7 +694,7 @@ impl Run {
             for _ in 0..times.min(most - self.sent) {
                 match self.send(&refused).await {
                     Ok(last) => {
-                        if let Some(why) = self.plan.not_refused(&last, was) {
+                        if let Some(why) = self.not_refused(&last, was).await {
                             return Ok(ended(&self, why));
                         }
                     }
@@ -817,6 +827,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,

@@ -1083,7 +1083,7 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
         }
         sends.extend(Destination::all(request, None));
     }
-    let title = short(&plan.finding.title, 80);
+    let title = short(plan.finding.title_now(), 80);
     let count: usize = all().map(|(_, times, _)| times).sum();
     let mut act = Act::asks(
         format!("Send {count} requests to check “{title}”?"),
@@ -1337,6 +1337,14 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         (None, false) if asked.another_site => " as a page of another site".to_string(),
         (None, false) => String::new(),
     };
+    let left = match plan.left_out() {
+        Some(name) => {
+            let shown = without_values(state, session, vec![(name.to_string(), 0)]).await;
+            format!(" without {}", short(&shown[0], 80))
+        }
+        None => String::new(),
+    };
+    let whom = format!("{whom}{left}");
     // The write as it goes out, so that the card names who it signs in.
     let shown = without_values(state, session, vec![as_replayed(&plan.write)]).await;
     let (head, body) = on_the_card(&shown[0], VALUE);
@@ -1352,7 +1360,7 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         detail += &format!("Also sends {}\n\n", cut(&shown[0], VALUE));
     }
     if let Some(goes) = plan.goes() {
-        let shown = without_values(state, session, vec![(goes.to_string(), 0)]).await;
+        let shown = without_values(state, session, vec![(goes, 0)]).await;
         detail += &format!("{}\n\n", cut(&shown[0], LINE));
     }
     detail += &look.line(&plan.place, |it| cut(it, VALUE));
@@ -1414,16 +1422,43 @@ async fn other_site(
         return Ok(Act::free(""));
     }
     let plan = asked.plan(session, state).await?;
-    let request = line(&plan.request.request, None);
+    let sent = &plan.request.request;
+    let request = line(sent, None);
+    let (mut what, mut detail) = ("a request".to_string(), request.clone());
+    match plan.asks() {
+        Some(asks) => {
+            let times = match asks {
+                1 => "once".to_string(),
+                _ => format!("{asks} times"),
+            };
+            let then = match plan.sends() > asks {
+                true => {
+                    what = format!("a {}", sent.method);
+                    let body = bodies(state, session, [sent].into_iter()).await;
+                    detail += &format!("\n\n{}\n\n", cut(&body[0], VALUE));
+                    format!(", then the {} once", sent.method)
+                }
+                false => {
+                    detail += "\n";
+                    String::new()
+                }
+            };
+            detail += &format!("OPTIONS {times}{then} at most");
+            if let Some(goes) = plan.goes() {
+                detail += &format!("\n{goes}");
+            }
+        }
+        None => {
+            let count = count_of(plan.sends(), "request");
+            detail += &format!("\nAt most {count}, one after the other");
+        }
+    }
     let mut act = Act::asks(
-        format!("Try a request at {} as another site?", plan.place),
+        format!("Try {what} at {} as another site?", plan.place),
         "Send",
         format!("Tried {} as another site", short(&request, 200)),
     )
-    .detail(format!(
-        "{request}\nAt most {}, one after the other",
-        count_of(plan.sends(), "request")
-    ))
+    .detail(detail)
     .on("history")
     .reading(plan.reads())
     .sending(Destination::all(&plan.request.request, None))
@@ -1511,7 +1546,7 @@ async fn guess_parameters(
     }
     let plan = asked.plan(session, state).await?;
     let request = line(&plan.request.request, None);
-    let more: String = plan.warns().map(|it| it + "\n").unwrap_or_default();
+    let more: String = plan.tries().into_iter().map(|it| it + "\n").collect();
     let mut act = Act::asks(
         format!("Guess parameters at {}?", plan.place),
         "Send",
@@ -2601,10 +2636,11 @@ pub async fn read_act(
             let place = |it: &ScannerFinding| format!("{}{}", it.host, it.path);
             let (what, detail) = match &found[..] {
                 [] => return Err("There is no such finding.".to_string()),
-                [one] => (format!("“{}”", short(&one.title, 120)), place(one)),
+                [one] => (format!("“{}”", short(one.title_now(), 120)), place(one)),
                 all => {
-                    let line =
-                        |it: &ScannerFinding| format!("{}, {}", short(&it.title, 120), place(it));
+                    let line = |it: &ScannerFinding| {
+                        format!("{}, {}", short(it.title_now(), 120), place(it))
+                    };
                     let lines: Vec<_> = all.iter().map(line).collect();
                     (format!("{} findings", all.len()), lines.join("\n"))
                 }
@@ -2621,6 +2657,41 @@ pub async fn read_act(
             act.risky = hides;
             act.needs_person = hides.then_some("In Never ask only the person hides a finding.");
             act.detail(detail).on("findings")
+        }
+        ("POST", ["findings", "edit"]) => {
+            let finding = session.scanner.get(read(&body["id"])?).await;
+            let finding = finding.ok_or("There is no such finding.")?;
+            let mut next = finding.clone();
+            next.edit = finding.edit_with(read(body)?)?;
+            if next.edit == finding.edit {
+                return Err("The finding says that already.".to_string());
+            }
+            let mut lines = vec![format!("{}{}", finding.host, finding.path)];
+            let mut line = |what: &str, had: String, has: String| {
+                if had != has {
+                    lines.push(format!("{what}\n− {had}\n+ {has}"));
+                }
+            };
+            let texts = |it: &ScannerFinding| (it.detail_now().0.into(), it.detail_now().1.into());
+            let ((had, had_note), (has, has_note)) = (texts(&finding), texts(&next));
+            line("Title", finding.title_now().into(), next.title_now().into());
+            line(
+                "Severity",
+                format!("{:?}", finding.severity_now()),
+                format!("{:?}", next.severity_now()),
+            );
+            line("Note", had, has);
+            line("Note", had_note, has_note);
+            let title = short(finding.title_now(), 120);
+            Act::asks(
+                format!("Change “{title}”?"),
+                "Change",
+                format!("Changed “{title}”"),
+            )
+            .detail(lines.join("\n"))
+            .reading(json!(finding.edit))
+            .risky()
+            .on("findings")
         }
         ("POST", ["findings", id, "retest"]) => {
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;

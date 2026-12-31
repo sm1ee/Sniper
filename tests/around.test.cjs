@@ -92,6 +92,11 @@ async function dialog(answer, preview = () => plan, show = open) {
   return it;
 }
 
+test("it says as whom it goes out", async () => {
+  const it = await dialog(() => found, () => ({ ...plan, sign_in: "ada" }));
+  assert.equal(it.lines()[1], "At most 50 requests, one after the other, as ada.");
+});
+
 test("it counts first, sends once, and lists only what got through", async () => {
   const it = await dialog(() => found);
   assert.deepEqual(it.lines(), ["GET /admin/users?all=1 answers 403.", "At most 50 requests, one after the other."]);

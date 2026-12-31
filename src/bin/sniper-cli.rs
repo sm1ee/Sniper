@@ -40,7 +40,7 @@ use sniper::{
     runtime_state::{load_runtime_state, remove_runtime_state_if_matches, RuntimeStateSnapshot},
     scanner::{
         scanner_config_token, validate_custom_rule, validate_scanner_config, CustomRule,
-        FindingSummary, ScannerConfigSnapshot, ScannerFinding, Severity, BUILTIN_RULES,
+        FindingSummary, ReadFinding, ScannerConfigSnapshot, Severity, BUILTIN_RULES,
         MAX_SCANNER_FIELD_BYTES,
     },
     sequence::{SequenceDefinition, SequenceRunRecord, SequenceRunSummary},
@@ -75,6 +75,7 @@ struct SessionIdArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct SessionItemIdArgs {
+    /// Its ID, from the `list` beside this command.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -92,6 +93,7 @@ struct FindingReportArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct FindingRetestArgs {
+    /// The finding, by its ID from `findings list`.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -109,6 +111,7 @@ struct FindingAddArgs {
     /// The problem in one line
     #[arg(long)]
     title: String,
+    /// How bad it is.
     #[arg(long, value_parser = SEVERITIES)]
     severity: String,
     /// What is wrong, how to repeat it, and what an attacker gets
@@ -130,6 +133,50 @@ struct FindingAddArgs {
     shows: Vec<Shows>,
     #[arg(long)]
     session_id: Option<Uuid>,
+}
+
+/// What a flag leaves out stays as it is.
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingEditArgs {
+    /// Its ID, from `findings list`
+    #[arg(long)]
+    id: Uuid,
+    /// The problem in one line. Only a finding that was added takes another one
+    #[arg(long)]
+    title: Option<String>,
+    /// How bad it is
+    #[arg(long, value_parser = SEVERITIES)]
+    severity: Option<String>,
+    /// A note beside what the rule says, or the detail of a finding that was
+    /// added. An empty one takes it away
+    #[arg(long)]
+    note: Option<String>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+impl FindingEditArgs {
+    fn check(&self) -> Result<()> {
+        if self.title.is_none() && self.severity.is_none() && self.note.is_none() {
+            bail!("provide at least one of --title, --severity, or --note");
+        }
+        Ok(())
+    }
+
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        let mut body = json!({ "session_id": session_id, "id": self.id });
+        let changes = [
+            ("title", &self.title),
+            ("severity", &self.severity),
+            ("note", &self.note),
+        ];
+        for (name, value) in changes {
+            if let Some(value) = value {
+                body[name] = json!(value);
+            }
+        }
+        body
+    }
 }
 
 const SEVERITIES: [&str; 5] = ["info", "low", "medium", "high", "critical"];
@@ -243,12 +290,14 @@ struct HistoryCompareArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct EntityIdArgs {
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     id: Uuid,
 }
 
 #[derive(Args, Debug, Clone, Serialize)]
 struct SessionSwitchArgs {
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     id: Uuid,
     /// Cut what still runs in the session the proxy records into now, such as
@@ -266,10 +315,11 @@ impl SessionSwitchArgs {
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct ServiceMapEvidenceIdArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Complete unchanged token from Service Map for exactly one retained row.
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_evidence_id)]
     evidence_id: String,
 }
@@ -283,27 +333,31 @@ type ServiceMapHtmlGeneratorsArgs = ServiceMapEvidenceIdArgs;
 struct SessionLimitArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// How many rows, the newest first.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct RequiredSessionIdArgs {
-    /// Explicit session UUID; this command never switches sessions.
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     session_id: Uuid,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct EnabledArgs {
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
 struct IdNameArgs {
+    /// The session, by its ID from `session list`.
     #[arg(long)]
     id: Uuid,
+    /// Its new name.
     #[arg(long)]
     name: String,
 }
@@ -315,10 +369,13 @@ struct HistoryTargetActionArgs {
     id: String,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// http or https; as it was captured unless given.
     #[arg(long)]
     scheme: Option<String>,
+    /// The server to send it to; the one it was captured from unless given.
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     #[command(flatten)]
@@ -400,24 +457,41 @@ struct CliOutputContext {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "sniper-cli", version = env!("CARGO_PKG_VERSION"), about = "Operate a local Sniper proxy through its JSON API.", after_help = SAVED_READ_QUICK_START)]
+#[command(name = "sniper-cli", version = env!("CARGO_PKG_VERSION"), about = "Operate a local Sniper proxy through its JSON API.", after_help = SAVED_READ_QUICK_START, mut_subcommands = with_session_help)]
 struct Cli {
+    /// The address of Sniper's window, such as http://127.0.0.1:18889. Without it,
+    /// the one in SNIPER_API_ADDR, or the Sniper that runs on this machine.
     #[arg(long, global = true)]
     api: Option<String>,
 
+    /// How the JSON is printed: over many lines, or on one.
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Pretty)]
     output: OutputFormat,
 
-    /// Preview the CLI/API plan without applying a write or sending traffic.
+    /// Say what the command would do, and neither change nor send anything.
     #[arg(long, global = true, conflicts_with = "yes")]
     dry_run: bool,
 
-    /// Confirm a side-effecting operation that can delete, forward, or send traffic.
+    /// Do it. A command that changes, deletes or sends something is refused without
+    /// this or --dry-run.
     #[arg(long, global = true)]
     yes: bool,
 
     #[command(subcommand)]
     command: Command,
+}
+
+/// Nearly every command has this option, and it is the same in each.
+fn with_session_help(command: clap::Command) -> clap::Command {
+    let help = |option: clap::Arg| match option.get_help() {
+        None if option.get_id() == "session_id" => match option.is_required_set() {
+            true => option.help("The session, by its ID from `session list`"),
+            false => option
+                .help("The session, by its ID from `session list`; the active one unless given"),
+        },
+        _ => option,
+    };
+    command.mut_args(help).mut_subcommands(with_session_help)
 }
 
 fn parse_nonzero_usize(value: &str) -> std::result::Result<usize, String> {
@@ -452,12 +526,17 @@ enum Command {
     /// Show one operation's input or output JSON Schema offline.
     Schema {
         #[arg(value_enum)]
+        /// What it takes, or what it answers.
         kind: SchemaKind,
+        /// A name from `manifest`.
         operation: String,
     },
     /// Example inputs for one operation, or for every operation when none is named.
-    Examples { operation: Option<String> },
-    /// Invoke an operation by canonical manifest name.
+    Examples {
+        /// A name from `manifest`.
+        operation: Option<String>,
+    },
+    /// Run an operation by its name in `manifest`, with JSON as its input.
     #[command(after_help = SAVED_READ_QUICK_START)]
     Call(CallArgs),
     /// Sessions: list, create, switch, rename and delete them, their groups and
@@ -472,17 +551,19 @@ enum Command {
         #[command(subcommand)]
         command: CaptureCommand,
     },
-    /// Read stored passive findings; list summaries before opening sensitive evidence.
+    /// Findings: list, read, add, hide and report them, send one again, and check a
+    /// request for more.
     Findings {
         #[command(subcommand)]
         command: FindingsCommand,
     },
-    /// Discover endpoints with explicit scope and provider consent; list retained evidence.
+    /// Recon: look for the endpoints of a site, and list what was found.
     Recon {
         #[command(subcommand)]
         command: ReconCommand,
     },
-    /// Manage session-scoped passive regex rules for captured response previews and headers.
+    /// The passive scanner, which looks for problems in captured traffic and sends
+    /// nothing: its switch, its rules and your own.
     Scanner {
         #[command(subcommand)]
         command: ScannerCommand,
@@ -522,7 +603,7 @@ enum Command {
         #[command(subcommand)]
         command: agent::AgentCommand,
     },
-    /// Read stored session event messages.
+    /// The Logger: what Sniper did, and what went wrong.
     #[command(name = "event-log")]
     EventLog {
         #[command(subcommand)]
@@ -582,6 +663,7 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct CallArgs {
+    /// A name from `manifest`.
     operation: String,
     /// JSON object, @file path, or - for stdin. Omit for {}.
     #[arg(long)]
@@ -647,11 +729,12 @@ enum CaptureCommand {
 
 #[derive(Subcommand, Debug)]
 enum FindingsCommand {
-    /// List newest stored summaries, without detail, evidence, or captured bodies.
+    /// List the findings, the newest first, without their detail and evidence.
     List(FindingListArgs),
-    /// Read one stored finding, including potentially sensitive detail and evidence.
+    /// Read one finding with its detail and evidence, which can have a password or a
+    /// token in it.
     Get(SessionItemIdArgs),
-    /// Count all findings currently retained in the session.
+    /// Count the findings of a session.
     Count(SessionIdArgs),
     /// Print findings as a report in Markdown, without the values whose name says that
     /// they sign in.
@@ -668,6 +751,9 @@ enum FindingsCommand {
     /// Send names in one GET or HEAD that nothing shows it takes, and list
     /// those that do something. With --dry-run, count the requests.
     GuessParameters(FindingGuessArgs),
+    /// Change the severity of a finding, its note or, where it was added, its
+    /// title. A rescan keeps that.
+    Edit(FindingEditArgs),
     /// Take a finding out of the list. A rescan does not bring it back.
     Hide(SessionItemIdArgs),
     /// Put a hidden finding back into the list.
@@ -676,11 +762,12 @@ enum FindingsCommand {
 
 #[derive(Subcommand, Debug)]
 enum ReconCommand {
-    /// Read this session's complete retained Recon inventory and job statuses.
+    /// List the endpoints that Recon has found in a session, and its jobs.
     List(RequiredSessionIdArgs),
-    /// Start asynchronous network discovery; requires --dry-run or --yes.
+    /// Start a job that looks for endpoints, and come back at once. `recon list` has
+    /// what it finds.
     Start(ReconStartArgs),
-    /// Cancel local work for this exact job; an accepted urlscan scan cannot be recalled.
+    /// Stop a job. A scan that urlscan has accepted goes on there.
     Stop(ReconStopArgs),
 }
 
@@ -688,6 +775,7 @@ enum ReconCommand {
 struct ReconStopArgs {
     #[arg(long)]
     session_id: Uuid,
+    /// The job, by its ID from `recon list`.
     #[arg(long)]
     id: Uuid,
 }
@@ -696,32 +784,37 @@ struct ReconStopArgs {
 struct ReconStartArgs {
     #[arg(long)]
     session_id: Uuid,
+    /// The address to start from. Its host is what is looked at.
     #[arg(long)]
     target_url: String,
+    /// Look at the subdomains of that host too.
     #[arg(long)]
     include_subdomains: bool,
-    /// Repeat to select sources. No provider is enabled implicitly.
+    /// Where to look; repeat for more. urlscan, wayback and urlscan_submit are
+    /// services on the internet.
     #[arg(long = "source", required = true, value_parser = ["crawler", "urlscan", "wayback", "urlscan_submit"])]
     sources: Vec<String>,
-    /// Per-job collection budget; 0 means unbounded, not disabled.
+    /// The most requests of the job. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_requests: usize,
-    /// Crawl depth budget; 0 means unbounded, not seed-only.
+    /// How many links deep the crawler goes. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_depth: usize,
-    /// New endpoint budget; 0 means unbounded.
+    /// Stop after this many new endpoints. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_endpoints: usize,
-    /// Page budget per history provider; 0 means unbounded.
+    /// The most pages to read from urlscan and from wayback. 0 is no limit.
     #[arg(long, default_value_t = 0)]
     max_pages: usize,
-    /// Acknowledge sharing the target hostname with selected history providers.
+    /// Agree that urlscan and wayback get the name of the host, where they are among
+    /// the sources.
     #[arg(long)]
     history_acknowledged: bool,
-    /// Separately acknowledge submitting the full target URL for a new urlscan scan.
+    /// Agree that urlscan gets the whole address and opens it in a browser, for
+    /// urlscan_submit.
     #[arg(long)]
     scan_acknowledged: bool,
-    /// Required for urlscan_submit; unlisted is not private.
+    /// Who can see that scan at urlscan. An unlisted one is not private.
     #[arg(long, value_parser = ["private", "unlisted", "public"])]
     scan_visibility: Option<String>,
 }
@@ -813,6 +906,7 @@ enum ScannerCustomCommand {
 struct ScannerEnabledArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
@@ -821,8 +915,10 @@ struct ScannerEnabledArgs {
 struct ScannerBuiltinEnabledArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its ID from `scanner config get`.
     #[arg(long)]
     id: String,
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
@@ -831,7 +927,7 @@ struct ScannerBuiltinEnabledArgs {
 struct ScannerRuleIdArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Exact, stable custom rule ID; names and partial IDs are not accepted.
+    /// The rule, by its whole ID from `scanner custom list`.
     #[arg(long)]
     id: String,
 }
@@ -841,9 +937,9 @@ struct ScannerRuleIdArgs {
 struct ScannerCreateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Complete CustomRule JSON, including its stable id.
-    #[arg(long)]
+    #[arg(long, help = SCANNER_RULE_FILE)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
     #[arg(skip)]
@@ -855,11 +951,14 @@ struct ScannerCreateArgs {
 struct ScannerUpdateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its whole ID from `scanner custom list`.
     #[arg(long)]
     id: String,
-    /// Partial CustomRule JSON. Omitted fields are preserved; id cannot be changed.
+    /// The fields to change, as JSON such as {"severity":"high"}. The others stay,
+    /// and so does the id.
     #[arg(long)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
     #[arg(skip)]
@@ -911,16 +1010,16 @@ impl ScannerRulePatch {
 
 #[derive(Subcommand, Debug)]
 enum EventLogCommand {
-    /// List newest stored event messages; messages can contain sensitive metadata.
+    /// List what the Logger says, the newest first. It can name hosts and paths.
     List(SessionReadListArgs),
 }
 
 #[derive(Args, Debug, Serialize)]
 struct SessionReadListArgs {
-    /// Read this session without switching it; otherwise pin the active session.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Maximum newest entries to return. No offset or cursor pagination is available.
+    /// How many, the newest first.
     #[arg(long, default_value_t = DEFAULT_READ_LIST_LIMIT, value_parser = parse_nonzero_usize)]
     limit: usize,
 }
@@ -987,6 +1086,7 @@ enum TemplatesAutoCommand {
 struct TemplatesAutoArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// true turns it on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A host pattern, as Scope takes them, to send to besides Scope's hosts;
@@ -1007,6 +1107,7 @@ struct TemplatesAutoArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct TemplatesAutoTemplatesArgs {
+    /// true turns them on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A template id; repeat for several. Not with a filter.
@@ -1142,6 +1243,7 @@ struct VulndataLookupArgs {
     /// A product id as the Service Map names it, such as `jquery`.
     #[arg(long)]
     product: String,
+    /// The version of it, such as 3.4.1.
     #[arg(long)]
     version: String,
 }
@@ -1225,6 +1327,7 @@ impl SignInSaveArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct SignInNameArgs {
+    /// Its name, from `sign-in list`.
     name: String,
 }
 
@@ -1293,7 +1396,7 @@ enum AccessCommand {
     /// Send a signed-in GET, or the handshake of a WebSocket, as the page of
     /// another site would, and see whether such a page gets the data. With
     /// --dry-run, count what it would send.
-    OtherSite(AccessRequestArgs),
+    OtherSite(AccessOtherSiteArgs),
     /// Send a GET or HEAD that a JWT signs in with tokens that nobody signed, and
     /// see whether the server takes one. With --dry-run, count what it would
     /// send.
@@ -1315,6 +1418,28 @@ struct AccessRequestArgs {
 impl AccessRequestArgs {
     fn body(&self, session_id: Option<Uuid>) -> Value {
         json!({ "session_id": session_id, "request": self.request, "preview": self.dry_run })
+    }
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AccessOtherSiteArgs {
+    #[command(flatten)]
+    #[serde(flatten)]
+    request: AccessRequestArgs,
+    /// Of a POST, PUT, PATCH or DELETE: ask the server by OPTIONS alone, and do
+    /// not send it
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ask_only: bool,
+}
+
+impl AccessOtherSiteArgs {
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        let mut body = self.request.body(session_id);
+        if self.ask_only {
+            body["ask_only"] = true.into();
+        }
+        body
     }
 }
 
@@ -1345,6 +1470,12 @@ struct AccessChangeArgs {
     /// look shows. The value is JSON, or else a text
     #[arg(long, value_name = "NAME=VALUE")]
     also: Vec<String>,
+    /// Send it without one thing that it has: a field of the body, a value of the
+    /// query, a header or a cookie, such as csrf or approved_by. --dry-run lists
+    /// them. Without what names the thing it can change more than that one
+    #[arg(long, value_name = "NAME", conflicts_with = "also")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leave_out: Option<String>,
     #[arg(long)]
     session_id: Option<Uuid>,
     /// From --dry-run, which everywhere else asks Sniper nothing.
@@ -1444,7 +1575,8 @@ impl AccessCommand {
             Self::List(args) => json_preview(args),
             Self::Show(args) | Self::Stop(args) => json_preview(args),
             Self::Change(args) => json_preview(args),
-            Self::Around(args) | Self::OtherSite(args) | Self::Token(args) => json_preview(args),
+            Self::OtherSite(args) => json_preview(args),
+            Self::Around(args) | Self::Token(args) => json_preview(args),
         }
     }
 
@@ -1453,9 +1585,11 @@ impl AccessCommand {
             Self::Around(args) => {
                 api_preview("POST", ACCESS_AROUND, Some(args.body(args.session_id)))
             }
-            Self::OtherSite(args) => {
-                api_preview("POST", ACCESS_OTHER_SITE, Some(args.body(args.session_id)))
-            }
+            Self::OtherSite(args) => api_preview(
+                "POST",
+                ACCESS_OTHER_SITE,
+                Some(args.body(args.request.session_id)),
+            ),
             Self::Token(args) => {
                 api_preview("POST", ACCESS_TOKEN, Some(args.body(args.session_id)))
             }
@@ -1495,8 +1629,8 @@ const ACCESS_TOKEN: &str = "/api/access/token";
 async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
     let session_id = match &command {
         AccessCommand::Change(args) => args.session_id,
-        AccessCommand::Around(args)
-        | AccessCommand::OtherSite(args)
+        AccessCommand::OtherSite(AccessOtherSiteArgs { request: args, .. })
+        | AccessCommand::Around(args)
         | AccessCommand::Token(args) => args.session_id,
         AccessCommand::Check(args) => args.session_id,
         AccessCommand::List(args) => args.session_id,
@@ -1549,6 +1683,9 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
             }
             if args.as_another_site {
                 body["another_site"] = true.into();
+            }
+            if let Some(name) = &args.leave_out {
+                body["leave_out"] = json!(name);
             }
             // A person answers the card later, when a page that loads its data
             // again has a newer one.
@@ -1766,6 +1903,7 @@ struct TcpListArgs {
     /// Only connections whose captured bytes contain this.
     #[arg(long)]
     contains: Option<String>,
+    /// What --contains is: a text, bytes in hex, or a regex.
     #[arg(long, value_parser = TCP_FILTER_KINDS, default_value = "text")]
     kind: String,
     #[arg(long)]
@@ -1774,8 +1912,10 @@ struct TcpListArgs {
 
 #[derive(Args, Debug)]
 struct TcpRawArgs {
+    /// The connection, by its ID from `tcp list`.
     #[arg(long)]
     id: Uuid,
+    /// What the client sent, or what the server sent.
     #[arg(long, value_parser = TCP_DIRECTIONS)]
     direction: String,
     #[arg(long)]
@@ -1784,15 +1924,19 @@ struct TcpRawArgs {
 
 #[derive(Args, Debug)]
 struct TcpListenerAddArgs {
+    /// The port that Sniper listens on.
     #[arg(long)]
     local_port: u16,
+    /// The server that it relays to.
     #[arg(long)]
     target_host: String,
+    /// The port of that server.
     #[arg(long)]
     target_port: u16,
     /// decrypt: clients' TLS with Sniper's CA; upstream: TLS to the target only.
     #[arg(long, value_parser = TCP_TLS_MODES, default_value = "off")]
     tls: String,
+    /// What it relays.
     #[arg(long, value_parser = TCP_PROTOCOLS, default_value = "tcp")]
     protocol: String,
     /// Listen on every interface for the devices given with --allow.
@@ -1810,20 +1954,28 @@ struct TcpListenerAddArgs {
 
 #[derive(Args, Debug)]
 struct TcpListenerSetArgs {
+    /// The listener, by its ID from `tcp listeners list`.
     #[arg(long)]
     id: Uuid,
+    /// true starts it, false stops it.
     #[arg(long, action = ArgAction::Set)]
     enabled: Option<bool>,
+    /// The port that Sniper listens on.
     #[arg(long)]
     local_port: Option<u16>,
+    /// The server that it relays to.
     #[arg(long)]
     target_host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     target_port: Option<u16>,
+    /// decrypt: clients' TLS with Sniper's CA; upstream: TLS to the target only.
     #[arg(long, value_parser = TCP_TLS_MODES)]
     tls: Option<String>,
+    /// What it relays.
     #[arg(long, value_parser = TCP_PROTOCOLS)]
     protocol: Option<String>,
+    /// Listen on every interface for the devices given with --allow.
     #[arg(long, action = ArgAction::Set)]
     remote: Option<bool>,
     /// Replaces the list of who may connect; repeat for more.
@@ -1835,13 +1987,16 @@ struct TcpListenerSetArgs {
 
 #[derive(Args, Debug)]
 struct TcpInterceptSetArgs {
+    /// true holds reads, false none.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
+    /// Whose reads are held.
     #[arg(long, value_parser = ["client_to_server", "server_to_client", "both"], default_value = "client_to_server")]
     direction: String,
     /// Hold only reads that contain this; every read when left out.
     #[arg(long)]
     filter: Option<String>,
+    /// What --filter is: a text, bytes in hex, or a regex.
     #[arg(long, value_parser = TCP_FILTER_KINDS, default_value = "text")]
     filter_kind: String,
     #[arg(long)]
@@ -1856,6 +2011,7 @@ struct TcpDecideArgs {
     /// The held read, from `tcp pending`.
     #[arg(long)]
     pending_id: Uuid,
+    /// What to do with it.
     #[arg(long, value_parser = ["forward", "drop"])]
     action: String,
     /// Forward these bytes, as standard base64, instead of the held ones.
@@ -1867,8 +2023,10 @@ struct TcpDecideArgs {
 
 #[derive(Args, Debug)]
 struct TcpReplayArgs {
+    /// The server to connect to.
     #[arg(long)]
     target_host: String,
+    /// The port of that server.
     #[arg(long)]
     target_port: u16,
     /// Reach the target over TLS.
@@ -2469,8 +2627,10 @@ struct TemplatesListArgs {
     /// asc (the default; the most severe first for severity) or desc.
     #[arg(long, value_parser = ["asc", "desc"], requires = "sort")]
     direction: Option<String>,
+    /// How many rows, 30,000 at most.
     #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u64).range(1..=30_000))]
     limit: u64,
+    /// Leave out this many rows first.
     #[arg(long, default_value_t = 0)]
     offset: u64,
 }
@@ -2490,6 +2650,7 @@ enum TemplatesPassiveCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct TemplatesPassiveArgs {
+    /// true turns them on, false off.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
     /// A template id; repeat for several. Not with a filter or --all.
@@ -2931,6 +3092,7 @@ enum SessionCommand {
 #[derive(Subcommand, Debug)]
 enum SessionGroupCommand {
     /// Put a session in a group. The first session in makes the group.
+    #[command(mut_arg("name", |it| it.help("The group. A new name makes one")))]
     Set(IdNameArgs),
     /// Take a session out of its group. The last one out ends the group.
     Clear(EntityIdArgs),
@@ -2991,12 +3153,12 @@ impl CreateSessionArgs {
 
 #[derive(Subcommand, Debug)]
 enum HistoryCommand {
-    /// Inspect or explicitly enable future observed socket peer capture for a session that receives traffic now.
+    /// Whether HTTP keeps the IP address of the server that each request went to.
     UpstreamPeer {
         #[command(subcommand)]
         command: UpstreamPeerCommand,
     },
-    /// Inspect or explicitly opt into automatic saved HTTP history cleanup.
+    /// Whether the oldest requests of HTTP are deleted by themselves.
     Retention {
         #[command(subcommand)]
         command: HistoryRetentionCommand,
@@ -3014,11 +3176,12 @@ enum HistoryCommand {
     Search(HistorySearchArgs),
     /// List the hosts whose HTTPS was to be read and was not, and why.
     Unread(SessionIdArgs),
-    /// Preview a session-pinned ID or filter selection without changing saved data.
+    /// Count the requests that `delete` would delete. With a filter, the answer has
+    /// the token that `delete` asks for.
     Select(HistorySelectionArgs),
-    /// Delete explicitly selected saved records; filters require a reviewed selection token.
+    /// Delete requests, by their IDs or by a filter with the token of `select`.
     Delete(HistorySelectionArgs),
-    /// Delete every saved HTTP record in the selected session.
+    /// Delete all requests in the HTTP of a session.
     Clear(SessionIdArgs),
     /// Bring in the requests of a HAR file or of Burp's Save items, or the
     /// endpoints of an OpenAPI, Swagger or Postman file or of a GraphQL schema.
@@ -3187,11 +3350,13 @@ const MAX_IMPORT_FILE_MIB: u64 = 64;
 
 #[derive(Subcommand, Debug)]
 enum UpstreamPeerCommand {
-    /// Read saved configuration and effective status of a session that receives traffic now: the active one, or one with its own port open.
+    /// Say whether it is on for a session that receives traffic now: the active one,
+    /// or one with its own port open.
     Get(RequiredSessionIdArgs),
-    /// Save the switch of a session that receives traffic now. Off is the default and does not erase observations.
+    /// Turn it on or off for a session that receives traffic now. It is off unless
+    /// somebody turned it on.
     #[command(
-        after_help = "Requires --yes. Applies only to eligible future ordinary captured HTTP(S) responses; eligible in-flight work may finish after Off. Socket peers may be proxies or shared endpoints, not origin ownership. Observations persist in session files, exports and full-record JSON. No probes, backfill, Replay, WebSocket, CONNECT, TLS details or rendered-resource capture."
+        after_help = "For the responses that come from now on. The address can be that of a proxy, or one that many sites share, so it does not say whose server it is. It stays in the files of the session and goes into exports. Replay, WebSockets and tunnels are left out."
     )]
     Set(UpstreamPeerSetArgs),
 }
@@ -3207,19 +3372,20 @@ impl UpstreamPeerCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct UpstreamPeerSetArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Enable or disable future socket peer capture. Off does not erase retained observations.
+    /// true turns it on, false off. Addresses that are kept stay.
     #[arg(long, action = ArgAction::Set, required = true)]
     enabled: bool,
 }
 
 #[derive(Subcommand, Debug)]
 enum HistoryRetentionCommand {
-    /// Read the saved policy and current cleanup status for one session.
+    /// Say whether it is on for a session, and what it has done.
     Get(SessionIdArgs),
-    /// Save a retention policy. Keep-newest can permanently delete old unprotected history.
+    /// Turn it on or off. While on, it deletes old requests for good.
     Set(HistoryRetentionSetArgs),
 }
 
@@ -3235,13 +3401,14 @@ impl HistoryRetentionCommand {
 #[derive(Args, Debug)]
 #[command(group(ArgGroup::new("retention_policy").required(true).args(["off", "max_entries"])))]
 struct HistoryRetentionSetArgs {
-    /// Change this session without switching it; omission pins the active session once.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Disable automatic cleanup. Does not restore deleted history.
+    /// Delete nothing by itself. What is deleted does not come back.
     #[arg(long)]
     off: bool,
-    /// Soft total-history target, including protected rows; oldest unprotected rows are removed first.
+    /// Keep about this many requests, and delete the oldest ones beyond. Those with a
+    /// note or a color, in an open Replay tab or needed by a finding stay.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_entries: Option<u32>,
 }
@@ -3259,12 +3426,12 @@ impl HistoryRetentionSetArgs {
 struct HistorySelectionArgs {
     #[arg(long)]
     session_id: Uuid,
-    /// Repeat --id or comma-separate UUIDs; cannot be combined with filters.
+    /// The requests, by their IDs; repeat it or comma-separate. Not with a filter.
     #[arg(long = "id", value_delimiter = ',')]
     ids: Vec<Uuid>,
     #[command(flatten)]
     filter: HistoryFilterArgs,
-    /// Token returned by capture http select. Required for filtered deletion.
+    /// The token from `select`, which `delete` asks for with a filter.
     #[arg(long)]
     selection_token: Option<String>,
 }
@@ -3282,20 +3449,26 @@ impl HistorySelectionArgs {
 /// The requests of HTTP history that have all of these.
 #[derive(Args, Debug, Default, Serialize)]
 struct HistoryFilterArgs {
+    /// Method, host, path, status, MIME or ID has this text in it.
     #[arg(long)]
     query: Option<String>,
+    /// The method, such as GET.
     #[arg(long)]
     method: Option<String>,
     /// The whole host, not a part of it as in `list`: `example.com` for any of
     /// its ports, `example.com:8443`, or `*.example.com` for it and its subdomains.
     #[arg(long)]
     host: Option<String>,
+    /// The status code, such as 404.
     #[arg(long, value_parser = clap::value_parser!(u16).range(100..=999))]
     status: Option<u16>,
+    /// A range of them, such as 4xx or 200-299.
     #[arg(long)]
     status_range: Option<String>,
+    /// Only requests since then: 30s, 1h, 2026-12-30 (UTC) or a time with its zone.
     #[arg(long)]
     since: Option<String>,
+    /// The type of the response has this text in it, such as json.
     #[arg(long)]
     mime: Option<String>,
 }
@@ -3358,6 +3531,7 @@ fn call_history_list(operation: &str, input: &Value) -> Result<HistoryListArgs> 
         since: call_optional(operation, input, "since")?,
         mime: call_optional(operation, input, "mime")?,
         hide_browser_requests: call_bool(operation, input, "hide_browser_requests")?,
+        hide_sent_by_checks: call_bool(operation, input, "hide_sent_by_checks")?,
         sort_key: call_optional_enum_string(operation, input, "sort_key", &HISTORY_SORT_KEYS)?,
         sort_direction: call_optional_enum_string(
             operation,
@@ -3397,19 +3571,20 @@ struct HistoryListArgs {
     /// Headers and bodies are not searched — use `capture http search`.
     #[arg(long)]
     query: Option<String>,
+    /// Only requests with this method.
     #[arg(long)]
     method: Option<String>,
     /// How many rows, 10,000 at most: with --page the answer says whether there
     /// are more, and --before-sequence gets them.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
-    /// Return rows after this zero-based offset. Uses the paged history API.
+    /// Leave out this many rows first.
     #[arg(long, conflicts_with = "before_sequence")]
     offset: Option<usize>,
-    /// Return rows older than this capture sequence. Uses stable cursor paging.
+    /// Only requests before the one with this number, for the next page.
     #[arg(long, conflicts_with = "offset")]
     before_sequence: Option<u64>,
-    /// Include pagination metadata instead of the legacy array-only output.
+    /// Print the number of rows and where the next ones start, not the list alone.
     #[arg(long)]
     page: bool,
     /// Filter by host (substring match)
@@ -3421,7 +3596,8 @@ struct HistoryListArgs {
     /// Filter by status range, e.g. "4xx" or "200-299"
     #[arg(long)]
     status_range: Option<String>,
-    /// Filter by time, e.g. "2024-01-01" or "1h" (relative)
+    /// Only requests since then: "30s", "1h", "2026-12-30" (UTC) or a time with
+    /// its zone, "2026-12-30T21:40:00+09:00"
     #[arg(long)]
     since: Option<String>,
     /// Filter by response MIME type (substring match), e.g. "json" or "text/html"
@@ -3431,6 +3607,9 @@ struct HistoryListArgs {
     /// to a host that the Scope does not name
     #[arg(long)]
     hide_browser_requests: bool,
+    /// Leave out what the checks, the Fuzzer and Active Scan sent
+    #[arg(long)]
+    hide_sent_by_checks: bool,
     /// Sort key for paged history output, e.g. index, host, method, path, status, length, mime, notes, tls, edited, started_at.
     #[arg(long, value_parser = HISTORY_SORT_KEYS)]
     sort_key: Option<String>,
@@ -3449,12 +3628,13 @@ struct HistorySearchArgs {
     /// Where to look. Repeat or comma-separate. Default: all four.
     #[arg(long, value_delimiter = ',', value_parser = ["url", "request-body", "response-body", "headers"])]
     side: Vec<String>,
+    /// Tell upper and lower case apart.
     #[arg(long)]
     case_sensitive: bool,
-    /// Stop after this many matches (server default 200).
+    /// Stop after this many matches; 200 unless given.
     #[arg(long, value_parser = parse_nonzero_usize)]
     max_matches: Option<usize>,
-    /// Stop after reading this many body bytes (server default 128 MiB).
+    /// Stop after this many bytes of bodies; 128 MiB unless given.
     #[arg(long)]
     byte_budget: Option<u64>,
     /// Bytes of surrounding text to return either side of each match (default 40).
@@ -3463,6 +3643,7 @@ struct HistorySearchArgs {
     /// Narrow the records searched by request metadata, as `list --query` does.
     #[arg(long)]
     query: Option<String>,
+    /// Only requests with this method.
     #[arg(long)]
     method: Option<String>,
     /// Filter by host (substring match)
@@ -3474,13 +3655,14 @@ struct HistorySearchArgs {
     /// Filter by status range, e.g. "4xx" or "200-299"
     #[arg(long)]
     status_range: Option<String>,
-    /// Filter by time, e.g. "2024-01-01" or "1h" (relative)
+    /// Only requests since then: "30s", "1h", "2026-12-30" (UTC) or a time with
+    /// its zone, "2026-12-30T21:40:00+09:00"
     #[arg(long)]
     since: Option<String>,
     /// Filter by response MIME type (substring match), e.g. "json"
     #[arg(long)]
     mime: Option<String>,
-    /// Search only records older than this capture sequence.
+    /// Search only requests before the one with this number.
     #[arg(long)]
     before_sequence: Option<u64>,
 }
@@ -3513,9 +3695,10 @@ enum TargetCommand {
     /// Replace the hosts in scope, those left out of it, or both. A list that is
     /// given takes the place of the saved one; one that is not given stays.
     SetScope(TargetSetScopeArgs),
-    /// Summarize retained captured metadata; never contacts an upstream service.
+    /// The map: the hosts, endpoints and technology that captured requests show.
+    /// Nothing is sent.
     ServiceMap(ServiceMapArgs),
-    /// Read safe metadata for the exact retained row referenced by a service map.
+    /// Say which request a row of the map is of, without its headers and its body.
     ServiceMapEvidence(ServiceMapEvidenceArgs),
 }
 
@@ -3526,22 +3709,22 @@ struct ServiceMapArgs {
     command: Option<ServiceMapCommand>,
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Exact canonical HTTP(S) origin, with no path, credentials, query or fragment.
+    /// One site alone, such as https://example.com, without a path.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: Option<String>,
-    /// Include only rows matching the selected session's current scope.
+    /// Only hosts in scope.
     #[arg(long)]
     in_scope_only: bool,
-    /// Bound the retained rows considered; incomplete results say why.
+    /// Read this many rows of HTTP, the newest ones. The answer says when there are
+    /// more.
     #[arg(long, default_value_t = 10_000, value_parser = parse_service_map_max_records)]
     max_records: usize,
-    /// Read every retained row, as the desktop map does, instead of the newest
-    /// --max-records rows. The server may answer from its last map of an
-    /// unchanged or recent history. Waits up to 30 seconds for the bodies to be
-    /// read, and says on stderr how many are not.
+    /// Read every row of HTTP, as the window does, not the newest --max-records
+    /// alone. The map can be a few seconds old. Waits up to 30 seconds for the bodies
+    /// to be read, and says on stderr how many are not.
     #[arg(long, conflicts_with = "max_records")]
     all_rows: bool,
-    /// Select the literal response-header technology catalog (default: 2).
+    /// Which version of the list of technologies to go by.
     #[arg(long, default_value_t = 2, value_parser = parse_service_map_catalog_version)]
     technology_catalog_version: u32,
     #[command(flatten)]
@@ -3602,39 +3785,41 @@ fn parse_service_map_extension(value: &str) -> Result<String, String> {
 
 #[derive(Subcommand, Debug)]
 enum ServiceMapCommand {
-    /// Read both selected retained messages for one exact row, without sending traffic.
+    /// Read the request and the response of one row of the map.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open), an unchanged exact-row evidence token, and explicit current or original variant. Returns both retained messages in one read; originals are never synthesized. Inactive sessions remain unavailable. The whole serialized packet and disk row each have a 2 MiB limit. Headers and bodies may contain sensitive captured values. Stored previews are not wire transcripts. No target requests, retries, UUID fallback, decoding or activation."
+        after_help = "Reads both as HTTP has them, at most 2 MiB, and sends nothing. The headers and bodies can have passwords and tokens in them. Where Sniper changed nothing, the answer says that there is no original."
     )]
     Packet(ServiceMapPacketArgs),
-    /// Explicitly inspect one retained response preview in a session that receives traffic now.
+    /// List the addresses that the page or the script of one row names.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and an exact-row evidence token. An inactive session returns unavailable; this command never loads or activates it. Reads one retained UTF-8 HTML/JavaScript preview only, with no target requests, automatic reads, or batch reads. Literal HTTP(S) references do not establish calls or ownership; offsets address the retained preview, not wire bytes or a full body."
+        after_help = "Reads the body as HTTP has it, an HTML page or a script in UTF-8, and sends nothing. Lists the sites of the http and https addresses that stand in it whole, without their paths, and the place of each in bytes of that body, which can be shorter than what the server sent. That a page names a site says neither that it calls it nor whose it is."
     )]
     BodyReferences(ServiceMapEvidenceIdArgs),
-    /// Explicitly inspect literal generator declarations in one retained HTML preview.
+    /// Say which generator, such as WordPress, the page of one row names.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads one retained UTF-8 text/html preview only; no inactive-session loading, target requests, automatic reads, batch reads, retries, or fallback. Fixed generator catalog 1 recognizes WordPress and Drupal declarations in an explicit HTML head. Partial or unsupported inspection does not mean no generator was found. Reported products and numeric versions are literal declarations, not verified software installations. Spans address retained UTF-8 bytes; the parser stop is a raw byte cursor, not a slicing boundary."
+        after_help = "Reads the head of the page as HTTP has it, in UTF-8, and sends nothing. Knows WordPress and Drupal. Where `complete` is false, the page was not read to the end of its head, or not at all, and an empty list does not prove that it names none. A page can name what it likes, so this does not prove that the program or its version runs there. Places are in bytes of the body that HTTP has."
     )]
     HtmlGenerators(ServiceMapEvidenceIdArgs),
-    /// Explicitly inspect literal declarations in one retained response's Link headers.
+    /// List what the Link headers of one row say.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and exact-row evidence token. Reads bounded retained response headers for GET or HEAD status 200 only; no bodies, inactive-session loading, target requests, automatic/batch reads, retries, redirects, or fallback. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect. Partial or unsupported inspection does not mean no declarations exist. Origins and retained-header UTF-8 spans describe literal declarations, not verified calls, ownership, or connections."
+        after_help = "Reads the Link headers of an answer with 200 to a GET or HEAD, and sends nothing. Knows the relations service-doc, service-desc, describedby and preconnect, and gives the site that each one names and its place in the header. Where `complete` is false, not all of them could be read, and an empty list does not prove that there are none. That a header names a site says neither that anything calls it nor whose it is."
     )]
     LinkDeclarations(ServiceMapEvidenceIdArgs),
-    /// Explicitly compare recorded direct socket peers for one exact retained source row.
+    /// List the other requests that went to the same IP address and port as one row.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open) and unchanged exact-row evidence token. Compares only retained direct-route source, address family, IP and port observations in a bounded latest-row window. No arbitrary IP/host/URL input, target requests, discovery, capture changes, inactive loading, body/header reads, retries, redirects, or fallback. Counts are retained rows, including duplicate transaction UUIDs, and exclude the source. Inspect source.in_window, timestamps, reasons and omissions. Equal recorded peer values do not prove a shared physical endpoint, deployment, ownership, or origin IP."
+        after_help = "Compares the addresses that HTTP keeps while `capture http upstream-peer` is on, and sends nothing. Looks at the newest --max-records rows, and at those alone that went straight to their server and not through an upstream proxy. Counts rows, without the one that you name; `source.in_window` says whether that one is among the newest, and `reasons` why there may be more. The address can be that of a proxy, or one that many sites share, so it proves neither that two sites are on one server nor whose it is."
     )]
     SocketPeerMatches(ServiceMapSocketPeerMatchesArgs),
-    /// List the parameters one endpoint was called with, read from its newest retained rows.
+    /// List the parameters that one endpoint was called with, from its newest
+    /// requests.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured; one over 80 characters is cut there and ends with an ellipsis. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads the endpoint's newest 200 retained rows: query string pairs, and form, top-level JSON or multipart body fields from each body's first 64 KiB, at most 32 MiB of retained rows per read. Lists each parameter's name, where it was sent, the rows that carried it and up to three values as captured; one over 80 characters is cut there and ends with an ellipsis. Nothing is sent."
     )]
     Parameters(ServiceMapParametersArgs),
-    /// Describe one origin's API as an OpenAPI 3.1 document, from its retained rows.
+    /// Describe the API of one site as an OpenAPI 3.1 document, from its captured
+    /// requests.
     #[command(
-        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. No target requests, inactive-session loading or automatic reads."
+        after_help = "Requires the UUID of a session that receives traffic now (the active one, or one with its own port open). Reads every retained row of the origin: each method and path template (ID segments as {number}, {uuid}, {hex} or mixed {id}), query and form, top-level JSON or multipart body field names from each observed method/path variant's newest 20 rows, with native JSON types preserved and text types guessed from their values, response statuses with media types, and the credentials the rows showed as security schemes. No captured value is included. Operations that only answered with pages or static files, OPTIONS requests and methods OpenAPI cannot hold are left out; at most 500 operations are listed. Nothing is sent."
     )]
     Openapi(ServiceMapOpenApiArgs),
     /// Show one origin's requests and those of the origins it links to, in time order by page load.
@@ -3642,14 +3827,15 @@ enum ServiceMapCommand {
         after_help = "Reads the map's newest --max-records rows (default 10000, at most 50000) without bodies. Lanes are the origin and up to five origins it links to directly by an Origin or Referer header or a redirect. Steps are their rows in order, one phase per page load (a navigation), with the same request in one page load folded into a count. Open a step's row with capture http get --id <record_id>."
     )]
     Flow(ServiceMapFlowArgs),
-    /// List what no rule names across the whole map, most widespread first.
+    /// List the banners, headers and cookies that Sniper knows no technology for, the
+    /// most widespread first.
     #[command(
         after_help = "Reads the session's whole map (every retained row) and gathers each origin's unnamed signals: Server and X-Powered-By banners, header names and cookie names no rule names. Each signal comes with how many origins and rows carried it, up to five of those origins and three evidence tokens to open with `scope service-map-evidence`. Most widespread first; --kind keeps one kind and --limit bounds the list. snapshot preserves source-map coverage, including complete, stopped_by and omitted_rows; omitted_signals counts only signals hidden by --limit, after --kind. No target requests or body reads beyond the map's own."
     )]
     Unnamed(ServiceMapUnnamedArgs),
     /// List the endpoints that captured scripts, forms and API descriptions name, or an imported definition, and that no request went to.
     #[command(
-        after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
+        after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A path of a script has a method where the script writes one beside it, as in api('POST', '/x') or fetch('/x', {method: 'POST'}), and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
     )]
     NotCalled(ServiceMapNotCalledArgs),
     /// Get the scripts that the captured ones name and that nobody loaded, and their source maps.
@@ -3666,7 +3852,7 @@ struct ServiceMapRemoveDefinitionArgs {
     /// From `definitions` of `scope service-map not-called`.
     #[arg(long)]
     id: Uuid,
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
 }
@@ -3680,14 +3866,14 @@ impl ServiceMapRemoveDefinitionArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapNotCalledArgs {
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapGetScriptsArgs {
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
     /// From --dry-run: only Sniper knows which scripts these are.
@@ -3698,7 +3884,7 @@ struct ServiceMapGetScriptsArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapUnnamedArgs {
-    /// Session UUID; the active session when omitted.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
     /// Keep only banners, headers or cookies.
@@ -3857,36 +4043,38 @@ fn summarize_unnamed(map: &ServiceMap, kind: Option<&str>, limit: usize) -> Unna
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapOpenApiArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin to describe, such as https://example.com.
+    /// The site to describe, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapFlowArgs {
-    /// Read this session without switching to it; omitted means the active session.
+    /// The session, by its ID from `session list`; the active one unless given.
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// Exact canonical HTTP(S) origin to follow.
+    /// The site to follow, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
-    /// Keep only rows of in-scope hosts.
+    /// Only hosts in scope.
     #[arg(long)]
     in_scope_only: bool,
-    /// Newest retained rows to read, 1 to 50000.
+    /// Read this many rows of HTTP, the newest ones; 50,000 at most.
     #[arg(long, default_value_t = 10_000, value_parser = parse_service_map_max_records)]
     max_records: usize,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapParametersArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin of the endpoint, such as https://example.com.
+    /// The site of the endpoint, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
     /// The endpoint's exact method, such as GET or POST.
@@ -3913,16 +4101,17 @@ fn parse_service_map_parameters_path(value: &str) -> Result<String, String> {
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapSocketPeerMatchesArgs {
-    /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
+    /// The session, by its ID. It has to receive traffic now: the active one, or one
+    /// with its own port open.
     #[arg(long)]
     session_id: Uuid,
-    /// Complete unchanged token from Service Map for exactly one retained source row.
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_peer_evidence_id)]
     evidence_id: String,
-    /// Include only rows matching the active session's current shared scope matcher.
+    /// Only hosts in scope.
     #[arg(long)]
     in_scope_only: bool,
-    /// Bound the latest retained rows considered, excluding the source from match counts.
+    /// Read this many rows of HTTP, the newest ones.
     #[arg(long, default_value_t = 10_000, value_parser = parse_service_map_max_records)]
     max_records: usize,
 }
@@ -3931,25 +4120,27 @@ struct ServiceMapSocketPeerMatchesArgs {
 struct ServiceMapPacketArgs {
     #[arg(long)]
     session_id: Uuid,
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_evidence_id)]
     evidence_id: String,
-    /// Explicit retained variant; missing originals remain unavailable.
+    /// As HTTP has it now (current), or as it was before Sniper changed it
+    /// (original).
     #[arg(long, value_parser = ["current", "original"])]
     variant: String,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ServiceMapEvidenceArgs {
-    /// Select the literal response-header technology catalog (default: 2).
+    /// Which version of the list of technologies to go by.
     #[arg(long, default_value_t = 2, value_parser = parse_service_map_catalog_version)]
     technology_catalog_version: u32,
-    /// Use the exact session returned by the map; never resolve evidence across sessions.
+    /// The session that the map is of, by its ID.
     #[arg(long)]
     session_id: Uuid,
-    /// Explicitly include one retained socket peer observation; never probes or enables capture.
+    /// Give the IP address of its server too, where HTTP kept it.
     #[arg(long)]
     include_socket_peer: bool,
-    /// Opaque evidence token returned by the map, not a transaction UUID.
+    /// The row, by its `evidence_id` from `scope service-map`.
     #[arg(long, value_parser = parse_service_map_evidence_id)]
     evidence_id: String,
 }
@@ -4045,17 +4236,18 @@ struct TargetSetScopeArgs {
     #[arg(long)]
     clear: bool,
     /// A host in scope, such as *.example.com; repeat for more. Replaces the
-    /// list. A URL is cut down to its host. A port is left out: every port of
-    /// the host is covered.
+    /// list. A URL is cut down to its host: every port and path of it is
+    /// covered.
     #[arg(long = "pattern", action = ArgAction::Append)]
     patterns: Vec<String>,
+    /// A file with a pattern on each line, in place of --pattern.
     #[arg(long)]
     file: Option<PathBuf>,
+    /// Read these lines from stdin.
     #[arg(long)]
     stdin: bool,
     /// A host to leave out of scope; repeat for more. Replaces the list. A
-    /// URL is cut down to its host. A port is left out: every port of the host
-    /// is covered.
+    /// URL is cut down to its host: every port and path of it is covered.
     #[arg(long = "exclude", action = ArgAction::Append)]
     excludes: Vec<String>,
     /// Clear all excluded scope patterns.
@@ -4075,11 +4267,11 @@ enum ReplayCommand {
     Open(ReplayOpenArgs),
     /// Change a tab's request, target or label. Nothing is sent.
     Update(ReplayUpdateArgs),
-    /// Close one saved HTTP tab and its saved replay history without sending traffic.
+    /// Close a tab, and delete its answers.
     Close(ReplaySavedTabArgs),
-    /// Clone one saved HTTP tab without sending traffic or changing the active tab.
+    /// Open a copy of a tab. Nothing is sent.
     Duplicate(ReplaySavedTabArgs),
-    /// Set saved HTTP tab pin state without sending traffic or changing focus.
+    /// Pin a tab, or take the pin off.
     SetPinned(ReplaySetPinnedArgs),
     /// Send a tab's request, and print the answer.
     Send(ReplaySendArgs),
@@ -4110,15 +4302,20 @@ struct ReplayOpenArgs {
     /// The request, by its ID or its number in HTTP history
     #[arg(long, value_parser = request_name)]
     transaction_id: Option<String>,
+    /// A file with the request as raw HTTP text: the request line, the headers, an
+    /// empty line, the body.
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the request from stdin, in the same form.
     #[arg(long)]
     stdin: bool,
     /// http or https; https unless given, or taken from the captured request
     #[arg(long)]
     scheme: Option<String>,
+    /// The server to send it to; the one in the request unless given.
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     /// Tab name shown in the Replay tab strip
@@ -4155,19 +4352,25 @@ struct ReplayOpenArgs {
     )
 )]
 struct ReplayUpdateArgs {
+    /// The tab, by its ID from `replay list`.
     #[arg(long)]
     tab_id: String,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// A file with the request as raw HTTP text: the request line, the headers, an
+    /// empty line, the body.
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the request from stdin, in the same form.
     #[arg(long)]
     stdin: bool,
     /// http or https; the tab's own unless given
     #[arg(long)]
     scheme: Option<String>,
+    /// The server to send it to; the tab's own unless given.
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     /// Tab name shown in the Replay tab strip; an empty value clears it
@@ -4183,7 +4386,7 @@ struct ReplayUpdateArgs {
 
 #[derive(Args, Debug)]
 struct ReplaySavedTabArgs {
-    /// Exact saved tab ID; never interpreted as a label or normalized.
+    /// The tab, by its ID from `replay list`.
     #[arg(long)]
     tab_id: String,
     #[arg(long)]
@@ -4194,13 +4397,14 @@ struct ReplaySavedTabArgs {
 struct ReplaySetPinnedArgs {
     #[command(flatten)]
     tab: ReplaySavedTabArgs,
-    /// Desired pin state; repeated values never toggle it.
+    /// true pins it, false takes the pin off.
     #[arg(long, required = true, action = ArgAction::Set)]
     pinned: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct ReplaySendArgs {
+    /// The tab, by its ID from `replay list`.
     #[arg(long)]
     tab_id: String,
     #[arg(long)]
@@ -4220,7 +4424,8 @@ struct ReplayAtOnceArgs {
     #[arg(long)]
     count: Option<usize>,
     /// The captured GET, or query of GraphQL, that shows what they do, by its ID
-    /// or its number in HTTP: it goes out twice before them and once after
+    /// or its number in HTTP: it goes out twice before them and once after. It
+    /// needs a cookie or another sign-in, and a 2xx answer
     #[arg(long, value_name = "ID_OR_NUMBER")]
     look: Option<String>,
     #[arg(long)]
@@ -4357,8 +4562,11 @@ struct FuzzerSetTemplateArgs {
     /// The request, by its ID or its number in HTTP history
     #[arg(long, value_parser = request_name)]
     transaction_id: Option<String>,
+    /// A file with the request as raw HTTP text: the request line, the headers, an
+    /// empty line, the body.
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the request from stdin, in the same form.
     #[arg(long)]
     stdin: bool,
     /// http or https; https unless given, or taken from the captured request
@@ -4368,6 +4576,7 @@ struct FuzzerSetTemplateArgs {
     /// what is sent to it
     #[arg(long)]
     host: Option<String>,
+    /// The port of that server.
     #[arg(long)]
     port: Option<String>,
     /// Mark bytes START to END of the request body as a position; repeat for
@@ -4389,12 +4598,14 @@ struct FuzzerSetTemplateArgs {
 struct FuzzerSetPayloadsArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// One payload; repeat for more.
     #[arg(long = "payload", action = ArgAction::Append)]
     payloads: Vec<String>,
     /// A file with a payload on each line; repeat for Pitchfork, one file for
     /// each position in the order of the request
     #[arg(long, action = ArgAction::Append)]
     file: Vec<PathBuf>,
+    /// Read a payload from each line of stdin.
     #[arg(long)]
     stdin: bool,
 }
@@ -4410,6 +4621,8 @@ enum InterceptCommand {
     List(SessionIdArgs),
     /// Read one held request, with its headers and body.
     Get(SessionItemIdArgs),
+    /// Wait for a held request, and print it with its headers and body. `forward`
+    /// sends it on, edited or not.
     Wait(InterceptWaitArgs),
     /// Forward one held request, as it is or changed.
     Forward(InterceptForwardArgs),
@@ -4420,10 +4633,8 @@ enum InterceptCommand {
     ForwardAll(SessionIdArgs),
 }
 
-/// `list` only reports summaries, so an agent that wants to edit a held request
-/// has to poll for one and then fetch it. `wait` does both: it blocks until the
-/// queue has something and prints that record in full, as JSON. `forward` sends
-/// an edit of it, and takes that as raw HTTP text.
+// `list` has summaries alone, so whoever wants to edit what is held would have to
+// ask again and again, and then fetch it. No doc comment: clap would show it.
 #[derive(Args, Debug, Serialize)]
 struct InterceptWaitArgs {
     #[arg(long)]
@@ -4445,6 +4656,7 @@ struct InterceptWaitArgs {
 struct InterceptForwardArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The request, by its ID from `capture intercept list`.
     #[arg(long)]
     id: Uuid,
     /// A file with the edited request as raw HTTP text: the request line, the
@@ -4467,9 +4679,11 @@ enum WebSocketCommand {
 #[derive(Subcommand, Debug)]
 enum AutoReplaceCommand {
     /// List the rules.
+    #[command(after_help = "`auto-replace` and `match-replace` are the same command.")]
     List(SessionIdArgs),
     /// Replace the whole list of rules. A saved rule that is not in the new list
     /// is deleted.
+    #[command(after_help = "`auto-replace` and `match-replace` are the same command.")]
     Set(AutoReplaceSetArgs),
 }
 
@@ -4521,28 +4735,35 @@ struct OastConfigureArgs {
 struct WebSocketListArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// Only connections with this text in their host, path or status.
     #[arg(long)]
     query: Option<String>,
     /// How many connections; 5000 unless given. `--page` says whether there are more.
     #[arg(long, value_parser = parse_nonzero_usize)]
     limit: Option<usize>,
+    /// Leave out this many rows first.
     #[arg(long)]
     offset: Option<usize>,
+    /// The column to sort by; the newest first without one.
     #[arg(long, value_parser = ["index", "host", "path", "status", "frame_count", "duration_ms", "started_at"])]
     sort_key: Option<String>,
+    /// asc or desc.
     #[arg(long, value_parser = ["asc", "desc"])]
     sort_direction: Option<String>,
+    /// Only connections to a host in scope.
     #[arg(long)]
     in_scope_only: bool,
+    /// Only connections that are open.
     #[arg(long)]
     live_only: bool,
-    /// Include pagination metadata instead of printing the legacy array shape.
+    /// Print the number of rows and where the next ones start, not the list alone.
     #[arg(long)]
     page: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
 struct WebSocketGetArgs {
+    /// The connection, by its ID from `capture web-socket list`.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]
@@ -4570,7 +4791,7 @@ fn with_older_frames(record: &WebSocketSessionRecord) -> Value {
 enum SkillsCommand {
     /// Install the skills for Codex, Claude or both.
     Install(SkillsInstallArgs),
-    /// Inspect installed skill hashes on this CLI host without changing files.
+    /// Say whether the installed skills are those of this version.
     #[command(
         after_help = "Reads skill files on this CLI host, even when --api points elsewhere.\ncurrent means the installed file matches this build; modified_or_outdated means it differs.\nExit status 0 means the inspection finished; check each entries[].status."
     )]
@@ -4579,14 +4800,19 @@ enum SkillsCommand {
 
 #[derive(Args, Debug, Default, Serialize)]
 struct SkillsInstallArgs {
+    /// For Codex.
     #[arg(long)]
     codex: bool,
+    /// For Claude.
     #[arg(long)]
     claude: bool,
+    /// For both.
     #[arg(long)]
     all: bool,
+    /// Codex's folder of skills, where it is not the usual one.
     #[arg(long)]
     codex_dir: Option<PathBuf>,
+    /// Claude's folder of skills, where it is not the usual one.
     #[arg(long)]
     claude_dir: Option<PathBuf>,
 }
@@ -4603,6 +4829,7 @@ struct AutoReplaceSetArgs {
     session_id: Option<Uuid>,
     #[arg(long, help = AUTO_REPLACE_FILE)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
 }
@@ -4613,6 +4840,8 @@ enum ResponseInterceptCommand {
     List(SessionIdArgs),
     /// Read one held response, with its headers and body.
     Get(SessionItemIdArgs),
+    /// Wait for a held response, and print it with its headers and body. `forward`
+    /// sends it on, edited or not.
     Wait(InterceptWaitArgs),
     /// Forward one held response, as it is or changed.
     Forward(ResponseInterceptForwardArgs),
@@ -4632,6 +4861,7 @@ enum ResponseInterceptCommand {
 struct ResponseInterceptForwardArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The response, by its ID from `capture response-intercept list`.
     #[arg(long)]
     id: Uuid,
     /// A file with the edited response as raw HTTP text: the status line, the
@@ -4649,9 +4879,9 @@ enum InterceptRuleCommand {
     List(SessionIdArgs),
     /// Create a rule.
     Create(InterceptRuleCreateArgs),
-    /// Change explicitly supplied fields on an existing saved rule.
+    /// Change the given fields of a rule; the others stay.
     Update(InterceptRuleUpdateArgs),
-    /// Assign an existing rule's enabled state; never toggles or creates it.
+    /// Turn one rule on or off.
     SetEnabled(InterceptRuleSetEnabledArgs),
     /// Delete a rule.
     Delete(SessionItemIdArgs),
@@ -4667,9 +4897,10 @@ enum InterceptRuleCommand {
 struct InterceptRuleCreateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// What it holds.
     #[arg(long, default_value = "both", value_parser = ["request", "response", "both"])]
     scope: String,
-    /// Create a rule that matches all traffic. Required when no matcher is supplied.
+    /// Hold everything. Needed where no host, path or method is given.
     #[arg(long, conflicts_with_all = ["host_pattern", "path_pattern", "method_filter"])]
     all: bool,
     /// Hold only this host, such as *.example.com. Any host when left out.
@@ -4681,6 +4912,7 @@ struct InterceptRuleCreateArgs {
     /// Hold only this method; repeat for more. Any method when left out.
     #[arg(long = "method", action = ArgAction::Append)]
     method_filter: Vec<String>,
+    /// Whether it is on; true unless given.
     #[arg(long)]
     enabled: Option<bool>,
 }
@@ -4695,8 +4927,10 @@ struct InterceptRuleCreateArgs {
 struct InterceptRuleUpdateArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its ID from `capture intercept-rule list`.
     #[arg(long)]
     id: Uuid,
+    /// What it holds.
     #[arg(long, value_parser = ["request", "response", "both"])]
     scope: Option<String>,
     /// Replace the host pattern; an empty string clears it.
@@ -4708,9 +4942,10 @@ struct InterceptRuleUpdateArgs {
     /// Replace the method list; repeat for multiple methods.
     #[arg(long = "method", action = ArgAction::Append, conflicts_with = "clear_methods")]
     method_filter: Option<Vec<String>>,
-    /// Clear the method list, preserving host and path patterns.
+    /// Hold any method. The host and the path stay.
     #[arg(long)]
     clear_methods: bool,
+    /// true turns it on, false off.
     #[arg(long)]
     enabled: Option<bool>,
 }
@@ -4743,9 +4978,10 @@ impl InterceptRuleUpdateArgs {
 struct InterceptRuleSetEnabledArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// The rule, by its ID from `capture intercept-rule list`.
     #[arg(long)]
     id: Uuid,
-    /// Desired state; the explicit true or false value is required.
+    /// true turns it on, false off.
     #[arg(long, required = true, action = ArgAction::Set)]
     enabled: bool,
 }
@@ -4763,7 +4999,10 @@ enum SequenceCommand {
     /// Ctrl+C ends it before the next one.
     Run(SessionItemIdArgs),
     /// Read one past run: the status of each step, and the values taken from it.
-    #[command(name = "run-get")]
+    #[command(
+        name = "run-get",
+        mut_arg("id", |it| it.help("The run, by its ID from `sequence runs`"))
+    )]
     RunGet(SessionItemIdArgs),
     /// Delete a sequence.
     Delete(SessionItemIdArgs),
@@ -4781,6 +5020,7 @@ enum SequenceCommand {
 struct SequenceCreateArgs {
     #[arg(long, help = SEQUENCE_FILE)]
     file: Option<PathBuf>,
+    /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
     #[arg(long)]
@@ -4795,6 +5035,7 @@ struct ResponseInterceptForwardPayload {
 
 /// What `--file` holds, for `--help` and `schema input`.
 const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. A rule with a host_pattern or path_pattern is listed with enabled false, and conditional_enabled is whether it is on. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
+const SCANNER_RULE_FILE: &str = r#"The rule as JSON, with an id of your choice. target is response_body, response_header or request_header, and header_name the header to look at. Example: {"id":"internal-host","name":"Internal host","enabled":true,"target":"response_body","header_name":"","pattern":"[a-z]+\\.internal","severity":"low","category":"custom","description":"A name of the inner network."}"#;
 const SEQUENCE_FILE: &str = r#"The sequence as JSON, with a new UUID for each id. A later step takes what an earlier one extracted as {{token}}. Example: {"id":"00000000-0000-4000-8000-000000000001","name":"Sign in","steps":[{"id":"00000000-0000-4000-8000-000000000002","label":"Get a token","request":{"scheme":"https","host":"example.com","method":"GET","path":"/token","headers":[{"name":"Accept","value":"application/json"}],"body":""},"extractions":[{"variable_name":"token","source":"response_body","pattern":"\"token\":\"([^\"]+)\"","group":1}]}]}"#;
 
 #[derive(Deserialize)]
@@ -5511,17 +5752,33 @@ struct ScopeOutput {
     scope_patterns: Vec<String>,
     excluded_scope_patterns: Vec<String>,
     block_out_of_scope: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 /// What `scope get-scope` and `scope set-scope` print: the two lists, whether
 /// the session blocks what is outside them, and the session they are of, so
-/// that the next command can name the same session.
-fn scope_output(runtime: RuntimeSettingsSnapshot, session_id: Option<Uuid>) -> Result<Value> {
+/// that the next command can name the same session. With a port or a path in one
+/// of the entries `given`, it says what became of that.
+fn scope_output(
+    runtime: RuntimeSettingsSnapshot,
+    session_id: Option<Uuid>,
+    given: &[String],
+) -> Result<Value> {
+    let given = sniper::runtime::hosts_given_with_more(given);
+    let notes = ["port", "path"].into_iter().zip(given);
+    let notes = notes.filter(|(_, hosts)| !hosts.is_empty());
+    let notes = notes.map(|(what, hosts)| {
+        let hosts = hosts.join(", ");
+        format!("A pattern has no {what}: every {what} of {hosts} is covered.")
+    });
+    let note = notes.collect::<Vec<_>>().join(" ");
     json_value_with_session(
         &ScopeOutput {
             scope_patterns: runtime.scope_patterns,
             excluded_scope_patterns: runtime.excluded_scope_patterns,
             block_out_of_scope: runtime.block_out_of_scope,
+            note: (!note.is_empty()).then_some(note),
         },
         session_id,
     )
@@ -5868,7 +6125,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Add => "findings.add", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Add => "findings.add", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Edit => "findings.edit", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -5941,14 +6198,15 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("session.group.list", "session group list", "List each session's group and who made the session: the agent that drove sniper-cli, or null for a session a person made.", Read, false, &[], vec![json!({})]);
         ("findings.list", "findings list", "List newest stored finding summaries without detail, evidence or captured bodies. Each issue is stored once: a missing header, CORS policy or cookie flag per host, an exposed endpoint or open redirect per endpoint, a leaked value per value, linked to the first request that showed it. Defaults to 100; limit-only, not cursor pagination. `hidden` lists those that were hidden instead. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20}), json!({"hidden":true})]);
         ("findings.get", "findings get --id <uuid>", "Read one stored finding, including potentially sensitive detail and evidence. Does not fetch its linked captured transaction or send traffic. Omitted session_id pins the active session.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("findings.edit", "findings edit --id <uuid> --severity <severity> --note <text>", "Change what a finding says: its severity, a note beside the text of its rule and, for a finding that a person or an agent added, its title and its detail, which is `note`. The list, the marks in HTTP and the report go by it, and a rescan keeps it. Once the rule or a check gives another severity, that one shows and the note stays. What is left out stays, an empty `note` takes the note away, and the severity that the finding had at first takes the change back. Answers with the finding, whose `original` says what it was. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","severity":"low","note":"Only staff can reach this page."})]);
         ("findings.hide", "findings hide --id <uuid>", "Take a finding that means nothing here out of the list, the counts and the marks in HTTP. The session keeps it, a rescan does not bring it back, and findings.unhide does. Clearing the findings forgets it. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.unhide", "findings unhide --id <uuid>", "Put a hidden finding back into the list. findings.list with hidden names them. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.count", "findings count", "Count findings currently retained in one session, and in `hidden` those that were hidden, if there are any. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
         ("findings.report", "findings report <uuid>...", "Write findings up as a report in Markdown, ready to paste into a bug bounty program: severity, host and path, what the finding says, the raw request, the part of the response that shows it, and what the last retest said. Values whose name says that they sign in are replaced with [hidden], and the body of a file, a secret, source code or an error is left out. The command prints the Markdown; call returns it as a string. At most 100 findings. Omitted session_id pins the active session.", Read, false, &["ids"], vec![json!({"ids":["00000000-0000-0000-0000-000000000000"]})]);
         ("findings.add", "findings add --record <id or number> --title <title> --severity <severity> --detail <text>", "Write a finding of your own to Findings, beside those of the scanner, for a captured request whose response shows it. With control and shows, findings.retest can check it: control is a captured request where the bug must not show, and shows what the response of record has and that of control does not. Both are compared now, and nothing is sent. Answers with the id of the finding. Omitted session_id pins the active session.", Write, false, &["record", "title", "severity", "detail"], vec![json!({"record":12,"title":"Any order can be read","severity":"high","detail":"GET /orders/1002 answers another account with the order of its owner.","control":11,"shows":[{"status":200},{"text":"\"owner\":\"bob\""}]})]);
         ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, not_reproduced, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("findings.check_inputs", "findings check-inputs --request <id or number>", "Send harmless signs in the values of one request of HTTP, and tell which value the server stumbles over: a quote, a double quote and a backslash (each beside two of it), /0 and /1 behind a number, a comment, ../ in an id, a sum in the marks of a template, signs that a page has to escape, and an operator of a document database in place of the value ({\"$eq\":\"bob\"} in JSON, name[$eq]=bob in a query or a form). That last one goes out only in a sign-in with a password. The values are those of the query, of a form and of JSON, and the ids of the path; what signs in, passwords, PINs, codes for one time, keys of an API and tokens against forgery are left out, and of a request that signs in all but the name of the user. Numbers in JSON, XML and forms in parts are not tried either. The captured answer is the measure: where the request as it is gets another one by now, nothing else goes out. A password, a PIN or a code in the request goes out as it was captured, and never another one: if it is wrong by now, the account can lock, and dry_run says how often it goes out. A value that looks like a path, or has a name such as file, lang or template, is also tried as one: where `./` and `x/../` in front of it lead back to the same answer, /etc/passwd (and win.ini, where a backslash parts folders too) is asked for with ../ and four more ways, and only the text of that file in an answer is a finding. In all but a GET without a word such as delete or save, that is /proc/version, which nothing can change. A value that the captured answer leads to, by Location, Refresh or a meta refresh, goes out as an address at a made-up host under example.com, in up to ten forms, and a finding says that a browser would go there. Sniper does not. A value that a header of that answer has goes out with a line break and a header behind it, and that header in the answer is a finding. tries names these values, the password or code in the request, and what is not tried. It writes a finding only where the answers differ in the same way each time, and in doubt none. What changes by itself, such as a new token, is left out of the comparison. `says` is the result in words. values has each one with came: `reacts` (`finding` is its id, for findings.get; one without it is worth to know and no fault by itself), `nothing` or `unclear`. At most 22 requests for a value, 16 more for a path, 11 more for an address, 3 more for a header, and 3 more, or 6 where the page changes by itself, for at most 10 values, one after the other, and the request as it is behind each two in one that can change data, names a user, or has a password, a code or a key; a 429 or 503 ends it, and so does a request as it is that gets another answer by then: the values since the last time that it got its own are unclear. While OAST is on, a value that is a URL or a host, or has a name such as url or webhook, also goes out with an address under the name of the OAST server: once or twice for the value and once more for the check, which then waits 10 seconds for callbacks. A value whose address the server called reacts. addresses names these values and that server, or says why none goes out. The host has to be in Scope. A request that can change data, such as a POST, goes out only with can_change. dry_run names the values and counts the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12})]);
-        ("findings.guess_parameters", "findings guess-parameters --request <id or number>", "Find parameters that a GET or HEAD of HTTP takes and no page, script or answer shows, such as debug or include_deleted. Names of the session go first (parameters of its other endpoints, fields of its JSON answers), then a list of Sniper's own. Many go out in one request, each with a random value, and a group that is answered in another way is halved until one name is left; that one has to do the same five times, with a made-up name beside it that does nothing. Flags such as debug go out with 1 and true too, and one of them is told as debug=1. in is `query` (the default) or `headers`, which puts a random name in each address so that no cache gives the answer to others. `says` is the result in words. values has each name that did something, with came: `changes` (another answer), `comes_back` (its value stands in the answer) or `unclear`, and `request` as its row in HTTP. What was found is one Info finding of the endpoint (`finding`), which a second run replaces. Names that sign in, and those that say what to do, such as delete, are left out. A password, a PIN or a code in the request goes out each time: if it is wrong by now, the account can lock, and `tries` of a dry_run says so. A 429 or 503 ends it. The host has to be in Scope. dry_run counts the names and the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12}), json!({"request":12,"in":"headers"})]);
+        ("findings.check_inputs", "findings check-inputs --request <id or number>", "Send harmless signs in the values of one request of HTTP, and tell which value the server stumbles over: a quote, a double quote and a backslash (each beside two of it), /0 and /1 behind a number, a comment, ../ in an id, a sum in the marks of a template, signs that a page has to escape, and an operator of a document database in place of the value ({\"$eq\":\"bob\"} in JSON, name[$eq]=bob in a query or a form). That last one goes out only in a sign-in with a password. The values are those of the query, of a form, of JSON and of XML (by their path, as order/item or order/@id), and the ids of the path; what signs in, passwords, PINs, codes for one time, keys of an API and tokens against forgery are left out, and of a request that signs in all but the name of the user. Numbers in JSON and forms in parts are not tried either, nor is XML in another encoding than UTF-8, with a DTD of its own or with an error. The captured answer is the measure: where the request as it is gets another one by now, nothing else goes out. A password, a PIN or a code in the request goes out as it was captured, and never another one: if it is wrong by now, the account can lock, and dry_run says how often it goes out. A value that looks like a path, or has a name such as file, lang or template, is also tried as one: where `./` and `x/../` in front of it lead back to the same answer, /etc/passwd (and win.ini, where a backslash parts folders too) is asked for with ../ and four more ways, and only the text of that file in an answer is a finding. In all but a GET without a word such as delete or save, that is /proc/version, which nothing can change. A value that the captured answer leads to, by Location, Refresh or a meta refresh, goes out as an address at a made-up host under example.com, in up to ten forms, and a finding says that a browser would go there. Sniper does not. A value that a header of that answer has goes out with a line break and a header behind it, and that header in the answer is a finding. tries names these values, the password or code in the request, and what is not tried. It writes a finding only where the answers differ in the same way each time, and in doubt none. What changes by itself, such as a new token, is left out of the comparison. `says` is the result in words. values has each one with came: `reacts` (`finding` is its id, for findings.get; one without it is worth to know and no fault by itself), `nothing` or `unclear`. An unclear one with `request` showed a file, a redirect or a header once and not again: `says` has it, and `request` is its row in HTTP. At most 22 requests for a value, 16 more for a path, 11 more for an address, 3 more for a header, and 3 more, or 6 where the page changes by itself, for at most 10 values, one after the other, and the request as it is behind each two in one that can change data, names a user, or has a password, a code or a key; a 429 or 503 ends it, and so does a request as it is that gets another answer by then: the values since the last time that it got its own are unclear. A body of XML also goes out with a DOCTYPE: with an entity of its own in the place of up to five values, one at a time, and where one comes back, with an entity of /etc/passwd or win.ini there. The text of that file in the answer is a finding. That is up to 11 requests more, and `says` tells it where the server refuses a DOCTYPE. While OAST is on, three more carry an address at the OAST server in the DOCTYPE: a request for the one in an entity is a finding (a look-up of its host alone is a Low one), and one in an entity that nothing uses, which no parser opens, shows a filter that calls each address. While OAST is on, a value that is a URL or a host, or has a name such as url or webhook, also goes out with an address under the name of the OAST server: once or twice for the value and once more for the check, which then waits 10 seconds for callbacks. What was called goes out twice more, each time beside another one for the check and with 10 seconds more: a value reacts where the server called its address each time, and never the one for the check. addresses names these values and that server, or says why none goes out. The host has to be in Scope. A request that can change data, such as a POST, goes out only with can_change. dry_run names the values and counts the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12})]);
+        ("findings.guess_parameters", "findings guess-parameters --request <id or number>", "Find parameters that a GET or HEAD of HTTP takes and no page, script or answer shows, such as debug or include_deleted. Names of the session go first (parameters of its other endpoints, fields of its JSON answers), then a list of Sniper's own. Many go out in one request, each with a random value, and a group that is answered in another way is halved until one name is left; that one has to do the same five times, with a made-up name beside it that does nothing. Flags such as debug go out with 1 and true too, and one of them is told as debug=1. A value of the query that is a list of fields, as expand=tags,uploader, also goes out with the other fields of the captured JSON answer, each behind the captured ones: one counts, and is told as expand=owner, where the answer then has fields that a made-up name does not bring, and still the same rows. `says` has the names of these fields and never their values. in is `query` (the default) or `headers`, which puts a random name in each address so that no cache gives the answer to others. A header that comes back where the answers show a cache goes once more to such an address, which is then asked for signed out and without it: where the cache gives the value to that one too, `from_the_cache` is its row and `finding` of the value a Medium finding of its own. `says` is the result in words. values has each name that did something, with came: `changes` (another answer), `comes_back` (its value stands in the answer) or `unclear`, and `request` as its row in HTTP. What was found is one Info finding of the endpoint (`finding`), which a second run replaces. Names that sign in, and those that say what to do, such as delete, are left out. A password, a PIN or a code in the request goes out each time: if it is wrong by now, the account can lock, and `tries` of a dry_run says so. It also names the lists. A 429 or 503 ends it. The host has to be in Scope. dry_run counts the names and the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12}), json!({"request":12,"in":"headers"})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
         ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with sign-ins of Sniper's other browsers of the same kind.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
@@ -5965,12 +6223,12 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sign_in.remove", "sign-in remove <name>", "Remove a saved sign-in from every host. Requests it was put on keep it.", Write, false, &["name"], vec![json!({"name":"user B"})]);
         ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET, HEAD and GraphQL queries go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. through_cache also asks whether a cache keeps the page of the account where anybody can read it. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing: cache_requests is how many more through_cache can take, 0 where HTTP shows no cache.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
-        ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first and among them what an account is seldom given, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET, or a query of GraphQL, that shows the data. It goes out as its owner twice, then the write once, then the look again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the looks and the accounts that fit, and sends nothing. Where no address fits, `looks` is empty and `others` has the host's other requests: give as `look` the one that shows the change. For mass assignment, `also` adds fields to the JSON body or the form, such as {\"role\":\"admin\"}: `fields` of dry_run has those that the look shows and the body lacks, and `also_at` has where each goes, such as user.role. Leave `look` out then: it is a page of the account that sends the write, where there is one. The verdict is then about these fields alone: `changed` only where the look has the very value that was sent in place of another one, with their names in `set`. With as_another_site the write goes out as a page of another site can have the person's browser send it (CSRF): a POST that a cookie signs in, with only the cookies that a browser sends from there, without the app's own headers, and with JSON as text/plain. The query and the body go as they are. A write that such a page cannot send, or that would do more without a header that stays behind, such as Idempotency-Key or X-Up-Validate, does not go out, with the reason. `goes` of dry_run says how it goes, and `went` how it went. There is no judgement: verdict is `sent`, `why` says what the write was answered, whether nothing changed, and the names of what such a page has to know, and `changes` has what is there two seconds later too, or, where `why` says that this look failed or was stopped, what the one before it showed. (hidden) stands for a value that was not sent and can be a secret. Nothing is written in Findings: whether any site can make the change is yours to judge.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118}), json!({"tab_id":"tab-1","look":118,"also":{"role":"admin"}}), json!({"tab_id":"tab-1","look":118,"as_another_site":true})]);
+        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET, or a query of GraphQL, that shows the data. It goes out as its owner twice, then the write once, then the look again, and two seconds later once more where it shows no change: at most 5 requests, and the write is never repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the looks and the accounts that fit, and sends nothing. Where no address fits, `looks` is empty and `others` has the host's other requests: give as `look` the one that shows the change. For mass assignment, `also` adds fields to the JSON body or the form, such as {\"role\":\"admin\"}: `fields` of dry_run has those that the look shows and the body lacks, and `also_at` has where each goes, such as user.role. Leave `look` out then: it is a page of the account that sends the write, where there is one. The verdict is then about these fields alone: `changed` only where the look has the very value that was sent in place of another one, with their names in `set`. With `leave_out` the write goes without one thing that it has, to see whether the server asks for it: a token against forgery, approved_by, price. `can_leave_out` of dry_run names what can be left out, and never the value: fields of the body, values of the query, headers and cookies, with their place where two have one name. The verdict is then what came of the write without it. Without what names the thing, such as an id, the write can change more than that one: choose with care. With as_another_site the write goes out as a page of another site can have the person's browser send it (CSRF): a POST that a cookie signs in, with only the cookies that a browser sends from there, without the app's own headers, and with JSON as text/plain. The query and the body go as they are. A write that such a page cannot send, or that would do more without a header that stays behind, such as Idempotency-Key or X-Up-Validate, does not go out, with the reason. `goes` of dry_run says how it goes, and `went` how it went. There is no judgement: verdict is `sent`, `why` says what the write was answered, whether nothing changed, and the names of what such a page has to know, with which of them it was not tried without: `not_tried_without` has their names for `leave_out`, a field or a value of the query. `changes` has what is there two seconds later too, or, where `why` says that this look failed or was stopped, what the one before it showed. (hidden) stands for a value that was not sent and can be a secret. Nothing is written in Findings: whether any site can make the change is yours to judge.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118}), json!({"tab_id":"tab-1","look":118,"also":{"role":"admin"}}), json!({"tab_id":"tab-1","look":118,"leave_out":"approved_by"}), json!({"tab_id":"tab-1","look":118,"as_another_site":true})]);
         ("access.around", "access around --request <id or number>", "Send a GET or HEAD that was answered with 401 or 403 again in up to 24 other ways, and tell which of them get past the refusal: a proxy in front often makes it by the letters of the path, and the app behind reads them in its own way. The ways are other spellings of the path, X-Original-URL, X-Rewrite-URL and the headers of the client address. The method, the host and the account stay. A 200 alone is no way through: a path that does not exist goes out in the same way and has to get something else. `says` is the result in words. answers has each way that was not refused, with came: `same_as` (what another sign-in was given, `same_as` is its number), `got_through`, `any_path` (a path that does not exist gets the same) or `unclear`. At most 52 requests, one after the other; a 429 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
-        ("access.other_site", "access other-site --request <id or number>", "Tell whether a page of another site can read the answer to a signed-in GET, or open a WebSocket, with the person's cookies. The request goes out as it is, signed out, and as such a page would send it: with the Origin of another site, null, names that look like the site's own, another subdomain and http in place of https. An answer that is a script, such as JSONP or var user = {...}, goes out as a page would run it too. A script that begins in another way does not, and is `unclear` where its cookie goes along. Of a WebSocket, the row with status 101, only the handshake goes out, and no frame: what the server says or closes with by itself in the second behind it counts too. It is found only where the server allows that origin with credentials, or the script is one that such a page can run, or the WebSocket opens, the answer is the person's own, and signed out it is not. HTTP says by Set-Cookie whether a browser sends the cookie from another site: SameSite=Lax, Strict or none is told in `says`, and leaves a subdomain at most. `came` is found, not_found or unclear, `says` is the result in words, shown_by is the request that shows it, and finding is what it wrote in Findings. A request that signs in by a header such as Authorization alone is refused: no browser sends that by itself. At most 15 requests, one after the other; a 429 or 503 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
-        ("access.token", "access token --request <id or number>", "Tell whether the server looks at the signature of the JWT that signs a GET or HEAD in, in a header or a cookie. The request goes out as it is, without the token, and then with tokens that nobody signed: one bit of the signature changed, no signature, alg none, None, NONE and nOnE, a changed payload beside the old signature, and an RS, PS or ES token signed as HS256 with the public key, where HTTP has the JWKS or the certificate of its issuer. What may sign in beside the token, or renew it, goes out in the request as it is and never beside a forged token, which is each value of eight signs or more that is no number and no date, but for what browsers, usual libraries and analytics write and the key of an app: where the token does not sign in without it, or without another token, the result is `unclear` and no forged token goes out. Of several tokens it tries the one that the answer needs, and then each other one that gets the answer by itself, and `says` names where they are; one that got no forged token, as it may renew another, is the key of an app or had ended before the answer came, is named after `Not tried`, and the result is `unclear`: `No forged token … is accepted` begins `says` only where each was tried. Behind it stands which token was not tried with its public key, as HTTP has none for it. None goes out without another that the answer needs and that ends later, as that may renew it. It is found only where a forged token gives the same as the signed one, twice, and no token does not. It is High where a broken signature is refused and another one is taken, and Medium where a broken signature is taken: whose the token is was not tried then, so read whether the answer has anything of the person's. Where only a changed payload is taken it is `unclear`, as a session that is kept by its signature does the same. It refuses a token that has ended since then while something beside it may renew it, one in the same cookie or header as that, and one that stands in the address too. `came` is found, not_found or unclear, `says` is the result in words, shown_by is the request that shows it, and finding is what it wrote in Findings. No answer has the value of a token. At most 57 requests for three tokens, one after the other; a 429 or 503 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
+        ("access.other_site", "access other-site --request <id or number>", "Tell whether a page of another site can read the answer to a signed-in GET, POST, PUT, PATCH or DELETE, or open a WebSocket, with the person's cookies. The request goes out as it is, signed out, and as such a page would send it: with the Origin of another site, null, names that look like the site's own, another subdomain and http in place of https. An answer that is a script, such as JSONP or var user = {...}, goes out as a page would run it too. A script that begins in another way does not, and is `unclear` where its cookie goes along. Of a WebSocket, the row with status 101, only the handshake goes out, and no frame: what the server says or closes with by itself in the second behind it counts too. It is found only where the server allows that origin with credentials, or the script is one that such a page can run, or the WebSocket opens, the answer is the person's own, and signed out it is not. HTTP says by Set-Cookie whether a browser sends the cookie from another site: SameSite=Lax, Strict or none is told in `says`, and leaves a subdomain at most. `came` is found, not_found or unclear, `says` is the result in words, shown_by is the request that shows it, and finding is what it wrote in Findings. A request that signs in by a header such as Authorization alone is refused: no browser sends that by itself. At most 15 requests, one after the other; a 429 or 503 ends it. A POST, PUT, PATCH or DELETE can change data: the server is asked by OPTIONS first, as a browser does, for each origin, and it goes out once at most, from the first one that is let through. A browser sends a form without asking, so that goes out in any case. It keeps all that it has, but for a cookie that a browser holds back: `goes` of dry_run names that. It is never sent signed out: it is found only where HTTP has the same write refused signed out, `unclear` where HTTP has no such row, and `not_found` with nothing sent where HTTP has the same answer signed out. Its finding has no Retest. With ask_only it does not go out: an origin that OPTIONS allows is then `unclear`, a lead and no finding. Whether the write took effect is access.change with as_another_site. dry_run counts them (`asks` is how often OPTIONS goes out), and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118}), json!({"request":121,"ask_only":true})]);
+        ("access.token", "access token --request <id or number>", "Tell whether the server looks at the signature of the JWT that signs a GET or HEAD in, in a header or a cookie. The request goes out as it is, without the token, and then with tokens that nobody signed: one bit of the signature changed, no signature, alg none, None, NONE and nOnE, a changed payload beside the old signature, and an RS, PS or ES token signed as HS256 with the public key, where HTTP has the JWKS or the certificate of its issuer. What may sign in beside the token, or renew it, goes out in the request as it is and never beside a forged token, which is each value of eight signs or more that is no number and no date, but for what browsers, usual libraries and analytics write and the key of an app: where the token does not sign in without it, or without another token, the result is `unclear` and no forged token goes out. Of several tokens it tries the one that the answer needs, and then each other one that gets the answer by itself, and `says` names where they are; one that got no forged token, as it may renew another, is the key of an app or had ended before the answer came, is named after `Not tried`, and the result is `unclear`: `No forged token … is accepted` begins `says` only where each was tried. Behind it stands which token was not tried with its public key, as HTTP has none for it. None goes out without another that the answer needs and that ends later, as that may renew it. It is found only where a forged token gives the same as the signed one, twice, and no token does not. It is High where a broken signature is refused and another one is taken, and Medium where a broken signature is taken: whose the token is was not tried then, so read whether the answer has anything of the person's. Where only a changed payload is taken it is `unclear`, as a session that is kept by its signature does the same. It refuses a token that has ended since then while something beside it may renew it, one in the same cookie or header as that, and one that stands in the address too. `came` is found, not_found or unclear, `says` is the result in words, shown_by is the request that shows it, and finding is what it wrote in Findings. `elsewhere` names at most three other first folders of the host, such as /api/v1, where HTTP has a token of the same account and nothing was checked: `request` is one to check there. No answer has the value of a token. At most 57 requests for three tokens, one after the other; a 429 or 503 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
         ("vulndata.import", "vulndata import --file <path>", "Load a jsrepository-v4.json, known_exploited_vulnerabilities.json or EPSS .csv(.gz) file from this machine, at most 16 MiB, for networks that cannot reach the hosts. Sniper tells which source it is and checks it as a download; the next successful fetch replaces it.", Write, true, &["file"], vec![json!({"file":"known_exploited_vulnerabilities.json"})]);
@@ -6287,7 +6545,7 @@ fn service_map_not_called_output_schema() -> Value {
                 "required":["origin","path","named_in_url"],
                 "properties":{
                     "origin":{"type":"string"},
-                    "method":{"type":"string","description":"Absent when only a script names it."},
+                    "method":{"type":"string","description":"Absent when only a script names it, without a method beside the path."},
                     "path":{"type":"string","description":"As it was named, with its query. {id} is where a script puts a value."},
                     "operation":{"type":"string","description":"A GraphQL operation that only a script or an imported file has, such as `mutation ImpersonateUser`."},
                     "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it. Absent for an imported one."},
@@ -8034,7 +8292,8 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "signed_out":{"type":"boolean","description":"Send the request without a sign-in. Not with as."},
             "as_another_site":{"type":"boolean","description":"Send the request as a page of another site. Not with as, signed_out or also."},
             "also":{"type":["object","null"],"description":"Fields to add to the body, by name, with the value of each: {\"role\":\"admin\"}. dry_run lists those that the look shows and the body does not have, in fields. Each goes beside the fields of the same thing: into {\"user\":{…}}, as user[role] in a form, as a step of its own in JSON Patch."},
-            "dry_run":{"type":"boolean","description":"Give the requests to look at, the accounts that fit and the fields that could go with it, and send nothing."}
+            "leave_out":{"type":["string","null"],"minLength":1,"description":"One thing of the request that it goes without, by its name in can_leave_out of dry_run: a field of the body, a value of the query, a header or a cookie. Not with also; as_another_site takes a field or a value of the query. Without what names the thing, the write can change more than that one."},
+            "dry_run":{"type":"boolean","description":"Give the requests to look at, the accounts that fit, the fields that could go with it and what it can go without, and send nothing."}
         }),
         "access.around" => json!({
             "request":{"type":["string","integer"],"description":"The refused request, by its number in HTTP history or its ID."},
@@ -8042,6 +8301,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
         }),
         "access.other_site" => json!({
             "request":{"type":["string","integer"],"description":"The signed-in request, by its number in HTTP history or its ID."},
+            "ask_only":{"type":"boolean","description":"Of a POST, PUT, PATCH or DELETE: ask the server by OPTIONS alone, and do not send it."},
             "dry_run":{"type":"boolean","description":"Count the requests, and send nothing."}
         }),
         "access.token" => json!({
@@ -8232,6 +8492,7 @@ fn history_list_output_schema(operation: &str) -> Option<Value> {
     item["properties"]["label"] = json!({"type":"string"});
     // Not in the schema that saved.v1 has too: that one is closed.
     item["properties"]["browser_request"] = json!({"type":"boolean","description":"True where a browser sent the request by itself; omitted otherwise."});
+    item["properties"]["sent_by_check"] = json!({"type":"boolean","description":"True where a check, the Fuzzer or Active Scan sent the request; omitted otherwise."});
     item["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`, or `query GetOrder +3` for several; omitted otherwise."});
     item["properties"]["has_jwt"] = json!({"type":"boolean","description":"True when a JWT signs the request in, which access token can check; omitted otherwise."});
     item["properties"]["answer_open"] = json!({"type":"boolean","description":"True while the answer still comes, whose size response_bytes is not yet; omitted otherwise."});
@@ -8343,6 +8604,14 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
                 .extend([json!("detail"), json!("evidence")]);
             finding["properties"]["detail"] = json!({"type":"string"});
             finding["properties"]["evidence"] = json!({"type":"string"});
+            finding["properties"]["note"] = json!({"type":"string","description":"What somebody noted beside the text of the rule."});
+            finding["properties"]["original"] = json!({
+                "type":"object",
+                "description":"What it said before findings.edit, only where that was something else. `note` is the detail of a finding that was added.",
+                "properties":{
+                    "title":{"type":"string"}, "severity":{"type":"string"}, "note":{"type":"string"}
+                }
+            });
             finding["properties"]["check"] = json!({
                 "type":"object",
                 "description":"How findings.retest looks at it again, and in `last` what came of it. Absent from a finding that cannot be checked."
@@ -8635,6 +8904,10 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "type":["boolean","null"],"default":false,
             "description":"Leave out what a browser sent by itself, for an update or its own sign-in state, to a host that the Scope does not name. Null uses false."
         }));
+        properties.insert("hide_sent_by_checks".into(), json!({
+            "type":["boolean","null"],"default":false,
+            "description":"Leave out what the checks, the Fuzzer and Active Scan sent. Null uses false."
+        }));
     }
     let held = match operation {
         "capture.auto_replace.set" => Some(AUTO_REPLACE_FILE),
@@ -8829,7 +9102,7 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     }
     if matches!(
         operation,
-        "findings.retest" | "findings.hide" | "findings.unhide"
+        "findings.retest" | "findings.hide" | "findings.unhide" | "findings.edit"
     ) {
         properties.insert(
             "id".into(),
@@ -8842,6 +9115,24 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 "Work in this session without switching it; omitted or null pins the active session.",
             ),
         );
+    }
+    if operation == "findings.edit" {
+        for (name, schema) in [
+            (
+                "title",
+                json!({"type":["string","null"],"description":"The problem in one line. Only a finding that was added takes another one."}),
+            ),
+            (
+                "severity",
+                json!({"type":["string","null"],"enum":["info","low","medium","high","critical",null]}),
+            ),
+            (
+                "note",
+                json!({"type":["string","null"],"description":"A note beside what the rule says, or the detail of a finding that was added. An empty text takes it away."}),
+            ),
+        ] {
+            properties.insert(name.into(), schema);
+        }
     }
     if operation == "findings.add" {
         for (name, schema) in [
@@ -8989,6 +9280,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "findings.list" => "session_id limit hidden",
         "event_log.list" => "session_id limit",
         "findings.get" | "findings.hide" | "findings.unhide" => "id session_id",
+        "findings.edit" => "id title severity note session_id",
         "findings.count" => "session_id",
         "findings.report" => "ids session_id",
         "findings.add" => "record title severity detail evidence control shows session_id",
@@ -9003,7 +9295,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "scanner.custom.update" => "session_id id patch file stdin",
         "capture.http.clear" | "capture.http.unread" => "session_id",
         "capture.http.import" => "file base session_id dry_run",
-        "capture.http.export" => "requests out with_sign_ins session_id query method limit offset before_sequence host status status_range since mime hide_browser_requests sort_key sort_direction",
+        "capture.http.export" => "requests out with_sign_ins session_id query method limit offset before_sequence host status status_range since mime hide_browser_requests hide_sent_by_checks sort_key sort_direction",
         "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
         "session.switch" => "id force",
         "session.delete"
@@ -9011,13 +9303,14 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         | "session.port.open"
         | "session.port.close"
         | "session.group.clear" => "id",
-        "capture.http.list" => "session_id query method limit offset before_sequence page host status status_range since mime hide_browser_requests sort_key sort_direction",
+        "capture.http.list" => "session_id query method limit offset before_sequence page host status status_range since mime hide_browser_requests hide_sent_by_checks sort_key sort_direction",
         "sign_in.list" => "",
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
         "access.check" => "session_id requests query method host status status_range since mime as signed_out through_cache delay dry_run",
-        "access.change" => "tab_id look as signed_out as_another_site also session_id dry_run",
-        "access.around" | "access.other_site" | "access.token" => "request session_id dry_run",
+        "access.change" => "tab_id look as signed_out as_another_site also leave_out session_id dry_run",
+        "access.other_site" => "request ask_only session_id dry_run",
+        "access.around" | "access.token" => "request session_id dry_run",
         "access.list" => "session_id",
         "access.show" | "access.stop" => "id session_id",
         "capture.browser.list" => "",
@@ -9161,6 +9454,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::Retest(args) => json_preview(args),
             FindingsCommand::CheckInputs(args) => json_preview(args),
             FindingsCommand::GuessParameters(args) => json_preview(args),
+            FindingsCommand::Edit(args) => json_preview(args),
             FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => json_preview(args),
         },
         Command::EventLog {
@@ -9472,7 +9766,12 @@ fn command_api_preview(command: &Command) -> Result<Value> {
         Command::Access { command } => command.api_preview(),
         Command::Tcp { command } => command.api_preview(),
         Command::Agent { command } => command.api_preview(),
-        Command::Findings { command } => findings_api_preview(command),
+        Command::Findings { command } => {
+            if let FindingsCommand::Edit(args) = command {
+                args.check()?;
+            }
+            findings_api_preview(command)
+        }
         Command::EventLog {
             command: EventLogCommand::List(args),
         } => api_preview(
@@ -10133,6 +10432,13 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
         }
         FindingsCommand::GuessParameters(args) => {
             return api_preview("POST", GUESS_PARAMETERS, Some(args.body(args.session_id)))
+        }
+        FindingsCommand::Edit(args) => {
+            return api_preview(
+                "POST",
+                "/api/findings/edit",
+                Some(args.body(args.session_id)),
+            )
         }
         FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => {
             let hidden = matches!(command, FindingsCommand::Hide(_));
@@ -10814,6 +11120,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     .iter()
                     .map(|(name, value)| format!("{name}={value}"))
                     .collect(),
+                leave_out: call_optional(operation, input, "leave_out")?,
                 session_id: call_optional(operation, input, "session_id")?,
                 dry_run: call_bool(operation, input, "dry_run")?,
             };
@@ -10838,7 +11145,10 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 command: match operation {
                     "access.around" => AccessCommand::Around(args),
                     "access.token" => AccessCommand::Token(args),
-                    _ => AccessCommand::OtherSite(args),
+                    _ => AccessCommand::OtherSite(AccessOtherSiteArgs {
+                        request: args,
+                        ask_only: call_bool(operation, input, "ask_only")?,
+                    }),
                 },
             }
         }
@@ -11048,6 +11358,19 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         "findings.get" => Command::Findings {
             command: FindingsCommand::Get(call_session_item(operation, input)?),
         },
+        "findings.edit" => {
+            let args = FindingEditArgs {
+                id: call_required(operation, input, "id")?,
+                title: call_optional(operation, input, "title")?,
+                severity: call_optional_enum_string(operation, input, "severity", &SEVERITIES)?,
+                note: call_optional(operation, input, "note")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            };
+            args.check()?;
+            Command::Findings {
+                command: FindingsCommand::Edit(args),
+            }
+        }
         "findings.hide" => Command::Findings {
             command: FindingsCommand::Hide(call_session_item(operation, input)?),
         },
@@ -12421,7 +12744,10 @@ async fn run(cli: Cli) -> Result<()> {
                 AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. })
                 | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. })
                 | AccessCommand::Around(AccessRequestArgs { dry_run: asked, .. })
-                | AccessCommand::OtherSite(AccessRequestArgs { dry_run: asked, .. })
+                | AccessCommand::OtherSite(AccessOtherSiteArgs {
+                    request: AccessRequestArgs { dry_run: asked, .. },
+                    ..
+                })
                 | AccessCommand::Token(AccessRequestArgs { dry_run: asked, .. }),
         }
         | Command::Replay {
@@ -15682,7 +16008,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
             let path = session_query_path("/api/runtime", session_id);
             let runtime: RuntimeSettingsSnapshot = api.get_json(&path).await?;
-            print_json(&scope_output(runtime, session_id)?)
+            print_json(&scope_output(runtime, session_id, &[])?)
         }
         TargetCommand::SetScope(args) => {
             let (session_id, expected_active_session_id) =
@@ -15705,6 +16031,8 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             } else {
                 None
             };
+            let lists = [&scope_patterns, &excluded_scope_patterns];
+            let given: Vec<_> = lists.into_iter().flatten().flatten().cloned().collect();
             let runtime: RuntimeSettingsSnapshot = api
                 .post_json(
                     "/api/runtime",
@@ -15727,7 +16055,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             {
                 bail!("this Sniper cannot block requests outside scope; update the app");
             }
-            print_json(&scope_output(runtime, session_id)?)
+            print_json(&scope_output(runtime, session_id, &given)?)
         }
     }
 }
@@ -18964,7 +19292,7 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
         FindingsCommand::Get(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = session_query_path(&format!("/api/findings/{}", args.id), Some(session_id));
-            let finding: ScannerFinding = api.get_json(&path).await?;
+            let finding: ReadFinding = api.get_json(&path).await?;
             print_session_read_json(&finding, session_id)
         }
         FindingsCommand::Count(args) => {
@@ -19025,6 +19353,13 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             let body = args.body(Some(session_id));
             let guessed: Value = api.post_json_long(GUESS_PARAMETERS, &body).await?;
             print_session_read_json(&guessed, session_id)
+        }
+        FindingsCommand::Edit(args) => {
+            args.check()?;
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let body = args.body(Some(session_id));
+            let edited: ReadFinding = api.post_json("/api/findings/edit", &body).await?;
+            print_session_read_json(&edited, session_id)
         }
         FindingsCommand::Hide(ref args) | FindingsCommand::Unhide(ref args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
@@ -19689,6 +20024,9 @@ fn history_list_path(session_id: Option<Uuid>, args: &HistoryListArgs) -> Result
     }
     if args.hide_browser_requests {
         params.push(("hide_browser_requests".to_string(), "true".to_string()));
+    }
+    if args.hide_sent_by_checks {
+        params.push(("hide_sent_by_checks".to_string(), "true".to_string()));
     }
     let sort_key = args
         .sort_key
@@ -23518,7 +23856,7 @@ mod tests {
     }
 
     #[test]
-    fn a_list_leaves_out_browser_requests_only_when_asked() {
+    fn a_list_leaves_out_browser_requests_and_checks_only_when_asked() {
         let by_flag = |flags: &[&str]| {
             let command = ["sniper-cli", "capture", "http", "list"];
             Cli::try_parse_from(command.iter().chain(flags))
@@ -23534,6 +23872,14 @@ mod tests {
             (
                 by_call(json!({"hide_browser_requests": true})).unwrap(),
                 "/api/transactions?hide_browser_requests=true",
+            ),
+            (
+                by_flag(&["--hide-sent-by-checks"]).unwrap().command,
+                "/api/transactions?hide_sent_by_checks=true",
+            ),
+            (
+                by_call(json!({"hide_sent_by_checks": true})).unwrap(),
+                "/api/transactions?hide_sent_by_checks=true",
             ),
         ] {
             let Command::Capture {
@@ -27898,9 +28244,9 @@ mod tests {
         ])
         .unwrap_err()
         .to_string();
-        assert!(help.contains("active session"), "{help}");
-        assert!(help.contains("never loads or activates"), "{help}");
-        assert!(help.contains("not wire bytes"), "{help}");
+        assert!(help.contains("has to receive traffic now"), "{help}");
+        assert!(help.contains("sends nothing"), "{help}");
+        assert!(help.contains("shorter than what the server sent"), "{help}");
     }
 
     #[test]
@@ -27964,6 +28310,36 @@ mod tests {
             assert!(session_id_schema.get("format").is_none());
             assert_eq!(session_id_schema["type"], json!(["string", "null"]));
         }
+    }
+
+    #[test]
+    fn a_finding_is_edited_by_what_is_named_alone() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let by_flag = |flags: &[&str]| {
+            let argv = ["sniper-cli", "findings", "edit", "--id", id];
+            let command = Cli::try_parse_from(argv.iter().chain(flags));
+            dry_run_command(&command.unwrap().command)
+        };
+        let by_call = |input: Value| command_from_operation_input("findings.edit", &input);
+        let (flags, input) = (
+            ["--severity", "low", "--note", ""],
+            json!({ "id": id, "severity": "low", "note": "" }),
+        );
+        let body = json!({ "session_id": null, "id": id, "severity": "low", "note": "" });
+        for plan in [
+            by_flag(&flags),
+            dry_run_command(&by_call(input.clone()).unwrap()),
+        ] {
+            let api = &plan.unwrap()["api"];
+            assert_eq!(
+                (&api["path"], &api["body"]),
+                (&json!("/api/findings/edit"), &body)
+            );
+        }
+        let told = "provide at least one of --title, --severity, or --note";
+        assert_eq!(by_flag(&[]).unwrap_err().to_string(), told);
+        assert_eq!(by_call(json!({ "id": id })).unwrap_err().to_string(), told);
+        assert!(by_call(json!({ "id": id, "severity": "awful" })).is_err());
     }
 
     #[test]
@@ -28767,6 +29143,37 @@ mod tests {
         let command = <Cli as clap::CommandFactory>::command();
         silent(&command, "sniper-cli", &mut found);
         assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    // `--id <ID>` stood there alone, and the help of `wait` was a note about `list`.
+    #[test]
+    fn each_option_says_what_it_is() {
+        fn silent(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for option in command.get_arguments().filter(|it| !it.is_hide_set()) {
+                if option.get_help().is_none() {
+                    found.push(format!("{path}: {}", option.get_id()));
+                }
+            }
+            for child in command.get_subcommands().filter(|it| !it.is_hide_set()) {
+                silent(child, &format!("{path} {}", child.get_name()), found);
+            }
+        }
+        let mut found = Vec::new();
+        let command = <Cli as clap::CommandFactory>::command();
+        silent(&command, "sniper-cli", &mut found);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        for (words, starts) in [
+            ("capture intercept wait", "Wait for a held request"),
+            (
+                "capture response-intercept wait",
+                "Wait for a held response",
+            ),
+        ] {
+            let wait = command_named(words);
+            assert!(wait.get_long_about().is_none(), "{words}");
+            let about = wait.get_about().unwrap().to_string();
+            assert!(about.starts_with(starts), "{words}: {about}");
+        }
     }
 
     // A raw request for a port that speaks HTTP waited for a TLS handshake.
@@ -31482,14 +31889,33 @@ mod tests {
         }))
         .unwrap();
         let session_id = Uuid::from_u128(7);
+        let mut told = json!({
+            "scope_patterns": ["*.example.com"],
+            "excluded_scope_patterns": ["cdn.example.com"],
+            "block_out_of_scope": false,
+            "session_id": session_id,
+        });
         assert_eq!(
-            super::scope_output(runtime, Some(session_id)).unwrap(),
-            json!({
-                "scope_patterns": ["*.example.com"],
-                "excluded_scope_patterns": ["cdn.example.com"],
-                "block_out_of_scope": false,
-                "session_id": session_id,
-            })
+            super::scope_output(runtime.clone(), Some(session_id), &[]).unwrap(),
+            told
+        );
+        let ports = ["127.0.0.1:16560", "127.0.0.1:16561", "a.example.com:80"];
+        told["note"] =
+            json!("A pattern has no port: every port of 127.0.0.1, a.example.com is covered.");
+        assert_eq!(
+            super::scope_output(runtime.clone(), Some(session_id), &ports.map(String::from))
+                .unwrap(),
+            told
+        );
+        let paths = [
+            "https://a.example.com:8443/admin",
+            "b.example.com/x",
+            "c.example.com/",
+        ];
+        told["note"] = json!("A pattern has no port: every port of a.example.com is covered. A pattern has no path: every path of a.example.com, b.example.com is covered.");
+        assert_eq!(
+            super::scope_output(runtime, Some(session_id), &paths.map(String::from)).unwrap(),
+            told
         );
     }
 

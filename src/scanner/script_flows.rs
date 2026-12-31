@@ -7,7 +7,7 @@
 use std::{ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
-use regex::Regex;
+use regex::{Captures, Regex};
 
 use super::{
     find_ascii_ci, is_binary_body, is_external_redirect_location, is_html_page_response,
@@ -15,7 +15,10 @@ use super::{
     redirect_stays_on_the_site, response_mime_essence, returned_input, truncate_evidence,
     ScannerFinding, Severity,
 };
-use crate::model::TransactionRecord;
+use crate::{
+    model::TransactionRecord,
+    recon_sources::{js_tokens, JsToken},
+};
 
 const MARKUP: &str = "Script writes a part of the address into the page";
 const CODE: &str = "Script runs a part of the address as code";
@@ -61,6 +64,14 @@ enum Kind {
     Query,
     /// The data of a message, or a part of it.
     Message,
+}
+
+/// The end of the way of a value.
+enum End {
+    Harm(Flow),
+    /// Somebody got a part of a message who may know its sender by it: by a
+    /// token, or by the ID of a request.
+    Asked,
 }
 
 struct Flow {
@@ -195,7 +206,8 @@ fn flows(script: &str, left: &mut usize) -> Vec<(String, Flow)> {
             (start, end, kind) = (start - call.len(), script.len() - rest.len(), Kind::Query);
         }
         let mut names = Vec::new();
-        if let Some(flow) = follow(script, start..end, kind, &mut names, 3, left) {
+        let end = follow(script, start..end, kind, &mut names, Vec::new(), 3, left);
+        if let Some(End::Harm(flow)) = end {
             // The address as a whole begins as this site does.
             let whole = kind == Kind::Text && name != "location.hash";
             if flow.title != GOES || !whole {
@@ -211,14 +223,16 @@ fn flows(script: &str, left: &mut usize) -> Vec<(String, Flow)> {
 }
 
 /// Where the value that stands at `at` does harm: at once, or by a variable.
+/// Fields of a message that are in `checked` do none.
 fn follow(
     script: &str,
     at: Range<usize>,
     kind: Kind,
     names: &mut Vec<String>,
+    checked: Vec<String>,
     steps: usize,
     left: &mut usize,
-) -> Option<Flow> {
+) -> Option<End> {
     static PARAMETER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"^\.get\(\s*["'`]([^"'`\\\n]{1,60})["'`]\s*\)"#).expect("valid call")
     });
@@ -284,11 +298,11 @@ fn follow(
         let start = what
             .as_str()
             .find(|it: char| it.is_ascii_alphanumeric() || "._$".contains(it));
-        return Some(Flow {
+        return Some(End::Harm(Flow {
             title,
             place: name.split(['(', '=', ' ', ':']).next()?.to_string(),
             evidence: from + what.start() + start?..end,
-        });
+        }));
     }
     let name = assigned()?.get(1)?.as_str();
     let steps = steps.checked_sub(1)?;
@@ -297,9 +311,13 @@ fn follow(
     // A callback, or a function within, that calls something else by the name.
     let variable = regex::escape(name);
     let use_of = Regex::new(&format!(
-        r"(?P<shadow>(?:function\s*[\w$]*)?\([^()]{{0,80}}(?:^|[^\w$.]){variable}\b[^()]{{0,80}}\)\s*(?:=>|\{{)|(?:^|[^\w$.]){variable}\s*=>)|(?:^|[^\w$.])(?P<at>{variable})(?P<part>(?:\.[A-Za-z_$][\w$]*)*)(?P<then>[^\w$]|$)"
+        r"(?P<shadow>(?:function\s*[\w$]*)?\([^()]{{0,80}}(?:^|[^\w$.]){variable}\b[^()]{{0,80}}\)\s*(?:=>|\{{)|(?:^|[^\w$.]){variable}\s*=>)|(?:^|[^\w$.])(?P<at>{variable})(?P<part>(?:\??\.[A-Za-z_$][\w$]*)*)(?P<then>[^\w$]|$)"
     ))
     .ok()?;
+    if kind == Kind::Message {
+        let within = (end, rest, &*texts);
+        return follow_message(script, within, &use_of, checked, steps, left);
+    }
     let mut from = 0;
     while let Some(used) = use_of.captures_at(rest, from) {
         if used.name("shadow").is_some() {
@@ -310,13 +328,9 @@ fn follow(
         if texts.iter().any(|text| text.contains(&at.start())) {
             continue;
         }
-        let stop = match kind {
-            Kind::Message => part.end(),
-            _ => at.end(),
-        };
-        let start = end + at.start();
-        if let Some(flow) = follow(script, start..end + stop, kind, names, steps, left) {
-            return Some(flow);
+        let range = end + at.start()..end + at.end();
+        if let Some(found) = follow(script, range, kind, names, Vec::new(), steps, left) {
+            return Some(found);
         }
         if may_be_checked(rest, at.range(), part.as_str(), &rest[then.start()..]) {
             return None;
@@ -324,6 +338,215 @@ fn follow(
     }
     None
 }
+
+/// Follows a message, or a part of it, from each place that has it. What is done
+/// with one field says nothing of another, unless it may tell who sent them.
+fn follow_message(
+    script: &str,
+    (start, rest, texts): (usize, &str, &[Range<usize>]),
+    use_of: &Regex,
+    mut checked: Vec<String>,
+    steps: usize,
+    left: &mut usize,
+) -> Option<End> {
+    // Without its texts, so that their brackets do not count.
+    let mut code = rest.as_bytes().to_vec();
+    for text in texts {
+        code[text.clone()].fill(b' ');
+    }
+    let mut from = 0;
+    while let Some(used) = use_of.captures_at(rest, from) {
+        if used.name("shadow").is_some() {
+            return None;
+        }
+        let (at, part) = (used.name("at")?, used.name("part")?);
+        from = part.end();
+        let at = at.start()..part.end();
+        let part = part.as_str().replace('?', "");
+        if texts.iter().any(|text| text.contains(&at.start)) || is_in_one_of(&checked, &part) {
+            continue;
+        }
+        // What was checked of it keeps that under another name.
+        let of_it = checked.iter().filter_map(|it| it.strip_prefix(&*part));
+        let of_it = of_it.filter(|it| it.starts_with('.')).map(String::from);
+        let (names, of_it) = (&mut Vec::new(), of_it.collect());
+        let range = start + at.start..start + at.end;
+        let end = follow(script, range, Kind::Message, names, of_it, steps, left);
+        if end.is_some() {
+            return end;
+        }
+        match asked_with(script, rest, &code, at, &part) {
+            Asks::Nothing => {}
+            Asks::Who => return Some(End::Asked),
+            Asks::What => match field_of(&part) {
+                "" => return None,
+                field => checked.push(field.to_string()),
+            },
+        }
+    }
+    None
+}
+
+/// What the use of a message, or of a part of it, asks.
+enum Asks {
+    Nothing,
+    /// What it is: anybody who reads the script can write one that passes.
+    What,
+    /// In doubt who sent it: whoever gets it can know a token by it.
+    Who,
+}
+
+fn asked_with(script: &str, rest: &str, code: &[u8], at: Range<usize>, part: &str) -> Asks {
+    // What it is compared with, or looked through for: a text, a number or a name.
+    const VALUE: &str = r#"("[^"\n]*"|'[^'\n]*'|`[^`$]*`|void 0|[\w$.]+|/|)"#;
+    static BEHIND: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^\s*[=!]==?\s*{VALUE}")).expect("valid comparison"));
+    static BEFORE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"{VALUE}\s*[=!]==?\s*$")).expect("valid comparison"));
+    static LOOKS_FOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"^\(\s*{VALUE}")).expect("valid call"));
+    let from = previous_char_boundary(rest, at.start.saturating_sub(120));
+    let (before, then) = (rest[from..at.start].trim_end(), &rest[at.end..]);
+    let type_of = before.strip_suffix("typeof");
+    let before = type_of.unwrap_or(before);
+    let of_a_check = |value: &str| match is_written(script, value) {
+        true => Asks::What,
+        false => Asks::Who,
+    };
+    let compared = BEHIND.captures(then).or_else(|| BEFORE.captures(before));
+    if let Some(value) = compared.as_ref().and_then(|it| it.get(1)) {
+        return match value.as_str() {
+            // It is there, or is what can have markup.
+            "null" | "undefined" | "void 0" | "''" | "\"\"" => Asks::Nothing,
+            it if type_of.is_some() => match it.trim_matches(['"', '\'', '`']) {
+                "object" | "string" | "undefined" => Asks::Nothing,
+                _ => Asks::What,
+            },
+            it => of_a_check(it),
+        };
+    }
+    let then = then.trim_start();
+    if then.starts_with('=') && !then.starts_with("=>") {
+        return Asks::What;
+    }
+    if CHECKS.iter().any(|call| part.ends_with(call)) {
+        let value = LOOKS_FOR.captures(then).and_then(|it| it.get(1));
+        return of_a_check(value.map_or("", |it| it.as_str()));
+    }
+    if then.starts_with("in ") {
+        return Asks::Who;
+    }
+    given_to(script, rest, code, at.start)
+}
+
+/// What asks whoever gets the value at `at`: a function, or a table that it is a
+/// key of.
+fn given_to(script: &str, rest: &str, code: &[u8], mut at: usize) -> Asks {
+    static CALLED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?:([\w$.]+|\[\s*["'`][^\[\]]*\]|/\w*)\.)?([\w$]*)$"#).expect("valid call")
+    });
+    while let Some(open) = opened_before(code, at) {
+        at = open;
+        let outside = rest[..open].trim_end();
+        let last = outside.bytes().last().unwrap_or(b';');
+        let is_value = last.is_ascii_alphanumeric() || matches!(last, b'_' | b'$' | b')' | b']');
+        match code[open] {
+            b'[' if is_value => return Asks::Who,
+            // The start of a block, and not of an object or of `${`.
+            b'{' if !matches!(last, b'(' | b',' | b':' | b'[' | b'=' | b'$') => {
+                return Asks::Nothing;
+            }
+            b'(' if matches!(last, b')' | b']') => return Asks::Who,
+            b'(' if is_value => {}
+            _ => continue,
+        }
+        let from = previous_char_boundary(outside, outside.len().saturating_sub(120));
+        let Some(called) = CALLED.captures(&outside[from..]) else {
+            return Asks::Who;
+        };
+        let of = called.get(1).map_or("", |it| it.as_str());
+        match (of, called.get(2).map_or("", |it| it.as_str())) {
+            ("console", _) | ("", "if" | "for" | "while" | "log" | "alert") => {
+                return Asks::Nothing;
+            }
+            // The language itself does not know who sent it.
+            ("", "switch" | "Number" | "parseInt" | "parseFloat" | "Boolean" | "isNaN")
+            | ("Array", "isArray")
+            | ("Number", _) => return Asks::What,
+            ("JSON", "parse")
+            | ("", "String" | "decodeURI" | "decodeURIComponent" | "unescape" | "return") => {}
+            // A list, or a pattern, that anybody can read in the script.
+            (of, "includes" | "indexOf" | "has" | "test") if is_written(script, of) => {
+                return Asks::What;
+            }
+            _ => return Asks::Who,
+        }
+    }
+    Asks::Nothing
+}
+
+/// The bracket that is still open at a place, within its statement.
+fn opened_before(code: &[u8], at: usize) -> Option<usize> {
+    let mut closed = 0usize;
+    for (at, byte) in code[..at].iter().enumerate().rev() {
+        match byte {
+            b')' | b']' | b'}' => closed += 1,
+            b'(' | b'[' | b'{' if closed == 0 => return Some(at),
+            b'(' | b'[' | b'{' => closed -= 1,
+            b';' if closed == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the script has the value itself: as a text, a number, a pattern or a
+/// list of texts, or under a name that it gives one.
+fn is_written(script: &str, value: &str) -> bool {
+    const TEXT: &str = r#"\s*(?:new Set\(\s*)?\[?\s*["'`][^"'`]"#;
+    let begins = value.starts_with(['"', '\'', '`', '[', '/']);
+    if begins || value.starts_with(|it: char| it.is_ascii_digit()) {
+        return true;
+    }
+    let mut names = value.rsplit('.');
+    let name = regex::escape(names.next().unwrap_or(""));
+    let given = match names.next() {
+        // `KIND.NOTICE`, which is no other `NOTICE`.
+        Some(of) => format!(
+            r"(?:^|[^\w$.]){}\s*=\s*\{{(?:[^{{}}]*[^\w$])?{name}\s*:{TEXT}",
+            regex::escape(of)
+        ),
+        None if matches!(value, "true" | "false") => return true,
+        // A minified name is that of many things.
+        None if name.len() < 3 => return false,
+        None => format!(r"(?:^|[^\w$.]){name}\s*={TEXT}"),
+    };
+    Regex::new(&given).is_ok_and(|it| it.is_match(script))
+}
+
+/// The field that a use of a message is about: `.a` of `.a.startsWith(`.
+fn field_of(part: &str) -> &str {
+    CHECKS
+        .iter()
+        .find_map(|call| part.strip_suffix(call))
+        .unwrap_or(part)
+}
+
+fn is_in_one_of(fields: &[String], part: &str) -> bool {
+    let mut left = fields.iter().filter_map(|it| part.strip_prefix(&**it));
+    left.any(|left| left.is_empty() || left.starts_with('.'))
+}
+
+/// What a text has to look into it.
+const CHECKS: [&str; 7] = [
+    ".match",
+    ".startsWith",
+    ".indexOf",
+    ".includes",
+    ".search",
+    ".endsWith",
+    ".test",
+];
 
 /// Whether a use of a variable may be a check of its value, or gives it another.
 fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool {
@@ -349,18 +572,7 @@ fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool 
         if before.ends_with(['[', '=']) && then.starts_with([']', ')', '&', '|', '?']) {
             return true;
         }
-    } else if [
-        ".match",
-        ".startsWith",
-        ".indexOf",
-        ".includes",
-        ".search",
-        ".endsWith",
-        ".test",
-    ]
-    .iter()
-    .any(|call| part.ends_with(call))
-    {
+    } else if CHECKS.iter().any(|call| part.ends_with(call)) {
         return true;
     }
     then.starts_with("in ")
@@ -379,36 +591,28 @@ fn may_be_checked(rest: &str, at: Range<usize>, part: &str, then: &str) -> bool 
 }
 
 /// The code after a place, up to the end of the block that it is in, and where
-/// in it a text stands.
+/// in it a text, a comment or a regular expression stands.
 fn scope_after(script: &str, from: usize) -> (&str, Vec<Range<usize>>) {
     let to = next_char_boundary(script, (from + FOLLOWED).min(script.len()));
     let rest = &script[from..to];
-    let (mut depth, mut quote, mut texts) = (0usize, None, Vec::new());
-    let mut escaped = false;
-    for (at, byte) in rest.bytes().enumerate() {
-        match (quote, byte) {
-            (Some(_), b'\\') => {
-                escaped = !escaped;
-                continue;
-            }
-            (Some((open, start)), _)
-                if (open == byte && !escaped) || (open != b'`' && byte == b'\n') =>
-            {
-                if open != b'`' {
-                    texts.push(start..at);
-                }
-                quote = None;
-            }
-            (None, b'"' | b'\'' | b'`') => quote = Some((byte, at)),
-            (None, b'{') => depth += 1,
-            (None, b'}') => match depth.checked_sub(1) {
+    let (mut depth, mut read, mut texts) = (0usize, 0, Vec::new());
+    for (at, token) in js_tokens(rest) {
+        // Between two tokens there is space or a comment.
+        texts.push(read..at.start);
+        read = at.end;
+        match token {
+            JsToken::Mark(b'{') => depth += 1,
+            JsToken::Mark(b'}') => match depth.checked_sub(1) {
                 Some(outer) => depth = outer,
-                None => return (&rest[..at], texts),
+                None => return (&rest[..at.start], texts),
             },
+            // A template can have code in it.
+            JsToken::Text(_) if !rest[at.clone()].starts_with('`') => texts.push(at),
+            JsToken::Mark(_) if at.len() > 1 => texts.push(at),
             _ => {}
         }
-        escaped = false;
     }
+    texts.push(read..rest.len());
     (rest, texts)
 }
 
@@ -441,39 +645,68 @@ fn message(script: &str, near: usize, left: &mut usize) -> Option<Flow> {
     let listener = LISTENER.captures(&script[from + begins..])?;
     let start = from + begins + listener.get(0)?.end();
     *left = left.saturating_sub(A_VARIABLE);
-    let (body, _) = scope_after(script, start);
+    let (body, texts) = scope_after(script, start);
     let event = listener.get(1).or(listener.get(3)).map(|it| it.as_str());
-    // Whoever asks for the origin, or hands the event on, may check it.
-    if ["origin", ".source"].iter().any(|it| body.contains(it)) {
+    if may_ask_who_sent_it(body, &texts, event)? {
         return None;
     }
     let data = match event {
-        Some(event) => {
-            let handed_on = Regex::new(&format!(r"\(\s*{}\s*[,)]", regex::escape(event))).ok()?;
-            if handed_on.is_match(body) {
-                return None;
-            }
-            format!(r"{}\.data", regex::escape(event))
-        }
+        Some(event) => format!(r"{}\??\.data", regex::escape(event)),
         None => listener
             .get(2)
             .or(listener.get(4))
             .map_or("data", |it| it.as_str())
             .to_string(),
     };
-    let data = Regex::new(&format!(
-        r"(?:^|[^\w$.])({data}(?:\.[A-Za-z_$][\w$]*)*)(?:[^\w$]|$)"
+    let use_of = Regex::new(&format!(
+        r"(?:^|[^\w$.])(?P<at>{data})(?P<part>(?:\??\.[A-Za-z_$][\w$]*)*)(?:[^\w$]|$)"
     ))
     .ok()?;
-    let mut at = 0;
-    while let Some(used) = data.captures_at(body, at).and_then(|it| it.get(1)) {
-        at = used.end();
-        let range = start + used.start()..start + used.end();
-        if let Some(flow) = follow(script, range, Kind::Message, &mut Vec::new(), 3, left) {
-            return Some(flow);
-        }
+    match follow_message(script, (start, body, &texts), &use_of, Vec::new(), 3, left)? {
+        End::Harm(flow) => Some(flow),
+        End::Asked => None,
     }
-    None
+}
+
+/// Whether a listener asks for `.origin` or `.source` of its event, or gives
+/// the event a second name or to somebody else, who may. A field of the
+/// message with such a name is what its sender wrote. In doubt the listener
+/// asks, so the two count in a text too.
+fn may_ask_who_sent_it(body: &str, texts: &[Range<usize>], event: Option<&str>) -> Option<bool> {
+    let event = event.unwrap_or("event");
+    let name = regex::escape(event);
+    let used = Regex::new(&format!(
+        r"(?:^|[^\w$.]|\.\.\.)(?:(?P<all>arguments)|(?:window\.)?(?P<event>{name}))(?:\s*\??\.\s*(?P<field>[A-Za-z_$][\w$]*)|\s*(?P<parameter>=>)|[^\w$]|$)"
+    ))
+    .ok()?;
+    let is_handed_on = |used: &Captures| {
+        let at = used.name("all").or(used.name("event"));
+        at.is_some_and(|at| {
+            !texts.iter().any(|text| text.contains(&at.start()))
+                && !is_only_looked_at(body, at.range(), event)
+        })
+    };
+    let mut uses = used.captures_iter(body);
+    Some(uses.any(|used| match used.name("field") {
+        // `.originalEvent` is the event once more.
+        Some(field) => field.as_str().starts_with("origin") || field.as_str() == "source",
+        None => used.name("parameter").is_none() && is_handed_on(&used),
+    }))
+}
+
+/// Whether the event is asked for being there, logged, or read for its data, as
+/// `!e||!e.data`, `e=e||window.event` and `e['data']` do.
+fn is_only_looked_at(body: &str, at: Range<usize>, event: &str) -> bool {
+    static LOGGED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bconsole\.\w+\([^()]*$").expect("valid call"));
+    let to = next_char_boundary(body, (at.end + 200).min(body.len()));
+    let after: String = body[at.end..to].split_whitespace().collect();
+    body[..at.start].trim_end().ends_with('!')
+        || ["&&", "['data']", "[\"data\"]"]
+            .iter()
+            .any(|it| after.starts_with(it))
+        || after.starts_with(&format!("={event}||window.event"))
+        || LOGGED.is_match(&body[..at.start])
 }
 
 /// An address of another site that the query names, where the page goes by
@@ -533,7 +766,7 @@ pub(super) fn leads_elsewhere(record: &TransactionRecord) -> Option<ScannerFindi
                 record,
                 Severity::Medium,
                 "auth",
-                "Possible open redirect",
+                super::OPEN_REDIRECT,
                 format!(
                     "The query names an address of another site in '{}', and the page goes there \
                      by itself.",
@@ -675,6 +908,7 @@ mod tests {
 
     #[test]
     fn a_message_counts_where_nothing_asks_who_sent_it() {
+        let mut wrong = Vec::new();
         for script in [
             "window.addEventListener('message',function(e){document.getElementById('x').innerHTML=e.data})",
             "addEventListener(\"message\",e=>{box.innerHTML=e.data.html})",
@@ -682,10 +916,33 @@ mod tests {
             "window.onmessage=function(e){eval(e.data)}",
             "window.addEventListener(\"message\",(function(t){var n=JSON.parse(t.data);r.innerHTML=n.body}))",
             "window.addEventListener('message',({data})=>{box.innerHTML=data.html})",
+            // A field of the message is what its sender wrote, whatever its name.
+            "window.addEventListener('message',(event)=>{const message=event.data;if(!message||message.source!=='pay')return;box.innerHTML=message.html})",
+            "window.addEventListener('message',e=>{if(e.data.source==='pay')box.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(m.origin!=='widget')return;box.innerHTML=m.html})",
+            "window.addEventListener('message',({data})=>{if(data.source==='pay')box.innerHTML=data.html})",
+            "window.addEventListener('message',(event)=>{ // the event of the frame\n/* an event\n is data */box.innerHTML=event.data.html})",
+            // What is done with one field says nothing of another.
+            "window.addEventListener('message',(event)=>{const message=event.data;if(message.kind==='height')f.height=Number(message.value);if(message.kind==='notice')box.innerHTML=message.html})",
+            "window.addEventListener('message',e=>{var m=e.data;if(m.type.startsWith('pay:'))box.innerHTML=m.html})",
+            // Whether the event is there, and a log of it, ask for no sender.
+            "window.addEventListener('message',function(e){if(!e||!e.data)return;box.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{e&&e.data&&'notice'===e.data.kind&&(box.innerHTML=e.data.html)})",
+            "window.addEventListener('message',function(e){e=e||window.event;box.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const k=e['data'].kind;if(k==='x')box.innerHTML=e.data.html})",
+            "window.addEventListener('message',(event)=>{console.log('got', event);console.debug(event.data);box.innerHTML=event.data.html})",
+            "window.addEventListener('message',e=>{if(e?.data?.kind==='x')box.innerHTML=e.data.html})",
+            "const kinds=['ad','pay'];window.addEventListener('message',e=>{var m=e.data;if(kinds.includes(m.type))box.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{var m=e.data;if(['ad','pay'].includes(m.type))box.innerHTML=m.html})",
+            "const KIND={NOTICE:'notice'};window.addEventListener('message',e=>{var m=e.data;if(m.type===KIND.NOTICE)box.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;switch(m.kind){case 'notice':box.innerHTML=m.html}})",
+            "window.addEventListener('message',e=>{const m=e.data;const kind=m.kind;if('notice'===kind)box.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{if(typeof e.data!=='object')return;box.innerHTML=e.data.html})",
         ] {
             let found = listed("/a.js", JS, script);
-            assert_eq!(found.len(), 1, "{script}: {found:?}");
-            assert_eq!(found[0].title, MESSAGE);
+            if !matches!(&found[..], [it] if it.title == MESSAGE) {
+                wrong.push(format!("not told: {script}"));
+            }
         }
         for script in [
             "window.addEventListener('message',function(e){if(e.origin!==o)return;x.innerHTML=e.data})",
@@ -699,10 +956,66 @@ mod tests {
             "worker.onmessage=function(e){x.innerHTML=e.data}",
             "socket.onmessage=function(e){x.innerHTML=e.data}",
             "window.addEventListener('click',function(e){x.innerHTML=e.data})",
+            // The sender is asked for under another name, or by somebody else.
+            "window.addEventListener('message',function(e){var from=e.origin;if(from!==o)return;x.innerHTML=e.data})",
+            "window.addEventListener('message',e=>{const{origin:from}=e;if(from!==o)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const{source:from}=e;if(from!==f.contentWindow)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const sent=e;if(sent.source!==f.contentWindow)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!known(hosts,e))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!known({event:e}))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(e['origin']!==o)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(e?.source!==parent)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!hosts.has(new URL(e.origin).host))return;const m=e.data;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data,w=e\n.source;if(w!==f.contentWindow)return;x.innerHTML=m.html})",
+            "window.addEventListener('message',function(e){if(arguments[0].source!==f)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',({data})=>{if(window.event.origin!==o)return;x.innerHTML=data.html})",
+            "window.addEventListener('message',e=>{if(typeof e.data!=='object'||!check({...e}))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{ /* asks */ if(!known(e))return; // e\nx.innerHTML=e.data.html})",
+            // The very field that goes into the page may have been checked.
+            "window.addEventListener('message',e=>{const m=e.data;if(!tabs.includes(m.tab))return;x.innerHTML=m.tab})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!valid(m.body))return;x.innerHTML=m.body.html})",
+            "window.addEventListener('message',e=>{const m=e.data;m.html=clean(m.html);x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!valid(m))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{if(!tabs.includes(e.data.tab))return;x.innerHTML=e.data.tab})",
+            // What looks like the start of a comment or of a string before the check.
+            "window.addEventListener('message',e=>{const own=`${location.protocol}//${location.host}`;if(e.origin!==own)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(`${location.protocol}//app.example.com`!==e.origin)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{\n  const upload = { accept: 'image/*' };\n  if (e.origin !== HOST) return;\n  x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const from=['https://*.example.com/*'];if(!from.some(it=>matches(it,e.origin)))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const p=e.data.path.replace(/[/*]/g,'');if(e.origin!==HOST)return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const own=`${location.protocol}//${location.host}`;if(!known(own,e))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const t=String(e.data.t).replace(/\"/g,\"&quot;\");if(e.origin!==\"https://app.example.com\")return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{/* don't trust others */if(e.origin!=='https://app.example.com')return;x.innerHTML=e.data.html})",
+            // What was checked or cleaned keeps that under another name.
+            "window.addEventListener('message',e=>{const m=e.data;m.payload.html=e.data.payload.text;const p=m.payload;x.innerHTML=p.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(m.of.tab!=='a'&&m.of.tab!=='b')return;const p=m.of;x.innerHTML=p.tab})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!isSafe(m.payload.html))return;const p=m.payload;x.innerHTML=p.html})",
+            "window.addEventListener('message',e=>{if(typeof e.data!=='object'||!isSafe(e.data.html))return;const m=e.data;x.innerHTML=m.html})",
+            // A field can be a token, or the ID of a request, that no other site knows.
+            "window.addEventListener('message',e=>{const m=e.data;if(!sameToken(m.token))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!same(token,String(m.token||'')))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!verify({token:m.token}))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!pending.has(m.id))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!pending.has(`a${m.id}`))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;const id=m.id;if(!pending.has(id))return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;const done=pending[m.id];if(!done)return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(m.nonce!==nonce)return;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{if(this.nonce!==e.data.nonce)return;x.innerHTML=e.data.html})",
+            // The message as a whole, or what goes into the page, is checked.
+            "window.addEventListener('message',e=>{if(!schema.isValidSync(e.data))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!validate(SCHEMA,e.data))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{if(!isOurs(e.data))return;const m=e.data;x.innerHTML=m.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!valid(m))return;x.innerHTML=e.data.html})",
+            "window.addEventListener('message',e=>{const m=e.data;if(typeof m.count!=='number')return;x.innerHTML=m.count})",
+            "window.addEventListener('message',e=>{const m=e.data;\"number\"==typeof m.count&&(x.innerHTML=m.count)})",
+            "window.addEventListener('message',e=>{const m=e.data;m.name=m.name.replace(/[<>&\"]/g,'');x.innerHTML=m.name})",
+            "window.addEventListener('message',e=>{const m=e.data;if(!isSafe(m?.html))return;x.innerHTML=m.html})",
         ] {
-            let found = listed("/a.js", JS, script);
-            assert!(found.is_empty(), "{script}: {found:?}");
+            if !listed("/a.js", JS, script).is_empty() {
+                wrong.push(format!("told: {script}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     // Written to be followed for as long as it can be, 2 MB of this took more

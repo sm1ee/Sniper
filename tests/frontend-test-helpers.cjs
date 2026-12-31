@@ -11,6 +11,9 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
   const context = vm.createContext({ console, agentController: null, _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  if (["readApiErrorMessage", "viewSessionById", "deleteSessionById", "recordMainListenerInto", "loadOlderWebsocketFrames", "readReplaySendError"].some(name => names.includes(name))) {
+    names = [...new Set([...names, "withoutIds"])];
+  }
   if (names.includes("persistUiSettings")) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
@@ -42,6 +45,7 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
     context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
+  if (names.includes("renderReplayResponseView")) context.replayResponsePlaces ??= new Map(), context._replayResponseShown ??= null;
   // Replay's response has the same list.
   if (names.some(name => ["renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "renderReplayResponseView", "renderReplayViewTabs", "syncReplayResponsePreview", "replayChangesHost"].includes(name))) {
     names = [...new Set([...names, ...["shownReplayResponseView", "shownResponseView", "responseRenders", "replaySources", "shownStart"].filter(name => !(name in globals))])];
@@ -82,6 +86,13 @@ function loadFunctions(names, globals = {}) {
     context.showSearches ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
+  // Nor has it a place to come back to.
+  if (names.includes("reloadSessionWorkspace") && !names.includes("keepPlace")) {
+    context.keepPlace ??= () => {};
+    context.loadTransactionsWhereLeft ??= () => context.loadTransactions(false);
+  }
+  if (names.some(name => ["tableArrowStep", "isEditableTarget"].includes(name))) names = [...new Set([...names, "keepsArrows"])];
+  if (names.includes("loadTransactions")) names = [...new Set([...names, "heldHistoryRows"])];
   // A button that is still there after its work has the focus again. What the
   // focus goes to otherwise is in goes-on-focus.test.cjs.
   if (!names.includes("goOnHere")) {
@@ -117,7 +128,8 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "clearFindingDetail"].includes(name))) {
     names = [...new Set([...names, ...["showFindingCheck", "showFindingSending"].filter(name => !(name in globals))])];
   }
-  if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
+  if (names.includes("showFindingDetail")) names = [...new Set([...names, "showFindingText"])];
+  if (names.includes("loadFindings")) context.refreshOpenFinding ??= async () => {};
   // A send says which headers were typed without a space after the colon.
   if (["sendReplayTabsAtOnce", "runFuzzerAttack", "interceptForwardPayload"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["unspacedHeaders", "splitRawHttpMessage"].filter(name => !(name in globals))])];
@@ -236,7 +248,7 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFuzzerTransport", "fuzzerRunControls"].includes(name))) names = [...new Set([...names, "fuzzerServerError"])];
   if (names.includes("requestFormatExportBlockedReason")) context.state ??= {};
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
-    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
+    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk", "binaryBodyText"].filter(name => !(name in globals))])];
   }
   // The preview goes where the engine does with a Host that names no server.
   if (names.includes("fuzzerSetupPreflight") && !names.includes("namesARequestHost")) names = [...names, "namesARequestHost"];
@@ -491,6 +503,7 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("initializeTargetWorkspace") && !("methodTone" in globals)) names = [...new Set([...names, "methodTone"])];
   // An empty list asks whether the filter hides what is searched for.
   if (names.some(name => ["renderHistory", "historyEmptyMessage"].includes(name)) && !names.includes("hiddenExtensionOfSearch")) context.hiddenExtensionOfSearch ??= () => "";
+  if (names.some(name => ["renderHistory", "historyEmptyMessage"].includes(name)) && !names.includes("countHiddenByFilter")) context.hiddenByFilterMessage ??= () => "";
   if (names.some(name => ["getHistoryTimeLabel", "renderWebsocketSessionTable", "renderFindingsVirtual", "renderOastCallbacks"].includes(name))) names = [...new Set([...names, "formatRowTime", "formatHeldTime"])];
   if (names.includes("renderHistoryCell")) {
     vm.runInContext(`${appSource.match(/^const HISTORY_OWN_NOTES = \[[^]*?^\];/m)[0]}\nglobalThis.HISTORY_OWN_NOTES = HISTORY_OWN_NOTES;`, context);

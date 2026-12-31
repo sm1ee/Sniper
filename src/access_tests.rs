@@ -8,7 +8,10 @@ use axum::{body::Bytes, http::Uri, response::IntoResponse};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::{config::AppConfig, model::MessageRecord, runtime::RuntimeSettingsUpdate};
+use crate::{
+    config::AppConfig, model::MessageRecord, runtime::RuntimeSettingsUpdate,
+    scanner::ScannerFinding,
+};
 
 // No key that a scanner of this repository could take for a real one.
 pub(super) const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
@@ -229,6 +232,24 @@ impl App {
         panic!("the check did not end");
     }
 
+    /// The titles with `of` in them that a start after a crash lists, without those
+    /// of the checks: the journal has the rows, and the file those of the last full
+    /// save.
+    pub(super) async fn listed_after_a_crash(&self, of: &str) -> Vec<String> {
+        self.session.persist_state_only().await.unwrap();
+        let (sessions, id) = (&self.state.sessions, self.session.id());
+        let read = sessions.load_context_read_only(id).unwrap();
+        let titles = |all: Vec<ScannerFinding>| {
+            let its = all.into_iter().filter(|it| !it.is_of_a_check());
+            let its = its.map(|it| it.title).filter(|it| it.contains(of));
+            its.collect::<Vec<_>>()
+        };
+        let read = titles(read.scanner.snapshot(None).await);
+        let opened = sessions.load_context(id).unwrap();
+        assert_eq!(titles(opened.scanner.snapshot(None).await), read);
+        read
+    }
+
     /// The notes of the rows that were sent, and what each signed in with.
     pub(super) async fn sent(&self) -> Vec<(TransactionRecord, Vec<(String, String)>)> {
         let mut sent = Vec::new();
@@ -339,6 +360,69 @@ pub(super) async fn renewing(
     let newer = other.session.store.get(newer).await.unwrap();
     let _ = browser.set((Arc::clone(&app.session), newer));
     (app, seen)
+}
+
+/// A shop where ada has the token of 301, and a request of her browser from before with
+/// one that nobody saved. Also the cookies that came.
+pub(super) async fn from_before(
+    shop: fn(&str) -> axum::response::Response,
+) -> (App, Uuid, Arc<Mutex<Vec<String>>>) {
+    let (app, seen) = renewing(0, shop).await;
+    // The server gave it to the browser, or somebody could have made it.
+    let id = app.walk("/token", &[]).await;
+    let mut given = app.session.store.get(id).await.unwrap();
+    let body = json!({ "access_token": token(2).trim_start_matches("at=") }).to_string();
+    let answer = given.response.as_mut().unwrap();
+    (answer.body_size, answer.body_preview) = (body.len(), body);
+    given.id = Uuid::new_v4();
+    app.session.store.insert(given).await;
+    let old = [("cookie", &*token(2))];
+    let id = app.walk("/orders/1001?q=shoe", &old).await;
+    app.save("ada", &token(301)).await;
+    (app, id, seen)
+}
+
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let order = |_: &str| Json(json!({ "id": 1001, "street": "1 Main Street" })).into_response();
+    let (app, id, seen) = from_before(order).await;
+    let check = app.check(json!({ "requests": [id], "signed_out": true }));
+    assert_eq!(check.await.rows[0].owner.as_deref(), Some("ada"));
+    let new = token(301);
+    assert_eq!(*seen.lock().unwrap(), [new.clone(), String::new(), new]);
+}
+
+/// A shop where the sign-in of ada has ended, a request with it, and a newer one that
+/// nothing takes by itself, as it has one more cookie. Then what a check says.
+pub(super) async fn with_a_newer_one() -> (App, Uuid, String) {
+    let (app, _) = renewing(0, |_| StatusCode::UNAUTHORIZED.into_response()).await;
+    let old = [("cookie", &*token(1))];
+    let id = app.walk("/orders/1001?q=shoe", &old).await;
+    let now = token(Utc::now().timestamp() as u32);
+    let now = format!("{now}; pg_sid=5c6b7a8d9e0f1a2b3c4d5e6f");
+    let newer = app.walk("/", &[("cookie", &now)]).await;
+    let number = app.session.store.get(newer).await.unwrap().sequence;
+    let says = format!(
+        "Looks signed out. HTTP has a newer sign-in in #{number}: if it is ada's, update ada"
+    );
+    (app, id, says)
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let ask = || app.check(json!({ "requests": [id], "signed_out": true }));
+    assert_eq!(ask().await.rows[0].not_judged.as_ref(), Some(&says));
+    // Update does what it says.
+    let sign_ins = &app.state.sign_ins;
+    let updated = sign_ins.update("ada", None, &app.session.store).await;
+    let taken = updated.unwrap().hosts[0].request;
+    assert!(says.contains(&format!("#{taken}:")), "{says} {taken}");
+    assert_eq!(ask().await.rows[0].not_judged.as_deref(), Some(SIGNED_OUT));
+    // One that has ended too is no help.
+    let ended = format!("{}; pg_sid=6d7c8b9a0f1e2d3c4b5a6f7e", token(301));
+    app.walk("/", &[("cookie", &ended)]).await;
+    assert_eq!(ask().await.rows[0].not_judged.as_deref(), Some(SIGNED_OUT));
 }
 
 #[tokio::test]
@@ -869,6 +953,64 @@ async fn an_account_that_is_signed_out_is_named() {
         assert_eq!(row.accounts["bob"].verdict, Some(Verdict::Refused));
         assert_eq!(row.signed_out.is_some(), signed_out);
     }
+}
+
+/// A colleague is given nearly all of a workspace, and the two rows that somebody of
+/// another one is given stood between 31.
+#[test]
+fn what_an_account_is_seldom_given_comes_first() {
+    let id = Uuid::new_v4;
+    let rows = |accounts: &[&str], rows: &[(u64, &[&str])]| {
+        let mut check: AccessCheck = serde_json::from_value(json!({
+            "id": id(), "started_at": Utc::now(), "running": true, "stopped": false,
+            "accounts": accounts, "signed_out": true, "chosen": 9, "left_out": {},
+            "endpoints": 9, "planned": 9, "sent": 9, "stand_out": 0, "ended": [], "rows": [],
+        }))
+        .unwrap();
+        for (number, given) in rows {
+            let answer = |is_given: bool| {
+                let verdict = if is_given { "same" } else { "refused" };
+                json!({ "verdict": verdict, "status": 200, "response_bytes": 9 })
+            };
+            // A page that signed out gives too: everybody has it, and it stands out nowhere.
+            let is_public = given.contains(&"nobody");
+            let its = accounts.iter().map(|it| {
+                let is_given = is_public || given.contains(it);
+                (it.to_string(), answer(is_given))
+            });
+            let mut row = json!({
+                "method": "GET", "host": "http://shop.example.com", "path": "/", "request": id(),
+                "number": number, "stands_out": !is_public && !given.is_empty(),
+                "accounts": its.collect::<serde_json::Map<_, _>>(),
+                "signed_out": answer(is_public),
+            });
+            if given.contains(&"cache") {
+                row["cache"] = answer(true);
+            }
+            check.add(serde_json::from_value(row).unwrap());
+        }
+        check.rows.iter().map(|it| it.number).collect::<Vec<_>>()
+    };
+    let all: &[(u64, &[&str])] = &[
+        (1, &["omar"]),
+        (2, &["nobody"]),
+        (3, &["omar"]),
+        (4, &["omar", "eve"]),
+        (5, &[]),
+        (6, &["nobody"]),
+        (7, &["omar"]),
+        (8, &["eve"]),
+    ];
+    assert_eq!(rows(&["omar", "eve"], all), [4, 8, 1, 3, 7, 2, 5, 6]);
+    // One account says nothing of how often others are given the same.
+    let one = all
+        .iter()
+        .map(|(number, its)| (*number, &its[..its.len().min(1)]));
+    let one: Vec<_> = one.filter(|(_, its)| its != &["eve"]).collect();
+    assert_eq!(rows(&["omar"], &one), [1, 3, 4, 7, 2, 5, 6]);
+    // What a cache gives to anybody is given by itself.
+    let cached = [&one[..], &[(9, &["cache"][..])]].concat();
+    assert_eq!(rows(&["omar"], &cached), [9, 1, 3, 4, 7, 2, 5, 6]);
 }
 
 #[tokio::test]

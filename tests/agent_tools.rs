@@ -4818,6 +4818,29 @@ async fn the_id_of_a_finding_that_the_agent_reads_is_one_that_it_can_use() {
         told.unwrap();
         assert_eq!(is_listed().await, listed, "{operation}");
     }
+    // The card says what was there, as nothing else would once it is changed.
+    let input = json!({ "id": id, "severity": "low", "note": "Staff may read them." });
+    let call = json!({ "operation": "findings.edit", "input": input });
+    let (card, told) = fixture.asked(&tools, "action", call, Answer::Send).await;
+    told.unwrap();
+    let card = json!(card).to_string();
+    for text in ["Change “", "− High\\n+ Low", "+ Staff may read them."] {
+        assert!(card.contains(text), "{text}: {card}");
+    }
+    let read = tools.call("findings_read", json!({ "id": id })).await;
+    let read = read.unwrap();
+    for text in [
+        " low ",
+        "Its severity was high at first.",
+        "Staff may read them.",
+    ] {
+        assert!(read.contains(text), "{text}: {read}");
+    }
+    let nothing = act("findings.edit", json!({ "id": id })).await.unwrap_err();
+    assert!(
+        nothing.contains("give at least one of `title`"),
+        "{nothing}"
+    );
     // Eight digits are no number of a request here.
     for unknown in [json!("12345678"), json!("be11"), json!(12)] {
         let told = act("findings.hide", json!({ "id": unknown })).await;

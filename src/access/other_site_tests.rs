@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, ADA},
+    super::tests::{from_before, with_a_newer_one, App, ADA},
     *,
 };
 use crate::{
@@ -13,9 +13,9 @@ use crate::{
     upstream_proxy::ConnectElsewhere,
 };
 
-const HOST: &str = "app.example.com";
-const NONE: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; Secure; HttpOnly; SameSite=None";
-const LAX: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; SameSite=Lax";
+pub(super) const HOST: &str = "app.example.com";
+pub(super) const NONE: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; Secure; HttpOnly; SameSite=None";
+pub(super) const LAX: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; SameSite=Lax";
 
 /// What a server gets, how many came before it, and whether it is after the
 /// change that a test makes to the server.
@@ -43,7 +43,7 @@ impl Asked<'_> {
 
 type Shop = fn(&Asked) -> Response;
 
-fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+pub(super) fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
     let pair = |(name, value): &(&'static str, &str)| {
         (
             name.parse::<axum::http::HeaderName>().unwrap(),
@@ -228,6 +228,7 @@ impl Site {
 
     async fn asked(&self, id: Uuid, preview: bool) -> Result<Value, String> {
         let asked = TryOtherSite {
+            ask_only: false,
             session_id: self.app.session.id(),
             request: id.to_string(),
             preview,
@@ -286,7 +287,7 @@ impl Site {
 }
 
 /// `{random}` stands for a name that nobody can guess.
-fn matches(says: &str, pattern: &str) -> bool {
+pub(super) fn matches(says: &str, pattern: &str) -> bool {
     let pattern = regex::escape(pattern).replace(r"\{random\}", "k[0-9a-f]{15}");
     regex::Regex::new(&format!("^{pattern}$"))
         .unwrap()
@@ -819,13 +820,14 @@ async fn it_is_for_a_request_that_a_browser_signs_in() {
     }
     let id = site.captured("/api/me", &[("cookie", ADA)], None).await;
     let session = &site.app.session;
-    for (method, status) in [("POST", 200), ("HEAD", 200), ("GET", 302), ("GET", 403)] {
+    for (method, status) in [("POST", 302), ("HEAD", 200), ("GET", 302), ("GET", 403)] {
         let mut record = session.store.get(id).await.unwrap();
         (record.id, record.method, record.status) =
             (Uuid::new_v4(), method.to_string(), Some(status));
         let id = record.id;
         session.store.insert(record).await;
-        let why = "This is for a GET or a WebSocket that got its answer.".to_string();
+        let why = "This is for a GET, POST, PUT, PATCH, DELETE or a WebSocket that got its answer.";
+        let why = why.to_string();
         assert_eq!(site.asked(id, false).await, Err(why), "{method} {status}");
     }
     let update = RuntimeSettingsUpdate {
@@ -1584,6 +1586,45 @@ async fn a_check_leaves_one_finding_and_a_retest_reads_it() {
     let again = site.asked(id, false).await.unwrap();
     assert_eq!(again["finding"], first["finding"]);
     assert_eq!(site.findings().await.len(), 1);
+}
+
+/// The load of a journal scans its rows once more. Neither those of the check are
+/// to be told nor that of a Retest. What a page of the app sent is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_after_a_crash_lists_no_origin_of_the_check() {
+    let site = Site::with(|it| me(it, true)).await;
+    site.tried("/api/me", &[("cookie", ADA)], Some(NONE)).await;
+    let finding = site.findings().await.remove(0);
+    let checked = site.retested(finding.id).await;
+    assert_eq!(checked["result"], "still_there", "{checked}");
+    let told = site.app.listed_after_a_crash("CORS").await;
+    assert!(told.is_empty(), "{told:?}");
+    let other = ("origin", "https://partner.example.org");
+    site.captured("/api/orders", &[("cookie", ADA), other], None)
+        .await;
+    assert_eq!(site.app.listed_after_a_crash("CORS").await.len(), 1);
+}
+
+/// An older version saves the finding without the name of the person's own request.
+/// A session that ended is no repair then either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retest_without_the_own_request_calls_nothing_gone() {
+    let site = Site::with(|it| match it.later && it.is_in() {
+        true => (StatusCode::FORBIDDEN, r#"{"error":"no"}"#).into_response(),
+        false => me(it, true),
+    })
+    .await;
+    site.tried("/api/me", &[("cookie", ADA)], Some(NONE)).await;
+    let mut finding = site.findings().await.remove(0);
+    let id = finding.id;
+    assert!(finding.check.as_mut().unwrap().signed_id.take().is_some());
+    site.app.session.scanner.replace_all(vec![finding]).await;
+    let told = site.retested(id).await;
+    assert_eq!(told["says"], "Still there", "{told}");
+    site.later.store(true, Ordering::SeqCst);
+    let gone = "It did not show, but the request that tells a repair from the end of \
+                your sign-in is gone. Run the check on this request again.";
+    assert_eq!(site.retested(id).await, gone);
 }
 
 /// What HTTP says of a cookie can come later than the finding.
@@ -2636,4 +2677,35 @@ async fn a_handshake_has_the_guards_of_replay() {
     session.runtime.update(scope(false)).await.unwrap();
     assert_eq!(send(&request, false).await, Ok(Some(101)));
     assert_eq!(site.app.sent().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let (app, id, seen) = from_before(|_| "an order".into_response()).await;
+    let asked = TryOtherSite {
+        ask_only: false,
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["sign_in"], "ada");
+    let old = super::super::tests::token(2);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty() && !seen.contains(&old));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let asked = TryOtherSite {
+        ask_only: false,
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["says"], format!("{says}."));
 }

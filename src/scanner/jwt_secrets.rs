@@ -17,7 +17,11 @@ use rsa::sha2::{digest::core_api::BlockSizeUser, Digest, Sha256, Sha384, Sha512}
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::{decode_jwt_part, jwt_tokens, make_finding, ScannerFinding, Severity};
-use crate::model::{MessageRecord, TransactionRecord};
+use crate::{
+    access::change::says_an_error,
+    model::{MessageRecord, TransactionRecord},
+    sign_ins::looks_signed_out,
+};
 
 /// Hosts, algorithms, keys and issuers one session remembers. Past it all are
 /// forgotten, and tried again as they come.
@@ -151,8 +155,17 @@ impl Tried {
 
     pub(crate) fn findings(&self, record: &TransactionRecord) -> Vec<ScannerFinding> {
         let (request, response) = messages(record);
+        // Whoever tests a server signs one so, and only an answer without an error
+        // shows that it was taken. An error can repeat it. One that the server gave
+        // out was in the answer that did.
+        let failed = matches!(record.status, Some(400..))
+            || looks_signed_out(record)
+            || says_an_error(record);
+        let sent = jwt_tokens(Some(sent(record)).filter(|_| failed), None);
+        let is_refused = |token: &str| sent.iter().any(|(_, it)| it == token);
         jwt_tokens(request, response)
             .iter()
+            .filter(|(_, token)| !is_refused(token))
             .filter_map(|(source, token)| {
                 let token = Token::read(token).filter(|token| !token.is_example)?;
                 let secret = self.secret(&record.host, &token)?;
@@ -162,17 +175,20 @@ impl Tried {
     }
 }
 
+fn sent(record: &TransactionRecord) -> &MessageRecord {
+    record.original_request.as_ref().unwrap_or(&record.request)
+}
+
 /// The messages as the client and the server wrote them. Of what Sniper sent
 /// itself only the answer: its request can carry a token that the person
 /// signed, and the server's is what counts.
 fn messages(record: &TransactionRecord) -> (Option<&MessageRecord>, Option<&MessageRecord>) {
-    let request = record.original_request.as_ref().unwrap_or(&record.request);
     let response = record
         .original_response
         .as_ref()
         .or(record.response.as_ref());
     (
-        (!record.is_sent_by_sniper()).then_some(request),
+        (!record.is_sent_by_sniper()).then(|| sent(record)),
         response.filter(|_| !super::response_is_snipers_own(record)),
     )
 }
@@ -428,6 +444,46 @@ mod tests {
             assert_eq!(known(&Tried::default().findings(&record)), found);
             assert_eq!(may_have_a_token(&record), !found.is_empty());
         }
+    }
+
+    #[test]
+    fn a_token_that_the_server_refused_says_nothing_of_the_host() {
+        let forged = token(HS256, r#"{"sub":"7"}"#, b"");
+        let with = |token: &str| format!(r#"{{"token":"{token}"}}"#);
+        let (repeated, given) = (with(&forged), with(&token(HS256, r#"{"sub":"8"}"#, b"")));
+        let empty = vec!["Signed with an empty secret"];
+        let mut wrong = Vec::new();
+        for (status, answer, found) in [
+            (200, "{}", empty.clone()),
+            (200, r#"{"id":7,"error":null}"#, empty.clone()),
+            (401, "{}", vec![]),
+            (403, "{}", vec![]),
+            (401, &repeated, vec![]),
+            (401, &given, empty),
+            // A refusal in other forms, and what says nothing of the token.
+            (400, r#"{"error":"invalid_token"}"#, vec![]),
+            (419, "{}", vec![]),
+            (404, "{}", vec![]),
+            (200, r#"{"ok":false,"error":"invalid token"}"#, vec![]),
+            (
+                200,
+                r#"{"errors":[{"message":"Not signed in"}],"data":null}"#,
+                vec![],
+            ),
+            (200, r#"[{"errors":[{"message":"Not signed in"}]}]"#, vec![]),
+        ] {
+            let mut record = record(&forged, answer, &[]);
+            record.status = Some(status);
+            let findings = Tried::default().findings(&record);
+            if known(&findings) != found {
+                wrong.push(format!("{status} {answer}"));
+            }
+            record.notes = vec![crate::model::REPLAY_NOTE.into()];
+            let findings = Tried::default().findings(&record);
+            let of_the_answer = answer == given;
+            assert_eq!(known(&findings).len(), usize::from(of_the_answer));
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     // An example, a default or a word. A provider's key would be neither.

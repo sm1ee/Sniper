@@ -3,7 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::http::Method;
 use serde_json::json;
 
-use super::{super::tests::App, *};
+use super::{
+    super::{
+        inputs::Retested,
+        tests::{from_before, with_a_newer_one, App},
+    },
+    *,
+};
 use crate::model::MessageRecord;
 
 const SID: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
@@ -2017,9 +2023,8 @@ async fn it_signs_with_the_public_key_that_http_has() {
     let jwks = json!({ "keys": [jwk("one", 0xcd), jwk("two", 0xab)] }).to_string();
     let pem = as_the_server_has_it(0xab);
     let path = "/.well-known/jwks.json";
-    let found = |number: usize| {
-        format!("Accepted with the public key as its secret: HS256 with the public key of #{number} gives the same as the signed token, a broken one gives 401.")
-    };
+    // By an address, which others can open too.
+    let found = "Accepted with the public key as its secret: HS256 with the public key of {address} gives the same as the signed token, a broken one gives 401.".to_string();
     const NONE: &str = "No forged token in the authorization header is accepted, and a broken signature gives 401.";
     let untried = format!(
         "{NONE} The public key of the token in the authorization header was not tried as a secret, \
@@ -2027,14 +2032,14 @@ async fn it_signs_with_the_public_key_that_http_has() {
     );
     let bearer = format!("Bearer {}", rs256());
     for (name, shop, host, path, body, says) in [
-        ("a JWKS", two, "", path, &*jwks, found(2)),
+        ("a JWKS", two, "", path, &*jwks, found.clone()),
         (
             "the server has no line break at its end",
             trimmed,
             "",
             path,
             &jwks,
-            found(2),
+            found.clone(),
         ),
         (
             "the server has it as RSA PUBLIC KEY",
@@ -2042,7 +2047,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             path,
             &jwks,
-            found(2),
+            found.clone(),
         ),
         (
             "and HTTP as a PEM",
@@ -2050,7 +2055,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/public.pem",
             &pem,
-            found(2),
+            found.clone(),
         ),
         (
             "the issuer has it",
@@ -2058,7 +2063,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "keys.example.com",
             path,
             &jwks,
-            found(2),
+            found.clone(),
         ),
         (
             "the key as it stands",
@@ -2066,7 +2071,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/public.pem",
             &pem,
-            found(2),
+            found.clone(),
         ),
         (
             "keys by their names",
@@ -2074,7 +2079,7 @@ async fn it_signs_with_the_public_key_that_http_has() {
             "",
             "/certs",
             &json!({ "one": as_the_server_has_it(0xcd), "two": pem }).to_string(),
-            found(2),
+            found.clone(),
         ),
         (
             "HTTP has none",
@@ -2114,6 +2119,9 @@ async fn it_signs_with_the_public_key_that_http_has() {
         let answer = site
             .tried(&Method::GET, &[("authorization", &bearer)])
             .await;
+        let shop = site.app.shop.to_string();
+        let host = if host.is_empty() { &shop } else { host };
+        let says = says.replace("{address}", &format!("http://{host}{path}"));
         assert_eq!(answer["says"], says, "{name}");
         // The forms of the key go out only where HTTP has it.
         if says.starts_with(NONE) {
@@ -2347,6 +2355,41 @@ async fn a_retest_tells_a_repair_from_a_token_that_ended() {
     }
 }
 
+/// An older version saves the finding without the name of the signed request, and a
+/// person can delete its row. A token that ended is no repair then either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retest_without_the_signed_request_calls_nothing_gone() {
+    static NOW: AtomicUsize = AtomicUsize::new(0);
+    let shop: Shop = |it| match (it.if_signed_or(takes_none), NOW.load(Ordering::SeqCst)) {
+        (Some(_), 0) => data(),
+        (_, 2) => refused(),
+        _ => (StatusCode::FORBIDDEN, r#"{"error":"no"}"#).into_response(),
+    };
+    let bearer = format!("Bearer {}", adas());
+    for is_deleted in [false, true] {
+        NOW.store(0, Ordering::SeqCst);
+        let site = Site::with(shop).await;
+        let sent = [("authorization", &*bearer)];
+        let answer = site.tried(&Method::GET, &sent).await;
+        let mut finding = site.findings().await.remove(0);
+        let signed = finding.check.as_mut().unwrap().signed_id.take().unwrap();
+        let session = &site.app.session;
+        match is_deleted {
+            true => assert_eq!(session.store.delete_ids(&[signed]).await.unwrap(), 1),
+            false => session.scanner.replace_all(vec![finding]).await,
+        }
+        let gone = "It did not show, but the request that tells a repair from the end of \
+                    your sign-in is gone. Run the check on this request again.";
+        let told = site.retested(&answer["finding"]).await;
+        assert_eq!(told["says"], "Still there", "{told}");
+        NOW.store(1, Ordering::SeqCst);
+        assert_eq!(site.retested(&answer["finding"]).await, gone);
+        NOW.store(2, Ordering::SeqCst);
+        let told = site.retested(&answer["finding"]).await;
+        assert_eq!(told["says"], "Signed out", "{told}");
+    }
+}
+
 /// The scan reads these rows too, and says of none that the server made it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_scan_says_nothing_of_a_token_that_was_made_here() {
@@ -2366,6 +2409,9 @@ async fn the_scan_says_nothing_of_a_token_that_was_made_here() {
     nothing_twice().await;
     site.retested(&answer["finding"]).await;
     nothing_twice().await;
+    // Nor does the load of the journal, which scans its rows once more.
+    let told = site.app.listed_after_a_crash("JWT").await;
+    assert!(told.is_empty(), "{told:?}");
 }
 
 /// Nor does it repeat what the check said where the person tries such a token too.
@@ -2383,8 +2429,11 @@ async fn the_scan_does_not_repeat_what_the_check_said_of_an_address() {
         "application/json".parse().unwrap(),
     )]);
     for (path, count) in [("/api/me", 0), ("/api/you", 2)] {
-        let mut rescan = crate::scanner::Rescan::new(Default::default())
-            .with_history(Some(Arc::clone(&session.store)));
+        let rescan = || {
+            crate::scanner::Rescan::new(Default::default())
+                .with_history(Some(Arc::clone(&session.store)))
+        };
+        let (mut alone, mut beside) = (rescan(), rescan().without(Retested::of(session).await));
         for sent in [
             &[][..],
             &[own.clone()],
@@ -2400,18 +2449,23 @@ async fn the_scan_does_not_repeat_what_the_check_said_of_an_address() {
             let (body, long) = (DATA.as_bytes(), DATA.len());
             row.response = Some(MessageRecord::from_headers_and_body(&json, body, long));
             session.store.insert(row.clone()).await;
-            tokio::task::block_in_place(|| rescan.scan(&row));
+            tokio::task::block_in_place(|| {
+                alone.scan(&row);
+                beside.scan(&row);
+            });
         }
-        let (mut found, _) = rescan.finish();
-        found.retain(|it| it.category == "jwt");
-        let titles: Vec<_> = found.iter().rev().map(|it| &*it.title).collect();
+        let [alone, beside] = [alone, beside].map(|it| {
+            let (mut found, _) = it.finish();
+            found.retain(|it| it.category == "jwt");
+            found
+        });
+        let titles: Vec<_> = alone.iter().rev().map(|it| &*it.title).collect();
         let [accepted, same] = [
             "JWT accepted without a signature",
             "JWT without a signature gets the same answer",
         ];
         assert_eq!(titles, [accepted, same], "{path}");
-        without_its_own(session, &mut found).await;
-        assert_eq!(found.len(), count, "{path}");
+        assert_eq!(beside.len(), count, "{path}");
     }
 }
 
@@ -2523,4 +2577,118 @@ fn a_row_says_that_it_has_a_token_as_the_check_finds_it() {
             assert_eq!(has_one(headers), *expected, "{headers:?} after {before:?}");
         }
     }
+}
+
+/// One host had another verifier behind each version of its API, and the check of one
+/// said nothing of the other, which took the forged token.
+#[tokio::test(flavor = "multi_thread")]
+async fn it_names_where_else_the_token_signs_in() {
+    let site = Site::with(|it| me(it.if_signed_or(|_| false))).await;
+    let (app, store) = (&site.app, &site.app.session.store);
+    let bearer = |token: String| format!("Bearer {token}");
+    let own = bearer(adas());
+    // One that was renewed since is of the same account.
+    let mut renewed = claims();
+    (renewed["exp"], renewed["jti"]) = (4102444900u64.into(), "2".into());
+    let renewed = bearer(signed(json!({ "alg": "HS256" }), renewed, KEY));
+    let mut bobs = claims();
+    bobs["sub"] = "2077".into();
+    let bobs = bearer(signed(json!({ "alg": "HS256" }), bobs, KEY));
+
+    app.walk("/api/v1/orders", &[("authorization", &own)]).await;
+    let last = app
+        .walk("/api/v1/orders/7?page=2", &[("authorization", &renewed)])
+        .await;
+    // Neither leads there: one is no GET, and the other was refused.
+    let mut record = store.get(last).await.unwrap();
+    (record.id, record.method) = (Uuid::new_v4(), "POST".into());
+    store.insert(record.clone()).await;
+    (record.id, record.method, record.status) = (Uuid::new_v4(), "GET".into(), Some(401));
+    store.insert(record).await;
+    for path in [
+        "/billing",
+        "/billing/7",
+        "/graphql",
+        "/graphql",
+        "/admin/api/2024-01/shop",
+    ] {
+        app.walk(path, &[("authorization", &own)]).await;
+    }
+    // Its own folder, somebody else's, and what tells nothing of a sign-in.
+    app.walk("/api/orders", &[("authorization", &own)]).await;
+    for _ in 0..9 {
+        app.walk("/team/rooms", &[("authorization", &bobs)]).await;
+        app.walk("/news", &[("accept", "*/*")]).await;
+        let script = [("authorization", &*own), ("sec-fetch-dest", "script")];
+        app.walk("/build/app.js", &script).await;
+    }
+
+    let id = app.walk("/api/me", &[("authorization", &own)]).await;
+    let before = store.ids().await.len();
+    let answer = site.asked(id, false).await.unwrap();
+    assert_eq!(answer["came"], "not_found", "{answer}");
+    let sent = store.ids().await.len() - before;
+    assert_eq!(answer["sent"], sent, "nothing goes out for it");
+    let all = answer["elsewhere"].as_array().unwrap();
+    let says: Vec<_> = all.iter().map(|it| it["says"].as_str().unwrap()).collect();
+    assert_eq!(
+        says,
+        [
+            "The same token also signs in /api/v1 (3 requests). Not checked there.",
+            "The same token also signs in /billing (2 requests). Not checked there.",
+            "The same token also signs in /graphql (2 requests). Not checked there.",
+        ]
+    );
+    let number = store.get(last).await.unwrap().sequence;
+    let leads_to = json!({ "says": says[0], "path": "/api/v1", "requests": 3, "request": last, "number": number });
+    assert_eq!(all[0], leads_to);
+
+    // From there the first one was tried already, and there is room for the last.
+    let there = site.asked(last, false).await.unwrap();
+    let paths = |answer: &Value| {
+        let all = answer["elsewhere"].as_array().cloned().unwrap_or_default();
+        let paths = all
+            .into_iter()
+            .map(|it| it["path"].as_str().unwrap().to_string());
+        paths.collect::<Vec<_>>()
+    };
+    let left = ["/billing", "/graphql", "/admin/api/2024-01"];
+    assert_eq!(paths(&there), left);
+    // Nor does the first name this one any more.
+    assert_eq!(paths(&site.asked(id, false).await.unwrap()), left);
+    assert!(site
+        .asked(id, true)
+        .await
+        .unwrap()
+        .get("elsewhere")
+        .is_none());
+}
+
+// Another token in its place would be tried instead of it.
+#[tokio::test]
+async fn a_token_from_before_goes_out_as_it_is() {
+    let (app, id, seen) = from_before(|_| StatusCode::NO_CONTENT.into_response()).await;
+    let asked = CheckToken {
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["sign_in"], Value::Null);
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty() && !seen.contains(&super::super::tests::token(301)));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let asked = CheckToken {
+        session_id: app.session.id(),
+        request: id.to_string(),
+        preview: false,
+    };
+    let state = Arc::clone(&app.state);
+    let answer = checked(state, &Allowed::default(), &HeaderMap::new(), asked).await;
+    assert_eq!(answer.unwrap()["says"], format!("{says}."));
 }

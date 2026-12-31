@@ -74,31 +74,39 @@ fn first_part(path: &str) -> &str {
 
 /// Whether an answer says that a cache stands before the app, and whether it came
 /// out of it.
-pub(super) fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
+pub(crate) fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
     let (mut is_there, mut is_kept) = (false, false);
     for header in &answer.headers {
-        let value = header.value.to_ascii_lowercase();
-        let hit = match &*header.name.to_ascii_lowercase() {
-            "age" => value.trim().parse::<u64>().is_ok_and(|age| age > 0),
-            "x-cache" | "x-cache-status" | "cf-cache-status" | "x-proxy-cache"
-            | "x-vercel-cache" => {
-                value.contains("hit") || matches!(value.trim(), "stale" | "updating")
-            }
-            "cache-status" => value.contains("hit"),
-            _ => continue,
+        let hit = match header.name.eq_ignore_ascii_case("age") {
+            true => Some(header.value.trim().parse::<u64>().is_ok_and(|age| age > 0)),
+            false => says_a_hit(header),
         };
-        is_there = true;
-        is_kept |= hit;
+        is_there |= hit.is_some();
+        is_kept |= hit == Some(true);
     }
     (is_there, is_kept)
 }
 
+/// Whether a cache says that it had the answer, or that it asked the app.
+fn says_a_hit(header: &HeaderRecord) -> Option<bool> {
+    let value = header.value.to_ascii_lowercase();
+    match &*header.name.to_ascii_lowercase() {
+        "x-cache" | "x-cache-status" | "cf-cache-status" | "x-proxy-cache" | "x-vercel-cache" => {
+            Some(value.contains("hit") || matches!(value.trim(), "stale" | "updating"))
+        }
+        "cache-status" => Some(value.contains("hit")),
+        _ => None,
+    }
+}
+
 /// Why an answer can be an old one, so that what it lacks says nothing.
 pub(crate) fn out_of_a_cache(answer: &MessageRecord) -> Option<&'static str> {
-    match shows_a_cache(answer) {
-        (_, true) => Some("The look came from a cache"),
-        (true, false) => None,
-        _ => may_be_kept(answer).then_some("The look can come from a cache"),
+    let asked_the_app = answer.headers.iter().any(|it| says_a_hit(it).is_some());
+    match shows_a_cache(answer).1 {
+        true => Some("The look came from a cache"),
+        // `Age: 0` is that of a copy too that is not a second old.
+        false if asked_the_app => None,
+        false => may_be_kept(answer).then_some("The look can come from a cache"),
     }
 }
 
@@ -318,7 +326,7 @@ impl Run {
 }
 
 /// A cache would ask the app then, and keep nothing.
-fn asks_for_a_fresh_one(header: &HeaderRecord) -> bool {
+pub(super) fn asks_for_a_fresh_one(header: &HeaderRecord) -> bool {
     let name = header.name.to_ascii_lowercase();
     matches!(name.as_str(), "cache-control" | "pragma")
 }

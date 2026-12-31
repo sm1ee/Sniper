@@ -41,12 +41,13 @@ use crate::{
     graphql,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord, CHANGE_NOTE},
     recheck::{asks_password, is_cut},
+    recon_sources::entity_decode,
     response_changes::{compare, is_a_moment, text, Change, Stopped},
     service_map_openapi::static_path,
     session::SessionContext,
     sign_ins::{
-        self, is_against_forgery, is_same_account, looks_signed_out, may_sign_in, place_of, put_as,
-        SignIns,
+        self, is_against_forgery, is_same_account, looks_signed_out, may_sign_in, newer_one,
+        place_of, put_as, SignIns,
     },
     state::AppState,
 };
@@ -54,6 +55,10 @@ use crate::{
 mod also;
 pub(crate) mod at_once;
 mod forged;
+mod without;
+
+pub(super) use forged::needs;
+use without::Part;
 
 const MOST_LOOKS: usize = 10;
 /// Of those that no address tells, for the person to choose from.
@@ -108,6 +113,10 @@ pub struct CheckChange {
     /// that the check says.
     #[serde(default)]
     pub also: also::Also,
+    /// The one thing that it goes without, as a preview calls it: a field of the body,
+    /// a value of the query, a header or a cookie.
+    #[serde(default)]
+    pub leave_out: Option<String>,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -149,6 +158,10 @@ pub(crate) struct Plan {
     also_at: also::Also,
     /// Of a write that goes out as another site.
     forged: Option<forged::Forged>,
+    /// All that the write has and can go without.
+    parts: Vec<Part>,
+    /// The one that it goes without.
+    left: Option<Part>,
 }
 
 impl Plan {
@@ -161,9 +174,18 @@ impl Plan {
         serde_json::json!((&self.place, look, self.goes()))
     }
 
-    /// As what a write of another site goes, and without what, as a sentence.
-    pub(crate) fn goes(&self) -> Option<&str> {
-        self.forged.as_ref()?.goes.as_deref()
+    /// As what a write goes and without what, in sentences, where that is not as it is
+    /// written.
+    pub(crate) fn goes(&self) -> Option<String> {
+        let forged = self.forged.as_ref().and_then(|it| it.goes.clone());
+        let left = self.left.as_ref().map(Part::warns);
+        let all: Vec<_> = forged.into_iter().chain(left).collect();
+        (!all.is_empty()).then(|| all.join(" "))
+    }
+
+    /// What the write goes without because somebody said so.
+    pub(crate) fn left_out(&self) -> Option<&str> {
+        self.left.as_ref().map(|it| &*it.name)
     }
 }
 
@@ -199,12 +221,30 @@ impl CheckChange {
                     .to_string(),
             );
         }
+        if self.leave_out.is_some() && !self.also.is_empty() {
+            return Err("Add a field or leave one out, not both.".to_string());
+        }
+        let mut has_others_token =
+            !is_as_written && put_as(state, session, &mut write.request, name, &place).await?;
+        let parts = without::parts(&write.request);
+        let left = self.leave_out.as_deref();
+        let left = left.map(|name| without::find(&parts, name, self.another_site));
+        let left = left.transpose()?.cloned();
+        if let Some(left) = &left {
+            left.leave_out(&mut write.request);
+            // It can be the very token of somebody else.
+            has_others_token &= has_a_token(&write.request);
+        }
         let forged = match self.another_site {
-            true => Some(forged::forge(session, state, &mut write.request, &place).await?),
+            true => {
+                let name = left.as_ref().map(|it| &*it.name);
+                let mut rest = parts.clone();
+                rest.retain(|it| Some(&*it.name) != name);
+                let write = &mut write.request;
+                Some(forged::forge(session, state, write, &place, name, &rest).await?)
+            }
             false => None,
         };
-        let has_others_token =
-            !is_as_written && put_as(state, session, &mut write.request, name, &place).await?;
         let path = &write.request.path;
         let not_of = |sender| move |_: &_, look: &Look| is_not_of(sender, look);
         let looks_of = |sender| {
@@ -274,8 +314,19 @@ impl CheckChange {
             no_look,
             also_at,
             forged,
+            parts,
+            left,
         })
     }
+}
+
+/// Whether a write has a token against forgery, by its name.
+fn has_a_token(write: &EditableRequest) -> bool {
+    let body = write.body_bytes();
+    let mut headers = write.headers.iter();
+    headers.any(|it| is_against_forgery(&it.name))
+        || is_against_forgery(&write.path)
+        || is_against_forgery(&String::from_utf8_lossy(&body))
 }
 
 impl Look {
@@ -534,6 +585,16 @@ pub(crate) fn is_an_error(before: &TransactionRecord, after: &TransactionRecord)
     let is_lost = |name: &String| after.get(name).is_none_or(Value::is_null);
     errs && had.any(|(name, _)| is_lost(name))
         || !before.is_empty() && !before.keys().any(|name| after.contains_key(name))
+}
+
+/// Whether an answer says that something failed, whatever its status. That of a
+/// batch does when one of its answers does.
+pub(crate) fn says_an_error(record: &TransactionRecord) -> bool {
+    let says = |it: &Value| ["error", "errors"].iter().any(|name| is_told(it.get(name)));
+    // The scan asks this of each answer to a token: most need no reading as JSON.
+    let body = text(record.response.as_ref()).filter(|it| it.contains("\"error"));
+    let answer: Option<Value> = body.and_then(|it| serde_json::from_str(&it).ok());
+    answer.is_some_and(|it| says(&it) || it.as_array().is_some_and(|all| all.iter().any(says)))
 }
 
 /// Whether a field of an answer has an error in it.
@@ -879,8 +940,7 @@ fn every_value(write: &EditableRequest) -> Vec<Leaf> {
         }
         leaves("", &body, &mut found);
     } else if let Some(kind) = write.content_type() {
-        let fields = forged::parts(&body, &kind).into_iter();
-        found.extend(fields.map(|(_, name, value)| (name, value)));
+        found.extend(forged::parts(&body, &kind));
     }
     found
 }
@@ -952,6 +1012,55 @@ fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
         named.is_some_and(|it| it.contains(shortest(value)))
     };
     !sent.is_empty() && sent.iter().all(has)
+}
+
+/// That a look had what the write sends, under any name, so that it cannot show the
+/// write. None where it had another value of one: under the name of the field, or the one
+/// that the person typed over, which `was` has. What names the thing is no such field.
+fn stood_by_name(
+    write: &EditableRequest,
+    was: Option<&EditableRequest>,
+    look: &TransactionRecord,
+) -> Option<String> {
+    let mut found = Vec::new();
+    let body = json(look);
+    if let Some(body) = &body {
+        leaves("", body, &mut found);
+    }
+    let page = text(look.response.as_ref()).filter(|_| body.is_none());
+    let page = entity_decode(&page.unwrap_or_default());
+    let has = |value: &str| {
+        let is_there = found.iter().any(|it| is_same(&it.1, value));
+        !unquoted(value).is_empty() && is_there
+            || forged::word_in(&page, &forged::plainly(value)).is_some()
+    };
+    let before = was.map(values_sent).unwrap_or_default();
+    // A short one stands in any page.
+    let is_told = |it: &&Leaf| it.1.len() >= forged::SHORTEST && has(&it.1);
+
+    let address = format!("{}/{}", look.path, write.path);
+    let is_its_id = |value: &str| address.split(['/', '?', '&', '=']).any(|it| it == value);
+    let mut stood = Vec::new();
+    for (name, value) in values_sent(write) {
+        if is_its_id(unquoted(&value)) || without::is_no_name(&name) {
+            continue;
+        }
+        let its = found.iter().filter(|it| plain(&it.0) == plain(&name));
+        let its: Vec<_> = its.collect();
+        let is_there = match its.is_empty() {
+            true => has(&value),
+            false => its.iter().any(|it| is_same(&it.1, &value)),
+        };
+        let mut old = before.iter().filter(|it| it.0 == name).filter(is_told);
+        if is_there {
+            stood.push(name);
+        } else if !its.is_empty() || old.next().is_some() {
+            return None;
+        }
+    }
+    let names = stood.join(", ");
+    (!names.is_empty())
+        .then(|| format!("The value of {names} stood there before. Type another value."))
 }
 
 // ── The run ──
@@ -1063,9 +1172,9 @@ impl Looking {
         };
         let mut judged = not_sent(&why);
         if record.status == Some(401) || looks_signed_out(&record) || asks_password(&record) {
-            judged.why = judged
-                .why
-                .map(|why| format!("{why} {}", self.sign_in_again()));
+            let place = place_of(&record).unwrap_or_default();
+            let again = self.sign_in_again(&place).await;
+            judged.why = judged.why.map(|why| format!("{why} {again}"));
         }
         Err(judged)
     }
@@ -1113,9 +1222,13 @@ impl Looking {
     }
 
     /// What to do about a GET that was answered as to nobody.
-    fn sign_in_again(&self) -> String {
+    async fn sign_in_again(&self, place: &str) -> String {
+        let Sender { state, session, .. } = &self.sender;
         match &self.owner {
-            Some(name) => format!("Sign in again as {name}, then update that sign-in."),
+            Some(name) => match newer_one(state, session, name, place).await {
+                Some(newer) => format!("{newer}."),
+                None => format!("Sign in again as {name}, then update that sign-in."),
+            },
             None => {
                 "Update the sign-in of its owner, then open the page again as them.".to_string()
             }
@@ -1194,15 +1307,20 @@ impl CheckChange {
         let answer = answer.ok();
         let is_as_written = self.account.is_none() && !self.signed_out;
         let is_forged = plan.forged.is_some();
+        // A row without an answer has the request too.
+        let went = looking.rows.last().and_then(|it| it.request);
+        let went = looking.sender.session.store.get(went.unwrap_or_default());
+        let went = went.await;
+        let is_out = |left: &Part| {
+            let went = went.as_ref().map(|it| it.editable_request());
+            went.is_some_and(|went| left.is_out(&write.request, &went))
+        };
         let (kept, rule) = match &plan.forged {
             Some(forged) => {
-                // A row without an answer has the request too.
-                let went = looking.rows.last().and_then(|it| it.request);
-                let went = looking.sender.session.store.get(went.unwrap_or_default());
-                let went = went.await;
                 let kept = went.is_some_and(|it| forged.is_as_made(&write.request, &it));
                 (kept, forged::RULE)
             }
+            None if plan.left.as_ref().is_some_and(|left| !is_out(left)) => (false, forged::RULE),
             None => {
                 let kept = is_as_written || answer.as_ref().is_none_or(|it| is_as(&write, it));
                 (kept, RULE)
@@ -1216,6 +1334,15 @@ impl CheckChange {
         looking.wrote = wrote.collect();
         let had = text(before[1].response.as_ref());
         looking.had = had.unwrap_or_default().into_owned();
+        // Somebody leaves one out after the write as it is, which set the values then.
+        let stood = if plan.left.is_some() {
+            let store = &looking.sender.session.store;
+            let was = store.get(self.source_transaction_id.unwrap_or_default());
+            let was = was.await.map(|it| it.editable_request());
+            stood_by_name(&write, was.as_ref(), &before[1])
+        } else {
+            None
+        };
         let judge = move |looks: [&TransactionRecord; 3], first: Option<&Judged>| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
             match kept {
@@ -1247,6 +1374,12 @@ impl CheckChange {
         // Where this look says nothing, as one that was stopped, the one before it does.
         if last.verdict == Outcome::Unclear && last.changes.is_empty() {
             (last.changes, last.more) = (changes, more);
+        }
+        let is_nothing = last.verdict == Outcome::Unchanged && last.why.is_none();
+        match stood.filter(|_| is_nothing) {
+            Some(why) if is_forged => last.why = Some(why),
+            Some(why) => last = Judged::unclear(why),
+            None => {}
         }
         last
     }
@@ -1291,6 +1424,8 @@ async fn checked(
         let mut write = asked.request.clone();
         write.headers = plan.write.request.headers.clone();
         let fields = shown.map(|look| also::fields(&write, &look));
+        let can_leave_out = without::listed(&plan.parts, asked.another_site);
+        let can_leave_out: Vec<_> = can_leave_out.take(without::MOST_LISTED).collect();
         return Ok(serde_json::json!({
             "preview": true,
             "session_id": session.id(),
@@ -1305,6 +1440,7 @@ async fn checked(
             "no_look": plan.no_look,
             "fields": fields.unwrap_or_default(),
             "also_at": plan.also_at,
+            "can_leave_out": can_leave_out,
             "planned": SENDS,
         }));
     }
@@ -1315,20 +1451,27 @@ async fn checked(
         let mut looking = Looking::at(look, &plan.place, sender).await?;
         let (forged, look) = (plan.forged.clone(), look.clone());
         let path = plan.write.request.path.clone();
+        let left = plan.left_out().map(str::to_string);
         let mut judged = asked.go(plan, &mut looking).await;
         let write = looking.rows.iter().find(|row| row.does == "write");
         let write = write.and_then(|row| Some((row.request?, row.why.is_none())));
-        let mut went = None;
+        let mut not_tried_without = Vec::new();
+        let went = left.map(|name| format!("It went without {name}."));
+        let mut went = went.filter(|_| write.is_some());
         if let (Some(forged), Some((write, has_answer))) = (forged, write) {
             let write = looking.sender.session.store.get(write).await;
             let write = write.filter(|_| has_answer);
             let (wrote, had) = (&looking.wrote, &looking.had);
             judged = forged.told(judged, write.as_ref(), &look, &path, wrote, had);
             went = Some(forged.went);
+            not_tried_without = forged.not_tried_without;
         }
         let mut answer = serde_json::json!(judged);
         if let Some(went) = went {
             answer["went"] = went.into();
+        }
+        if !not_tried_without.is_empty() {
+            answer["not_tried_without"] = not_tried_without.into();
         }
         if let Some(renewed) = looking.renewed.take() {
             answer["renewed"] = renewed.into();

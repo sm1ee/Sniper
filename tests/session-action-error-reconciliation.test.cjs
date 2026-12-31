@@ -22,7 +22,7 @@ function setup() {
   Object.assign(f.context, {
     sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0, resetFindingsUiState() {},
     requireOkResponse: async response => { if (!response.ok) throw new Error('Synthetic session read failed'); },
-    keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
+    keepPlace() {}, loadTransactionsWhereLeft() {}, keepUnsavedEdits() {}, showSearches() {}, restoreUnsavedEdits() {},
     flushSequenceDraft: async () => true, flushAllPendingAnnotations: async () => {},
     cleanupWsReplayTabsBeforeStateReset: async () => {},
     reloadSessionWorkspace: async options => f.reloads.push(options),
@@ -34,7 +34,7 @@ function setup() {
     renderSessionSidebar() {}, renderSessionPageView() {},
     console: { error() {}, warn: (...args) => f.warnings.push(args) },
   });
-  for (const name of ['createSession', 'viewSessionById', 'deleteSessionById', 'loadSessions',
+  for (const name of ['createSession', 'viewSessionById', 'deleteSessionById', 'withoutIds', 'loadSessions',
     'reconcileSessionsAfterActionError', 'renderDashboard', 'sessionCapturePaused', 'sessionFeed', 'mainProxyPort', 'sessionMakerMark', 'sessionFindingCount', 'formatSize', 'toggleReplayTabPin', 'expectedActiveSessionIdForWrite']) {
     const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));
     // Keep the fixture behavioral: baseline handlers do not yet use this helper.

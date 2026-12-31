@@ -104,7 +104,8 @@ works.
 - `src/access/other_site.rs`, `web/other-site.js`: Try as another site. A signed-in
   request goes out as the page of another site would send it. The origin that the answer
   allows, the `Set-Cookie` of the cookie and the answer signed out tell together
-  whether such a page gets the data.
+  whether such a page gets the data. Before a write `src/access/other_site/writes.rs`
+  asks by OPTIONS, and sends it once at most.
 - `src/access/token.rs`, `web/check-token.js`: Check token. A GET that a JWT signs in
   goes out with tokens that nobody signed. One that is taken counts only where the
   answer is not given without the token, and a broken one or none is refused.
@@ -120,7 +121,9 @@ works.
   answer leads to a value, the proof is that a browser would go to another host, and
   where a header has it, that a line break makes a new header. With OAST on, a value
   that can be an address goes out with one at the OAST server, and a callback shows
-  the call.
+  the call. An XML body also goes out with a DOCTYPE, whose entity names a file of the
+  system or an address: the proof is the file in the answer, or a callback. An address in
+  an entity that nothing uses must get none.
 - `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
   go out in one request, and a group that is answered in another way is halved until
   one is left. A made-up name beside it shows that any name does not do the same.

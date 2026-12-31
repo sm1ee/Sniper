@@ -497,6 +497,29 @@ async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
         .await;
     let adds = adds.unwrap();
     assert_eq!((&data(&adds)["why"], sent()), (&json!(why), 3), "{adds}");
+
+    // One thing that it goes without.
+    let both = change(&["--leave-out", "name", "--also", "a=1"]).await;
+    assert!(both.unwrap_err().contains("cannot be used with"));
+    let nothing = change(&["--leave-out", "price"]).await.unwrap_err();
+    assert!(
+        nothing.contains("no price that can be left out"),
+        "{nothing}"
+    );
+    let lists = change(&["--dry-run", "--leave-out", "name"]).await.unwrap();
+    let lists = data(&lists);
+    assert_eq!(
+        lists["can_leave_out"][0],
+        json!({ "name": "name", "in": "body" })
+    );
+    let goes = "Without name it can change more than the one thing.";
+    assert_eq!((&lists["goes"], sent()), (&json!(goes), 3));
+    let input = json!({ "tab_id": tab, "look": 1, "leave_out": "name" }).to_string();
+    let call = ["call", "access.change", "--input", &input];
+    let left = fixture.command(&call).await.unwrap();
+    let left = data(&left);
+    assert_eq!((&left["verdict"], sent()), (&json!("changed"), 4), "{left}");
+    assert_eq!(left["went"], "It went without name.");
     shop.abort();
 }
 
@@ -672,6 +695,34 @@ async fn a_request_goes_out_as_another_site() {
         "{tried}"
     );
     assert!(tried["finding"].is_string(), "{tried}");
+
+    // For a form a browser asks nothing, but the server is asked, and the person can
+    // leave it at that. HTTP has it refused signed out.
+    let store = &fixture.state.session().await.store;
+    let mut form = store.get(id.parse().unwrap()).await.unwrap();
+    (form.id, form.method) = (Uuid::new_v4(), "POST".to_string());
+    let answer = form.response.as_mut().unwrap();
+    answer.body_preview = "{\"name\":\"ada\"}".to_string();
+    let headers = &mut form.request.headers;
+    headers.retain(|it| it.name != "authorization");
+    let mut nobody = form.clone();
+    (nobody.id, nobody.status) = (Uuid::new_v4(), Some(401));
+    nobody.request.headers.retain(|it| it.name != "cookie");
+    store.insert(nobody).await;
+    let id = form.id.to_string();
+    store.insert(form).await;
+    for (more, planned, came, sent) in
+        [(&["--ask-only"][..], 3, "unclear", 1), (&[], 4, "found", 2)]
+    {
+        let args = [&["access", "other-site", "--request", &id], more].concat();
+        let counts = fixture.command(&[&args[..], &["--dry-run"]].concat()).await;
+        let counts = counts.unwrap();
+        let counts = (&data(&counts)["asks"], &data(&counts)["planned"]);
+        assert_eq!(counts, (&json!(3), &json!(planned)));
+        let tried = fixture.command(&args).await.unwrap();
+        let tried = (&data(&tried)["came"], &data(&tried)["sent"]);
+        assert_eq!(tried, (&json!(came), &json!(sent)));
+    }
     shop.abort();
 }
 

@@ -253,6 +253,7 @@ test("focused preview native copy and scroll bypass the actual app-wide read-sel
   const f = fixture("hello%20world", { anchor: 0, head: 13 });
   f.context.HTMLElement = Node;
   vm.runInContext(f.source("isEditableTarget"), f.context);
+  vm.runInContext(f.source("keepsArrows"), f.context);
   const copyKey = appSource.indexOf('event.key.toLowerCase() === "c" &&\n      !isEditableTarget(event.target)');
   const copyStart = appSource.lastIndexOf("    if (", copyKey);
   const copyEnd = appSource.indexOf("\n\n    if (", copyStart);

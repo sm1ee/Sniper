@@ -1173,7 +1173,8 @@ fn source_map(
         ),
         truncate_evidence(&first.source, 120),
     ));
-    findings.extend(credentials::in_a_source_map(record, &files));
+    let secret = credentials::in_a_source_map(record, &files, findings);
+    findings.extend(secret);
 }
 
 /// GraphQL that corrects the name of a field, and so names it.

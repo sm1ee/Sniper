@@ -12,10 +12,12 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sniper::{
     agent::{Answer, AskState, Kind, Mode, What, RUN_HEADER},
     config::AppConfig,
+    model::{HeaderRecord, MessageRecord, TransactionRecord},
     state::AppState,
 };
 use tokio::task::JoinHandle;
@@ -44,6 +46,8 @@ enum Shop {
     BackSoon,
     /// An error with status 200 for everything.
     SaysError,
+    /// The order of somebody else has no owner, and these two headers.
+    Copies(&'static str, &'static str),
 }
 
 struct Toy {
@@ -82,6 +86,11 @@ async fn order(
     }
     if now == Shop::SaysError {
         return r#"{"error":"maintenance"}"#.into_response();
+    }
+    if let (Shop::Copies(kept, cache), true) = (now, id != 1001) {
+        let (name, value) = cache.split_once(": ").unwrap();
+        let headers = [("cache-control", kept), (name, value)];
+        return (headers, r#"{"owner":null}"#).into_response();
     }
     let owner = if id == 1001 { "alice" } else { "bob" };
     if let Shop::Answers(mine, bobs) = now {
@@ -215,6 +224,48 @@ impl Fixture {
         assert_eq!(status, 200, "{text}");
         let record: Value = serde_json::from_str(&text).unwrap();
         record["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// Puts an order that a browser was given at a time in History, with one more
+    /// header of the answer.
+    async fn browsed(
+        &self,
+        id: u64,
+        cookie: &str,
+        at: DateTime<Utc>,
+        header: Option<(&'static str, &'static str)>,
+    ) -> Uuid {
+        let owner = if id == 1001 { "alice" } else { "bob" };
+        let body = format!(r#"{{"id":{id},"owner":"{owner}"}}"#);
+        let answer = [("content-type", "text/plain; charset=utf-8")].into_iter();
+        let answer = answer.chain(header);
+        let answer = answer.map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()));
+        let answer: HeaderMap = answer.collect();
+        let mut record = TransactionRecord::http(
+            at,
+            "GET".to_string(),
+            "http".to_string(),
+            self.shop.clone(),
+            format!("/orders/{id}"),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0),
+            Some(MessageRecord::from_headers_and_body(
+                &answer,
+                body.as_bytes(),
+                body.len(),
+            )),
+            Vec::new(),
+            None,
+            None,
+        );
+        record.request.headers = vec![HeaderRecord {
+            name: "Cookie".to_string(),
+            value: cookie.to_string(),
+        }];
+        let id = record.id;
+        self.state.session().await.store.insert(record).await;
+        id
     }
 
     async fn save_sign_in(&self, request: Uuid, name: &str) {
@@ -725,6 +776,18 @@ async fn a_saved_sign_in_goes_out_with_its_newest_value() {
         .await
         .unwrap();
 
+    // A link has the old one too, and an app can refuse two that differ.
+    let store = &fixture.state.session().await.store;
+    let mut link = store.get(attack).await.unwrap();
+    link.id = Uuid::new_v4();
+    link.path += &format!("?{ALICE}");
+    let link_id = link.id;
+    store.insert(link).await;
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let mut finding = fixture.finding(link_id, control, shows);
+    finding["title"] = json!("A link reads any order");
+    let link = fixture.add(&token, finding).await.unwrap();
+
     *fixture.toy.alice.lock().unwrap() = ALICE_AGAIN;
     fixture.shop_is(Shop::Open);
     let told = fixture.retest(None, id, "").await.unwrap();
@@ -746,8 +809,14 @@ async fn a_saved_sign_in_goes_out_with_its_newest_value() {
         .into_iter()
         .map(|(.., cookie)| cookie)
         .collect();
-    let attack = format!("{ALICE_AGAIN}; role=admin");
-    assert_eq!(cookies, [&*attack, &*attack, &*attack, ALICE_AGAIN]);
+    let sent = format!("{ALICE_AGAIN}; role=admin");
+    assert_eq!(cookies, [&*sent, &*sent, &*sent, ALICE_AGAIN]);
+
+    let told = fixture.retest(None, link, "").await.unwrap();
+    assert_eq!(
+        (&told["says"], &told["sign_in"]),
+        (&json!("Signed out"), &json!(null))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1213,6 +1282,35 @@ async fn a_server_that_fails_says_nothing_of_a_request_sent_once() {
     }
 }
 
+// 200 alone is no sign of the bug where the app says with 200 that a session is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_page_with_the_status_of_the_bug_says_nothing() {
+    const NOTHING: &str = "The server answered 200, which says nothing of the finding.";
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    for method in ["GET", "DELETE"] {
+        fixture.shop_is(Shop::Answers(403, 200));
+        let attack = fixture.capture(method, 1002, ALICE).await;
+        let control = fixture.capture(method, 1001, ALICE).await;
+        let id = fixture.finding(attack, control, json!([{ "status": 200 }]));
+        let id = fixture.add(&token, id).await.unwrap();
+        for (now, says) in [
+            (Shop::Answers(403, 200), "Still there"),
+            (Shop::SaysError, NOTHING),
+            (Shop::LoginPage, NOTHING),
+            (Shop::BackSoon, NOTHING),
+            (Shop::Answers(403, 200), "Still there"),
+        ] {
+            fixture.shop_is(now);
+            let told = match fixture.retest(None, id, "&once=true").await {
+                Ok(told) => told["says"].as_str().unwrap().to_string(),
+                Err(why) => why,
+            };
+            assert_eq!(told, says, "{method} {now:?}");
+        }
+    }
+}
+
 // Only what was there each time can be gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gone_is_said_only_of_what_was_reproduced() {
@@ -1347,6 +1445,144 @@ async fn a_sign_in_that_got_one_cookie_more_is_still_the_one_of_a_finding() {
             (&json!("Still there"), &json!("alice"))
         );
     }
+}
+
+// A cache can have given what the next visitor does not get, or give the page of
+// somebody else for a while: the app has not said that it is repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_cache_gave_is_not_gone_by_one_request() {
+    let fixture = Fixture::start().await;
+    let agent = fixture.agent();
+    let captured = "The captured answer came out of a cache, so one without the bug says \
+                    nothing of the finding.";
+    let now = "Each answer came out of a cache, so one without the bug says nothing of the \
+               finding.";
+    let can_be = "Each answer can come out of a cache, so one without the bug says nothing \
+                  of the finding.";
+    for (header, shop, says) in [
+        (Some(("x-cache", "HIT")), Shop::Repaired, Err(captured)),
+        (Some(("age", "31")), Shop::Repaired, Err(captured)),
+        (
+            Some(("cf-cache-status", "HIT")),
+            Shop::Repaired,
+            Err(captured),
+        ),
+        (Some(("x-cache", "HIT")), Shop::Open, Ok("Still there")),
+        (Some(("x-cache", "MISS")), Shop::Repaired, Ok("Gone (403)")),
+        (Some(("age", "0")), Shop::Repaired, Ok("Gone (403)")),
+        (None, Shop::Repaired, Ok("Gone (403)")),
+        (None, Shop::Copies("private", "x-cache: HIT"), Err(now)),
+        // Most say nothing of themselves, and a copy can be younger than a second.
+        (
+            None,
+            Shop::Copies("public, max-age=300", "x-a: b"),
+            Err(can_be),
+        ),
+        (
+            None,
+            Shop::Copies("public, max-age=300", "age: 0"),
+            Err(can_be),
+        ),
+        (
+            None,
+            Shop::Copies("public, max-age=300", "x-cache: MISS"),
+            Ok("Gone (200)"),
+        ),
+        (
+            None,
+            Shop::Copies("private, max-age=300", "age: 0"),
+            Ok("Gone (200)"),
+        ),
+    ] {
+        let attack = fixture.browsed(1002, ALICE, Utc::now(), header).await;
+        let control = fixture.browsed(1001, ALICE, Utc::now(), None).await;
+        let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+        let finding = fixture.finding(attack, control, shows);
+        let id = fixture.add(&agent, finding).await.unwrap();
+        fixture.shop_is(shop);
+        let told = fixture.retest(None, id, "").await;
+        let told = told.map(|it| it["says"].as_str().unwrap().to_string());
+        assert_eq!(
+            told,
+            says.map(str::to_string).map_err(str::to_string),
+            "{header:?} {shop:?}"
+        );
+        assert_eq!(fixture.says(id).await, says.unwrap_or("Not checked"));
+    }
+}
+
+// Its token of five minutes had ended, and "Signed out" is no answer while Sniper has
+// the newest one of the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_from_before_is_checked_with_the_newest_token() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let now = Utc::now();
+    let ago = |minutes| now - chrono::Duration::minutes(minutes);
+    let token = |at: DateTime<Utc>| {
+        let at = at.timestamp();
+        let claims = json!({ "sub": "alice", "iat": at, "exp": at + 300 }).to_string();
+        let [head, claims] = [r#"{"alg":"HS256"}"#, &*claims].map(|it| URL_SAFE_NO_PAD.encode(it));
+        format!("session={head}.{claims}.{claims}")
+    };
+    let (first, old, new) = (token(ago(30)), token(ago(20)), token(now));
+    let fixture = Fixture::start().await;
+    let agent = fixture.agent();
+    let store = &fixture.state.session().await.store;
+    let browsed = |id, cookie, minutes| fixture.browsed(id, cookie, ago(minutes), None);
+    // Else somebody could have made it.
+    let given = Some(("set-cookie", &*String::leak(old.clone())));
+    fixture.browsed(1001, "", ago(20), given).await;
+    let saved = browsed(1001, &first, 29).await;
+    fixture.save_sign_in(saved, "alice").await;
+    let (attack, control) = (browsed(1002, &old, 19).await, browsed(1001, &old, 18).await);
+    let shows = json!([{ "status": 200 }, { "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(attack, control, shows.clone());
+    let id = fixture.add(&agent, finding).await.unwrap();
+    // That the token works at all can be what this one is about.
+    let nobody = browsed(1001, "", 18).await;
+    let finding = fixture.finding(attack, nobody, shows.clone());
+    let of_the_token = fixture.add(&agent, finding).await.unwrap();
+    // The server did not let it in where the control was captured.
+    let refused = fixture.capture("GET", 1001, &old).await;
+    let finding = fixture.finding(attack, refused, shows);
+    let of_one_page = fixture.add(&agent, finding).await.unwrap();
+    let newer = browsed(1001, &new, 1).await;
+    fixture.save_sign_in(newer, "alice").await;
+
+    *fixture.toy.alice.lock().unwrap() = String::leak(new.clone());
+    for (shop, says) in [
+        (Shop::Open, "Still there, with a newer token"),
+        (Shop::Repaired, "Gone (403), with a newer token"),
+    ] {
+        fixture.shop_is(shop);
+        let told = fixture.retest(None, id, "").await.unwrap();
+        assert_eq!(
+            (&told["says"], &told["sign_in"]),
+            (&json!(says), &json!("alice"))
+        );
+        assert!(fixture.seen().iter().all(|(.., cookie)| *cookie == new));
+    }
+    fixture.shop_is(Shop::Open);
+    for id in [of_the_token, of_one_page] {
+        let told = fixture.retest(None, id, "").await.unwrap();
+        let (says, sign_in) = (&told["says"], &told["sign_in"]);
+        assert_eq!((says, sign_in), (&json!("Signed out"), &Value::Null));
+    }
+    assert!(fixture.seen().iter().all(|(.., cookie)| *cookie != new));
+
+    // One more cookie, and nothing takes it by itself.
+    let more = "pg_sid=5c6b7a8d9e0f1a2b3c4d5e6f";
+    let more = browsed(1001, &format!("{}; {more}", token(now)), 0).await;
+    *fixture.toy.alice.lock().unwrap() = "pg_sid=";
+    let told = fixture.retest(None, id, "").await.unwrap();
+    let number = store.get(more).await.unwrap().sequence;
+    let says = format!(
+        "Signed out. HTTP has a newer sign-in in #{number}: if it is alice's, update alice"
+    );
+    assert_eq!(
+        (&told["says"], &told["result"]),
+        (&json!(says), &json!("signed_out"))
+    );
 }
 
 // The same once the account has newer values, which its browser gets by itself.

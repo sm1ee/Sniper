@@ -21,10 +21,12 @@ use uuid::Uuid;
 
 use crate::{
     access::{
+        cache::{out_of_a_cache, shows_a_cache},
         change::is_an_error,
-        inputs::site_led_to,
+        inputs::{site_led_to, LOOK_AGAIN},
         other_site::{self, OTHER_SITE},
         params::is_another_page,
+        token::TOKEN,
     },
     agent::{
         acts::{self, is_as_allowed, Allowed},
@@ -318,21 +320,27 @@ impl Going {
         session: &SessionContext,
         id: Uuid,
         saved: Option<&String>,
+        of_its_token: bool,
     ) -> Result<Self, String> {
         let record = session.store.get(id).await;
         let record = record.ok_or("A request of this finding is no longer in HTTP.")?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
+        let sign_ins = &state.sign_ins;
         // Its values tell it, also those that were renewed since: it can have
         // another name by now, and another account the old one.
         let sign_in = match saved {
-            Some(name) => state.sign_ins.was(name, &request.headers, &place),
-            None => state.sign_ins.carried(&request.headers, &place),
+            Some(name) => sign_ins.was(name, &request.headers, &place),
+            None if of_its_token => sign_ins.carried(&request.headers, &place),
+            None => sign_ins.retested_as(&record, &place, &session.store).await,
         };
         let mut now = None;
         if let Some(name) = sign_in {
             let renewed = sign_ins::renew_as(state, &name, &place, &mut request.headers);
             now = renewed.await.is_ok().then_some(name);
+        }
+        if sign_ins::is_renewed_in_part(&record.request.headers, &request) {
+            (request, now) = (record.editable_request(), None);
         }
         Ok(Self {
             request,
@@ -352,6 +360,8 @@ pub(crate) struct Plan {
     /// None where a request can change something each time it is sent. The
     /// attack goes out once then, and only when the person has confirmed it.
     pub(crate) control: Option<Going>,
+    /// The answer that shows the bug, as it was captured.
+    was: Option<TransactionRecord>,
     /// The control as it was captured.
     control_was: Option<TransactionRecord>,
     /// What tells a repair from a token or a session that has ended.
@@ -372,11 +382,23 @@ impl Plan {
         let check = finding.check.as_ref();
         // Such as a call of the server, which no answer shows.
         let why = match finding.category == INPUTS {
+            true if finding.detail.contains(LOOK_AGAIN) => {
+                "Retest cannot check this finding. Its text names the request for Check inputs."
+            }
             true => "Retest cannot check this finding. Use Check inputs on its request again.",
             false => "This finding has no control request to check it with.",
         };
         let check = check.ok_or(why)?;
-        let going = |id, saved| Going::of(state, session, id, saved);
+        let control_was = session.store.get(check.control_id).await;
+        let was = session.store.get(finding.record_id).await;
+        // That a token works still can be what was found: after a sign-out, or one that
+        // somebody signed. IF the control was let in with the very same, THEN it is not.
+        let is_let_in_alike = was.iter().zip(&control_was).any(|(was, control)| {
+            let [was, its] = [was, control].map(|it| sign_ins::who(&it.request.headers));
+            was == its && !sign_ins::looks_signed_out(control)
+        });
+        let of_its_token = finding.category == TOKEN || !is_let_in_alike;
+        let going = |id, saved| Going::of(state, session, id, saved, of_its_token);
         let mut attack = going(finding.record_id, check.sign_in.as_ref()).await?;
         let held = match finding.category == OTHER_SITE {
             true => other_site::without_held(session, &mut attack.request).await,
@@ -390,7 +412,6 @@ impl Plan {
             }
             false => (1, None),
         };
-        let captured = session.store.get(check.control_id).await;
         let signed = match check.signed_id {
             // Both have the newest cookies.
             Some(id) if finding.category == OTHER_SITE => {
@@ -412,7 +433,8 @@ impl Plan {
             signed,
             times,
             control,
-            control_was: captured,
+            was,
+            control_was,
             finding,
         })
     }
@@ -453,20 +475,33 @@ impl Plan {
         looks_so && sign_ins::says_who(&self.attack.request.headers)
     }
 
-    /// Whether an answer is like that of the control was. An app can say with 200, in
-    /// words of its own, that a session is over.
-    fn is_as_the_control_was(&self, answer: &TransactionRecord) -> bool {
-        self.control_was.as_ref().is_some_and(|was| {
+    /// Whether an answer is like a captured one. An app can say with 200, in words of
+    /// its own, that a session is over.
+    fn is_as(&self, was: Option<&TransactionRecord>, answer: &TransactionRecord) -> bool {
+        was.is_some_and(|was| {
             is_like(was, answer)
                 && (self.finding.category != INPUTS || !is_another_page(was, answer))
         })
     }
 
-    /// Why an answer to the attack without the bug in it does not mean that the
-    /// bug is gone.
-    fn says_nothing(&self, answer: &TransactionRecord) -> Option<String> {
+    fn is_as_the_control_was(&self, answer: &TransactionRecord) -> bool {
+        self.is_as(self.control_was.as_ref(), answer)
+    }
+
+    /// Whether an answer can have what shows the bug and be another one: a status
+    /// alone is that of many.
+    fn is_by_chance(&self, answer: &TransactionRecord) -> bool {
+        let shows = self.finding.check.iter().flat_map(|it| &it.shows);
+        let mut shows = shows.filter(|it| !matches!(it, Shows::Status(_)));
+        shows.next().is_none() && !self.is_other_site() && !self.is_as(self.was.as_ref(), answer)
+    }
+
+    /// Why an answer to the attack, with or without the bug in it, says neither that
+    /// the bug is there nor that it is gone.
+    fn says_nothing(&self, answer: &TransactionRecord, shows: bool) -> Option<String> {
         let status = answer.status?;
         let is_of_the_server = match status {
+            _ if shows => self.is_by_chance(answer),
             // To get past a limit is a bug too, and 429 its control.
             429 => self.control_was.as_ref().and_then(|it| it.status) != Some(429),
             502..=504 => true,
@@ -582,7 +617,7 @@ async fn check(
             return Ok(None);
         };
         let (record, _) = send(going).await?;
-        match plan.says_nothing(&record) {
+        match plan.says_nothing(&record, false) {
             Some(why) => Err(why),
             None => Ok(Some(Arc::new(record))),
         }
@@ -591,7 +626,7 @@ async fn check(
     let mut answers = Vec::new();
     for _ in 0..plan.times {
         let (record, shows) = send(&plan.attack).await?;
-        if let Some(why) = plan.says_nothing(&record).filter(|_| !shows) {
+        if let Some(why) = plan.says_nothing(&record, shows) {
             return Err(why);
         }
         answers.push((Arc::new(record), shows));
@@ -631,6 +666,16 @@ async fn check(
             ));
         }
         signed_out = !shows;
+    } else if reproduced == 0
+        && !signed_out
+        && plan.signed.is_none()
+        && [TOKEN, OTHER_SITE].contains(&&*plan.finding.category)
+    {
+        // The person deleted its row, or an older version saved the finding, which
+        // does not know the field.
+        let why = "It did not show, but the request that tells a repair from the end of \
+                   your sign-in is gone. Run the check on this request again.";
+        return Err(why.to_string());
     }
     // It fails with the attack where the server is down, or where the session has
     // ended and the app has another answer for that than 401.
@@ -649,7 +694,7 @@ async fn check(
         return Err(why.to_string());
     }
     let first = agent.is_some() && known.last.is_none();
-    let (result, says) = outcome(
+    let (result, mut says) = outcome(
         first,
         // Before any check, the captured response has shown it.
         known.was_there || known.last.is_none() && !first,
@@ -658,6 +703,45 @@ async fn check(
         control.as_ref().is_some_and(|(_, shows)| *shows),
         signed_out,
     );
+    // It gives one the page of another for a while, and the app was not asked then.
+    let is_a_copy = |it: &TransactionRecord| {
+        let answer = it.response.as_ref();
+        answer.is_some_and(|it| shows_a_cache(it).1)
+    };
+    let can_be_one = |it: &TransactionRecord| {
+        it.response
+            .as_ref()
+            .is_some_and(|it| out_of_a_cache(it).is_some())
+    };
+    let mut now = answers.iter().map(|(it, _)| &**it);
+    let which = match result {
+        Outcome::Gone if plan.was.as_ref().is_some_and(is_a_copy) => "The captured answer came",
+        Outcome::Gone if now.clone().all(is_a_copy) => "Each answer came",
+        Outcome::Gone if now.all(can_be_one) => "Each answer can come",
+        _ => "",
+    };
+    if !which.is_empty() {
+        return Err(format!(
+            "{which} out of a cache, so one without the bug says nothing of the finding."
+        ));
+    }
+    let place = plan.was.as_ref().map(sign_ins::place_of);
+    let went_as = (result, &plan.attack.sign_in, place);
+    if let (Outcome::SignedOut, Some(name), Some(Ok(place))) = went_as {
+        if let Some(newer) = sign_ins::newer_one(state, session, name, &place).await {
+            says = format!("{says}. {newer}");
+        }
+    }
+    // Only who reads the finding knows whether it is about the one that it had.
+    let had = plan
+        .was
+        .as_ref()
+        .map(|it| sign_ins::who(&it.request.headers));
+    let is_newer = known.sign_in.is_none()
+        && had.is_some_and(|had| !sign_ins::who(&plan.attack.request.headers).is_subset(&had));
+    if is_newer && result != Outcome::SignedOut {
+        says += ", with a newer token";
+    }
     Ok(Checked {
         at: Utc::now(),
         result,
@@ -723,9 +807,8 @@ async fn retested(
     let plan = Plan::of(state, &session, id).await.map_err(not_sent)?;
     is_as_allowed(allowed, || plan.reads()).map_err(not_sent)?;
     // What is hidden since then would make each bug look repaired.
-    let captured = session.store.get(plan.finding.record_id).await;
     let known = plan.finding.check.as_ref().expect("a plan has a check");
-    let is_shown = match &captured {
+    let is_shown = match &plan.was {
         Some(captured) => known.is_shown_by(state, &session, captured).await,
         None => false,
     };

@@ -5,11 +5,13 @@
 //! the token has to be what signs the request in, and a token beside it has to be
 //! refused. So the request is made small first, while the good token is in it:
 //! nothing that may sign in or renew the token goes out beside a forged one.
+//! Another folder of the host can have another verifier: the answer names where else
+//! the token signs in, and nothing goes out there.
 
 use std::{
     borrow::Cow,
-    cell::Cell,
-    collections::HashSet,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
     sync::{Arc, LazyLock},
@@ -47,7 +49,7 @@ use super::{
     },
     random_name, session_load_error,
     verdict::{judge, plain, Verdict},
-    wait_for, Sender, Sent,
+    wait_for, with_newer, Sender, Sent,
 };
 use crate::{
     agent::{
@@ -59,15 +61,17 @@ use crate::{
     recheck::{FindingCheck, Shows},
     response_changes::text,
     scanner::{origin_is_same_site, percent_decode, ScannerFinding, Severity},
+    service_map::request_kind,
     service_map_auth::signs_in,
     session::SessionContext,
-    sign_ins::may_sign_in,
+    sign_ins::{self, may_sign_in},
     state::AppState,
+    store::host_without_default_port,
     templates::dsl::hmac_sha256,
 };
 
 /// The category of what it found, and the end of its rule.
-const TOKEN: &str = "token";
+pub(crate) const TOKEN: &str = "token";
 /// Those that forged ones go out for. The rest is named.
 const MOST_TOKENS: usize = 3;
 /// The key in both of its forms and its certificate, each with and without the last line
@@ -75,6 +79,8 @@ const MOST_TOKENS: usize = 3;
 const MOST_KEYS: usize = 6;
 /// Answers that are read for the public key of a token.
 const MOST_KEY_ROWS: usize = 20;
+/// The other places of a token that are named.
+const MOST_ELSEWHERE: usize = 3;
 
 // ── The token ──
 
@@ -286,8 +292,8 @@ enum Way {
     None(&'static str),
     /// The old signature, beside one more claim.
     Changed,
-    /// HS256, with the public key as its secret, which this row of HTTP has.
-    PublicKey(String, u64),
+    /// HS256, with the public key as its secret, which this address has.
+    PublicKey(String, String),
 }
 
 impl Way {
@@ -329,7 +335,7 @@ impl Way {
             Self::NoSignature => "an empty signature".to_string(),
             Self::None(alg) => format!("alg {alg}"),
             Self::Changed => "a changed payload".to_string(),
-            Self::PublicKey(_, from) => format!("HS256 with the public key of #{from}"),
+            Self::PublicKey(_, from) => format!("HS256 with the public key of {from}"),
         }
     }
 
@@ -343,7 +349,7 @@ impl Way {
 }
 
 /// What is tried where a broken signature is refused.
-fn ways(keys: Vec<(String, u64)>) -> Vec<Way> {
+fn ways(keys: Vec<(String, String)>) -> Vec<Way> {
     let mut ways = vec![Way::NoSignature];
     ways.extend(["none", "None", "NONE", "nOnE"].map(Way::None));
     ways.extend(
@@ -451,8 +457,9 @@ fn keys_in(body: &str, kid: Option<&str>) -> Vec<String> {
 }
 
 /// The texts that a server can have the public key of a token in, where HTTP has
-/// it: from the issuer of the token, or from the site that takes it.
-async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(String, u64)> {
+/// it: from the issuer of the token, or from the site that takes it. Each with
+/// its address, as a report goes to people who have no row of that number.
+async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(String, String)> {
     if !["RS", "PS", "ES"]
         .iter()
         .any(|it| token.alg().starts_with(it))
@@ -475,11 +482,14 @@ async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(Stri
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let rows = session.store.read_without_bodies(&ids, may_have_it).await;
     let kid = token.header.get("kid").and_then(Value::as_str);
-    let mut found: Vec<(String, u64)> = Vec::new();
+    let mut found: Vec<(String, String)> = Vec::new();
     for id in rows.into_iter().flatten().rev().take(MOST_KEY_ROWS) {
         let Some(row) = session.store.get(id).await else {
             continue;
         };
+        let host = host_without_default_port(&row.host, &row.scheme);
+        let path = row.path.split(['?', '#']).next().unwrap_or_default();
+        let address = format!("{}://{host}{path}", row.scheme);
         let its = keys_in(&text(row.response.as_ref()).unwrap_or_default(), kid);
         let its = its.into_iter().flat_map(|key| {
             let other = as_pkcs1(&key);
@@ -488,12 +498,97 @@ async fn keys(session: &SessionContext, token: &Token, place: &str) -> Vec<(Stri
         for key in its {
             for form in [key.clone(), key.trim_end().to_string()] {
                 if found.len() < MOST_KEYS && !found.iter().any(|it| it.0 == form) {
-                    found.push((form, row.sequence));
+                    found.push((form, address.clone()));
                 }
             }
         }
     }
     found
+}
+
+// ── Where else a token signs in ──
+
+/// Where else HTTP has a token of the same account, by the first folders of the path:
+/// `/api/v1` can have another verifier than `/api/v2`, and this check says nothing of
+/// it. Those that were checked are left out, and nothing goes out for it.
+async fn elsewhere(session: &SessionContext, plan: &Plan) -> Vec<Value> {
+    /// `/api/v1`, `/admin/api/2024-01`, and else the first folder.
+    fn first_folders(path: &str) -> String {
+        static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+            let version = r"(?i)^(?:v\d[\w.]*|\d{4}-\d\d(?:-\d\d)?)$";
+            Regex::new(version).expect("a valid pattern")
+        });
+        let path = path.split('?').next().unwrap_or_default();
+        let parts: Vec<_> = path.split('/').skip(1).collect();
+        let version = parts.iter().take(4).position(|it| VERSION.is_match(it));
+        let first = &parts[..parts.len().min(version.map_or(1, |at| at + 1))];
+        format!("/{}", first.join("/"))
+    }
+    let tokens: Vec<_> = plan.tokens.iter().map(|it| it.0.clone()).collect();
+    let is_same = move |token: &Token| {
+        let is_same_as = |own: &Token| {
+            let is = |claim: &str| own.claims.get(claim) == token.claims.get(claim);
+            own.text == token.text || own.claims.contains_key("sub") && is("sub") && is("iss")
+        };
+        tokens.iter().any(is_same_as)
+    };
+    // One client sends the same token with all of its requests.
+    let known = RefCell::new(HashMap::<String, bool>::new());
+    let place = plan.place.clone();
+    let with_it = move |record: &TransactionRecord| {
+        let is_checked = record.notes.iter().any(|it| it == TOKEN_NOTE);
+        let is_answered = matches!(record.status, Some(200..=299));
+        let is_file = || matches!(request_kind(record), "script" | "static");
+        if !is_checked && (!is_answered || record.is_a_guess() || is_file()) {
+            return None;
+        }
+        let sent = record.request.headers.iter();
+        let sent = sent.filter(|it| it.value.contains("eyJ") && signs_in(&it.name, &it.value));
+        let is_its = sent.fold(false, |is_its, header| {
+            let mut known = known.borrow_mut();
+            let ask = || {
+                Token::all(std::slice::from_ref(header))
+                    .0
+                    .iter()
+                    .any(&is_same)
+            };
+            is_its || *known.entry(header.value.clone()).or_insert_with(ask)
+        });
+        let is_there = is_checked || is_its;
+        if !is_there || sign_ins::place_of(record).ok().as_ref() != Some(&place) {
+            return None;
+        }
+        let leads = matches!(&*record.method, "GET" | "HEAD") && record.status != Some(101);
+        let leads = leads.then_some((record.id, record.sequence));
+        Some((first_folders(&record.path), is_checked, leads))
+    };
+    let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
+    let rows = session.store.read_without_bodies(&ids, with_it).await;
+    // How many there are, and the last one that can be checked.
+    let mut all = BTreeMap::<String, (usize, Option<(Uuid, u64)>)>::new();
+    let mut checked = HashSet::from([first_folders(&plan.request.request.path)]);
+    for (path, is_checked, leads) in rows.into_iter().flatten() {
+        if is_checked {
+            checked.insert(path);
+            continue;
+        }
+        let (count, last) = all.entry(path).or_default();
+        *count += 1;
+        *last = leads.or(*last);
+    }
+    all.retain(|path, _| !checked.contains(path));
+    let mut all: Vec<_> = all.into_iter().collect();
+    all.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    let all = all.into_iter().filter_map(|(path, (count, last))| {
+        let (request, number) = last?;
+        let requests = if count == 1 { "request" } else { "requests" };
+        let says =
+            format!("The same token also signs in {path} ({count} {requests}). Not checked there.");
+        Some(serde_json::json!({
+            "says": says, "path": path, "requests": count, "request": request, "number": number,
+        }))
+    });
+    all.take(MOST_ELSEWHERE).collect()
 }
 
 // ── What a request signs in by ──
@@ -677,7 +772,7 @@ impl CheckToken {
         state: &AppState,
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
-            to_send_again(session, state, &self.request).await?;
+            to_send_again(session, state, &self.request, true).await?;
         let is_read = matches!(&*captured.method, "GET" | "HEAD") && captured.status != Some(101);
         if !is_read {
             return Err("This is for a GET or HEAD.".to_string());
@@ -1199,6 +1294,10 @@ impl Run {
         for _ in 0..2 {
             let row = self.send(self.plan.request.request.clone()).await?;
             if let Some(why) = no_measure(&row) {
+                let (Sender { state, session, .. }, place) = (&self.sender, &self.plan.place);
+                let who = self.plan.sign_in.as_ref();
+                let who = who.and_then(|name| state.sign_ins.id(name, place));
+                let why = with_newer(state, session, who, place, why).await;
                 return Ok(unclear(format!("{why}."), &row));
             }
             own.push(row);
@@ -1432,7 +1531,7 @@ impl Run {
     async fn write(&self, found: Found) -> Option<Uuid> {
         let (state, session) = (&self.sender.state, &self.sender.session);
         let mut finding = found.finding;
-        let (control, shows) = (Some(found.control), Some(found.shows));
+        let (control, shows) = (found.control, Some(found.shows));
         let check = FindingCheck::new(state, session, &found.row, control, shows).await;
         finding.check = check.ok().flatten().map(|check| FindingCheck {
             signed_id: self.signed,
@@ -1529,7 +1628,7 @@ fn found(own: &[Row; 2], it: &SignsIn, way: &Way, row: Row, control: &Row, refus
             format!("{}: {}", capital(&places), way.name()),
             &row,
         ),
-        control: control.id,
+        control: Some(control.id),
         shows: std::iter::once(shows).chain(text).collect(),
         row,
     });
@@ -1568,31 +1667,21 @@ fn only_in(
     Some(one.as_str().to_string())
 }
 
-/// Takes out what the passive scan says of the tokens that this check made, by
-/// itself or in a Retest: the check says it.
-pub(crate) async fn without_its_own(session: &SessionContext, findings: &mut Vec<ScannerFinding>) {
-    let is_of_one = |it: &ScannerFinding| it.category == "jwt" && it.rule_id.is_empty();
-    let ids = findings.iter().filter(|it| is_of_one(it));
-    let ids: Vec<_> = ids.map(|it| Some(it.record_id)).collect();
-    if ids.is_empty() {
-        return;
+/// Whether the passive scan says this of a token that this check made, by itself or
+/// in a Retest: the check says it. `told` is what the checks found.
+pub(super) fn is_its_own(
+    one: &ScannerFinding,
+    record: &TransactionRecord,
+    told: &[ScannerFinding],
+) -> bool {
+    if one.category != "jwt" || !one.rule_id.is_empty() {
+        return false;
     }
-    let ours = |record: &TransactionRecord| {
-        let is_ours = record.notes.iter().any(|it| it == TOKEN_NOTE);
-        is_ours.then_some(record.id)
-    };
-    let ours = session.store.read_without_bodies(&ids, ours).await;
-    let ours: HashSet<Uuid> = ours.into_iter().flatten().collect();
-    let told = session.scanner.snapshot(None).await;
-    let is_told = |one: &ScannerFinding| {
-        let mut words = ["alg:none", "without a signature"].into_iter();
-        words.any(|it| one.title.contains(it))
-            && told
-                .iter()
-                .filter(|it| it.category == TOKEN)
-                .any(|it| (&it.host, &it.path) == (&one.host, &one.path))
-    };
-    findings.retain(|it| !(is_of_one(it) && (ours.contains(&it.record_id) || is_told(it))));
+    let mut words = ["alg:none", "without a signature"].into_iter();
+    let mut told = told.iter().filter(|it| it.category == TOKEN);
+    record.notes.iter().any(|it| it == TOKEN_NOTE)
+        || words.any(|it| one.title.contains(it))
+            && told.any(|it| (&it.host, &it.path) == (&one.host, &one.path))
 }
 
 /// Says what a check would send, or runs it and comes back with what it found.
@@ -1622,6 +1711,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,
@@ -1633,6 +1723,10 @@ async fn checked(
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
+    let elsewhere = elsewhere(&session, &plan).await;
+    if !elsewhere.is_empty() {
+        answer["elsewhere"] = elsewhere.into();
+    }
     wait_for(state, session, headers, TOKEN_NOTE, |sender| async move {
         let run = Run {
             sender,

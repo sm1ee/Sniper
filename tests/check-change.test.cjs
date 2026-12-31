@@ -47,8 +47,13 @@ test("the result names the old value and the new one, and each row", () => {
     note: `${why}\nstatus: "open" → "cancelled"\n${went}\nWrite: #13. Looks: #11, #12, #14.`,
   });
   // Not any, where the write has what such a page cannot know.
-  for (const needs of ['"current_password"', '"to", part 2 of the path', '"a.b"']) {
-    const { title } = finding({ ...changed, verdict: "sent", why: `${why} Another site has to know ${needs}.`, went }, "", "");
+  for (const [needs, says] of [
+    ['"current_password"', '"current_password" went out with its value and was not tried without it.'],
+    ['"to", "a.b"', '"to", "a.b" went out with their values and were not tried without them.'],
+    ["part 2 of the path", "Another site has to know part 2 of the path."],
+    ['part 2 of the path, "a.b"', 'Another site has to know part 2 of the path. "a.b" went out with its value and was not tried without it.'],
+  ]) {
+    const { title } = finding({ ...changed, verdict: "sent", why: `${why} ${says}`, went }, "", "");
     assert.equal(title, `Any site that knows ${needs} can make this change`);
   }
 });
@@ -110,7 +115,7 @@ async function dialog(answer, preview = plan) {
     askForFinding: (...what) => it.found.push(what),
   }, { send: { request: { method: "PATCH" }, source_transaction_id: "r0" }, summary: "PATCH http://shop.example.com/orders/7" });
   await settle();
-  [it.as, it.look] = it.page.all("select");
+  [it.as, it.look, it.leave] = it.page.all("select");
   it.button = (label) => it.page.all("button").find((button) => button.textContent === label);
   it.says = () => it.page.all("p")[1];
   it.warning = () => it.says().all("span").find((part) => part.className === "recon-warning")?.textContent;
@@ -219,7 +224,7 @@ test("the write goes out once, and what it changed opens and becomes a finding",
 test("another site is offered where a page of one can send it, and the person says whether it is a finding", async () => {
   const held = "The cookie sid is SameSite=Lax, so a browser does not send it from another site.";
   let refuses = null;
-  const why = 'The write answers 200. Another site has to know "_token".';
+  const why = 'The write answers 200. "_token" went out with its value and was not tried without it.';
   let changes = changed.changes;
   const it = await dialog(() => ({ ...changed, changes, verdict: "sent", why, went: "It went as text/plain." }),
     (asked) => (asked.another_site && refuses ? { ok: false, status: 400, text: async () => refuses } : {
@@ -257,6 +262,116 @@ test("another site is offered where a page of one can send it, and the person sa
   changes = [];
   await it.submit();
   assert.equal(it.button("Add finding…"), undefined);
+});
+
+// What the write has, as the server lists it, and what it says of the one left out.
+const without = (asked) => ({
+  ...plan(asked),
+  another_site: true,
+  fields: [{ name: "role", value: "user" }],
+  goes: asked.leave_out && `Without ${asked.leave_out} it can change more than the one thing.`,
+  can_leave_out: [
+    { name: "csrf (body)", in: "body" },
+    { name: "id", in: "query" },
+    ...(asked.another_site ? [] : [{ name: "csrf (cookie)", in: "cookie" }]),
+  ],
+});
+
+test("one thing of the write is left out, and the window says before what that can do", async () => {
+  const it = await dialog(() => ({ ...changed, went: "It went without csrf (body)." }), without);
+  const field = (label) => it.page.all("label").find((node) => node.children[0].textContent === label);
+  const also = it.page.all("details")[0];
+  assert.deepEqual(it.choices(it.leave), ["Nothing", "csrf (body)", "id", "csrf (cookie)"]);
+  assert.deepEqual(it.leave.all("optgroup").map((group) => group.label), ["Body", "Query", "Cookies"]);
+  assert.equal(field("Leave out").hidden, false);
+  assert.equal(it.says().textContent, "At most 5 requests.");
+
+  // One or the other.
+  const [box] = it.page.all("input");
+  box.checked = true;
+  box.listeners.change();
+  assert.equal(field("Leave out").hidden, true);
+  box.checked = false;
+  box.listeners.change();
+  it.leave.value = "csrf (body)";
+  await it.leave.listeners.change();
+  assert.equal(also.hidden, true);
+  assert.equal(it.asked.at(-1)[1].leave_out, "csrf (body)");
+  assert.equal(it.says().textContent, "At most 5 requests. Without csrf (body) it can change more than the one thing.");
+  assert.equal(it.warning(), " This can change data.");
+
+  // It stays with another account, and goes where that one cannot leave it out.
+  it.as.value = "signed-out";
+  await it.as.listeners.change();
+  assert.equal(it.leave.value, "csrf (body)");
+  assert.match(it.says().textContent, /Without csrf \(body\)/);
+  it.leave.value = "csrf (cookie)";
+  it.as.value = "another-site";
+  await it.as.listeners.change();
+  assert.deepEqual([it.leave.value, it.says().textContent], ["", "At most 5 requests."]);
+
+  it.as.value = "as:user B";
+  await it.as.listeners.change();
+  it.leave.value = "csrf (body)";
+  await it.leave.listeners.change();
+  await it.submit();
+  const sends = it.asked.map(([, asked]) => asked).filter((asked) => !asked.preview);
+  assert.equal(sends.length, 1);
+  assert.deepEqual([sends[0].leave_out, sends[0].also], ["csrf (body)", undefined]);
+  assert.equal(it.says().textContent, "Changed. It went without csrf (body).");
+  it.button("Add finding…").listeners.click();
+  const [, found] = it.found[0];
+  assert.equal(found.title, "PATCH http://shop.example.com/orders/7 takes effect without csrf (body) as user B");
+  assert.equal(found.severity, "high");
+  assert.match(found.note, /\nIt went without csrf \(body\)\.\nWrite: #13/);
+  // How bad it is that nobody asks for a field the person says.
+  assert.equal(finding(changed, "PATCH http://shop.example.com/orders/7", "", "price").severity, undefined);
+});
+
+test("nothing goes out while the server cannot say without what", async () => {
+  const it = await dialog(() => changed, (asked) => (asked.leave_out
+    ? { ok: false, status: 400, text: async () => "Without sid nothing signs it in. Send it signed out." }
+    : without(asked)));
+  it.leave.value = "id";
+  await it.leave.listeners.change();
+  assert.equal(it.says().textContent, "Without sid nothing signs it in. Send it signed out.");
+  assert.equal(it.button("Send").disabled, true);
+  it.leave.value = "";
+  await it.leave.listeners.change();
+  assert.equal(it.button("Send").disabled, false);
+  const none = await dialog(() => changed);
+  assert.equal(none.page.all("label").find((node) => node.children[0].textContent === "Leave out").hidden, true);
+});
+
+test("as another site the same goes once more without what was not tried", async () => {
+  const told = { ...changed, verdict: "sent", why: 'The write answers 200. "csrf" went out with its value and was not tried without it.', went: "" };
+  let names = ["csrf (body)", "id"];
+  const it = await dialog((asked) => (asked.leave_out ? { ...changed, verdict: "sent", why: "The write answers 200.", went: "It went without csrf (body)." }
+    : { ...told, not_tried_without: names }), without);
+  it.as.value = "another-site";
+  await it.as.listeners.change();
+  await it.submit();
+  const buttons = () => it.page.all("button").map((button) => button.textContent).filter((label) => !/^(Look|Write)/.test(label));
+  assert.deepEqual(buttons(), ["Send again", "Close", "Leave out…", "Add finding…"]);
+  // Of several the person chooses.
+  await it.button("Leave out…").listeners.click();
+  assert.deepEqual([it.leave.value, Node.focused, it.leave.disabled], ["", it.leave, false]);
+  names = ["csrf (body)"];
+  await it.submit();
+  await it.button("Leave out…").listeners.click();
+  // Nothing went, and Send is next.
+  assert.equal(it.asked.at(-1)[1].preview, true);
+  assert.equal(it.leave.value, "csrf (body)");
+  // The first write has set what this one would.
+  assert.equal(it.says().textContent, "At most 5 requests. Without csrf (body) it can change more than the one thing. Its values stand there now: type others in the tab first.");
+  assert.deepEqual([Node.focused, it.button("Send").disabled], [it.button("Send"), false]);
+  assert.deepEqual(buttons(), ["Cancel", "Send"]);
+  await it.submit();
+  const { leave_out, another_site, preview } = it.asked.at(-1)[1];
+  assert.deepEqual([leave_out, another_site, preview], ["csrf (body)", true, undefined]);
+  assert.equal(it.says().textContent, "The write answers 200. It went without csrf (body).");
+  it.button("Add finding…").listeners.click();
+  assert.equal(it.found[0][1].title, "Any site can make this change");
 });
 
 test("after its end the same check starts again in the same window", async () => {

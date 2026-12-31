@@ -25,7 +25,7 @@ export SNIPER_API_ADDR=http://127.0.0.1:23001
 
 CLI 不会回退到自动发现。若该地址上没有运行 Sniper，命令会返回 `API_UNAVAILABLE` 并以退出码 `6` 失败。
 
-退出码含义：`0` 成功，`1` CLI 错误，`2` 输入错误，`5` API 返回 4xx（如未知记录 ID），`6` API 不可达或返回 5xx。Agent 最常遇到的 `2` 是 `CONFIRMATION_REQUIRED`，表示执行写操作时既没传 `--dry-run` 也没传 `--yes`。
+退出码含义：`0` 成功，`1` CLI 错误（如 HTTP 历史中不存在的编号），`2` 输入错误，`5` API 返回 4xx（如未知 UUID），`6` API 不可达或返回 5xx。Agent 最常遇到的 `2` 是 `CONFIRMATION_REQUIRED`，表示执行写操作时既没传 `--dry-run` 也没传 `--yes`。
 
 当 `session list` 等子命令收到 HTTP 错误时，会返回 `HTTP_STATUS_ERROR`，并在 `error.details.status` 中附上状态码。Sniper 拒绝读操作时，`error.message` 末尾会写明原因。读操作仅在 5xx 时标为 `retryable`。`session create`、`rename`、`switch` 和 `delete` 同样会给出原因，但永远不是 `retryable`，并返回 `outcome: "unknown"`。状态码无法说明变更是否已生效，再次写入前请先运行 `session list` 核对。
 
@@ -92,7 +92,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 ## 限制
 
-- 大多数命令需要运行中的 `sniper-desktop` 或无界面 `sniper`。`skills install`、`manifest`、`schema` 和 `examples` 例外。
+- 大多数命令需要运行中的 `sniper-desktop` 或无界面 `sniper`（macOS 上为 `sniper-server`）。`skills install`、`manifest`、`schema` 和 `examples` 例外。
 - Sniper 会锁定其数据目录，在同一 `SNIPER_DATA_DIR` 上启动第二个实例会失败。请为 Agent 驱动的实例分配独立的数据目录。
 - 本页所列路径为 macOS 路径。Windows 同样提供这三个可执行文件，见 [packaging/windows/README.md](../../../packaging/windows/README.md)。
 - 本地 API 对本机客户端不做认证，因此 UI 默认监听回环地址。绑定非回环 `SNIPER_UI_ADDR` 时会对其他主机启用认证（见 [架构设计](../architecture.md)）。请让 Agent 连接回环地址上的实例。

@@ -803,3 +803,840 @@ async fn each_page_has_the_result_that_it_must_have() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+// ── A value of the query that is a list ──
+
+/// The rows of a list of files, each with what a list in the query asks for.
+struct Files {
+    /// The numbers of the rows that are there.
+    rows: Vec<usize>,
+    /// The names in the list.
+    asked: Vec<String>,
+}
+
+impl Files {
+    fn of(look: &Look, name: &str) -> Self {
+        let sent = look.sent().into_iter().filter(|it| it.0 == name);
+        let asked = sent.flat_map(|it| it.1.split(',').map(str::to_string).collect::<Vec<_>>());
+        Self {
+            rows: (1..=3).collect(),
+            asked: asked.collect(),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.asked.iter().any(|it| it == name)
+    }
+
+    /// Whether a name is asked for that the app does not know.
+    fn is_odd(&self, known: &[&str]) -> bool {
+        self.asked.iter().any(|it| !known.contains(&&**it))
+    }
+
+    /// The answer, where `row` puts more in each row.
+    fn answer(&self, row: impl FnMut(usize, &mut Value)) -> Value {
+        let mut row = row;
+        let rows = self.rows.iter().map(|at| {
+            let mut file =
+                json!({ "id": at, "name": letters(*at), "size": at * 100, "owner": 40 + at });
+            if self.has("tags") {
+                file["tags"] = json!([letters(at + 50)]);
+            }
+            if self.has("uploader") {
+                file["uploader"] =
+                    json!({ "id": 40 + at, "email": format!("{}@example.com", letters(*at)) });
+            }
+            row(*at, &mut file);
+            file
+        });
+        json!({ "data": rows.collect::<Vec<_>>(), "total": self.rows.len() })
+    }
+}
+
+/// All that the app knows of a user.
+fn user(at: usize) -> Value {
+    json!({
+        "id": 40 + at, "email": "ada@example.com", "password_hash": "scrypt$1", "phone": "1",
+        "totp_secret": "A", "role": "admin",
+    })
+}
+
+fn of(answer: Value) -> Reply {
+    answer.to_string().into()
+}
+
+fn owned(at: usize, row: &mut Value) {
+    row["owner"] = user(at);
+}
+
+/// Files of the kinds that are asked for, and what `mark` makes of each kind.
+fn by_kind(files: &Files, mark: impl Fn(usize, bool) -> Value) -> Value {
+    let all = [
+        json!({ "id": 1, "title": "Beach", "kind": "image", "bytes": 100 }),
+        json!({ "id": 2, "title": "Launch", "kind": "video", "bytes": 900 }),
+        json!({ "id": 3, "title": "Talk", "kind": "audio", "bytes": 300, "artist": "Ada" }),
+        json!({ "id": 4, "title": "Contract", "kind": "document", "bytes": 50, "pages": 12 }),
+    ];
+    let kind = |it: &Value| it["kind"].as_str().unwrap().to_string();
+    let marks = all
+        .iter()
+        .map(|it| (kind(it), mark(1, files.has(&kind(it)))));
+    let marks: serde_json::Map<_, _> = marks.collect();
+    let rows: Vec<_> = all.iter().filter(|it| files.has(&kind(it))).collect();
+    json!({ "items": rows, "facets": marks })
+}
+
+const FILES: [&str; 3] = ["tags", "uploader", "owner"];
+/// Those that it takes, and those of its rows that lead to nothing.
+const PLAIN: [&str; 6] = ["tags", "uploader", "owner", "id", "name", "size"];
+const EXPAND: &str = "/files?expand=tags,uploader";
+const OWNER: &str = "expand also takes owner: password_hash, totp_secret and 4 more fields";
+const NO_LIST: &str = "";
+
+/// What must be told of a list, or nothing.
+struct ListModel {
+    what: &'static str,
+    path: &'static str,
+    told: &'static str,
+    /// The most requests that have more in the list than the captured one.
+    most: usize,
+    answers: Answers,
+}
+
+const fn list(
+    what: &'static str,
+    path: &'static str,
+    told: &'static str,
+    most: usize,
+    answers: Answers,
+) -> ListModel {
+    ListModel {
+        what,
+        path,
+        told,
+        most,
+        answers,
+    }
+}
+
+const LISTS: &[ListModel] = &[
+    // ── What takes another field ──
+    list("it refuses the others", EXPAND, OWNER, 12, |it| {
+        let files = Files::of(it, "expand");
+        if files.is_odd(&FILES) {
+            return with_status(400, "{\"error\":\"Nothing to expand\"}");
+        }
+        of(files.answer(|at, row| {
+            if files.has("owner") {
+                owned(at, row);
+            }
+        }))
+    }),
+    list(
+        "it takes no notice of the others",
+        EXPAND,
+        OWNER,
+        14,
+        |it| {
+            let files = Files::of(it, "expand");
+            of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
+        },
+    ),
+    list(
+        "the comma is escaped",
+        "/files?expand=tags%2Cuploader&page=1",
+        OWNER,
+        14,
+        |it| {
+            let files = Files::of(it, "expand");
+            of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
+        },
+    ),
+    // As Stripe has it.
+    list(
+        "each has the name of the list",
+        "/files?expand[]=tags&expand[]=uploader&page=1",
+        "expand[] also takes owner: password_hash, totp_secret and 4 more fields",
+        12,
+        |it| {
+            let files = Files::of(it, "expand[]");
+            if files.is_odd(&FILES) {
+                return with_status(400, "{\"error\":\"Nothing to expand\"}");
+            }
+            of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
+        },
+    ),
+    // What is asked for stands beside the rows, and each has what the others lack.
+    list(
+        "JSON:API",
+        "/files?include=tags,uploader",
+        "include also takes owner: password_hash, totp_secret and 1 more field",
+        22,
+        |it| {
+            let files = Files::of(it, "include");
+            let rows = files.rows.iter().map(|at| {
+                let owner = json!({ "data": { "type": "people", "id": 40 + at } });
+                let to = json!({ "owner": owner, "uploader": owner, "tags": { "data": [] } });
+                json!({ "type": "files", "id": at, "attributes": { "name": letters(*at) }, "relationships": to })
+            });
+            let mut beside =
+                vec![json!({ "type": "tags", "id": 9, "attributes": { "name": "red" } })];
+            if files.has("owner") {
+                let its = json!({ "email": "a", "password_hash": "b", "totp_secret": "c" });
+                for at in &files.rows {
+                    let its = json!({ "type": "people", "id": 40 + at, "attributes": its });
+                    beside.push(its);
+                }
+            }
+            of(json!({ "data": rows.collect::<Vec<_>>(), "included": beside }))
+        },
+    ),
+    list(
+        "one thing and no list",
+        "/files/7?expand=tags,uploader",
+        OWNER,
+        14,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut one = files.answer(|_, _| {})["data"][0].take();
+            if files.has("owner") {
+                owned(1, &mut one);
+            }
+            of(one)
+        },
+    ),
+    list("some rows have no owner", EXPAND, OWNER, 14, |it| {
+        let files = Files::of(it, "expand");
+        of(files.answer(|at, row| match (at, files.has("owner")) {
+            (2, _) => row["owner"] = Value::Null,
+            (_, true) => owned(at, row),
+            _ => {}
+        }))
+    }),
+    list(
+        "a count that changes in each row",
+        EXPAND,
+        OWNER,
+        14,
+        |it| {
+            let files = Files::of(it, "expand");
+            let count = it.asked.at;
+            of(files.answer(|at, row| {
+                row["views"] = (count * 3 + at).into();
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
+        },
+    ),
+    list(
+        "a field that is there now and then",
+        EXPAND,
+        OWNER,
+        50,
+        |it| {
+            let files = Files::of(it, "expand");
+            let is_there = it.any.gen_bool(0.4);
+            of(files.answer(|at, row| {
+                if is_there {
+                    row["note"] = json!({ "text": "Paid" });
+                }
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
+        },
+    ),
+    list(
+        "a cache that goes by the address",
+        EXPAND,
+        OWNER,
+        14,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut reply = of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }));
+            // It has the captured address since its first answer to it.
+            let says = match it.own() == EXPAND && it.asked.at > 1 {
+                true => "HIT",
+                false => "MISS",
+            };
+            reply.headers.insert("x-cache", says.parse().unwrap());
+            reply
+        },
+    ),
+    list(
+        "JSON:API, and all rows have one owner",
+        "/files?include=tags,uploader",
+        "include also takes owner: password_hash, totp_secret and 3 more fields",
+        22,
+        |it| {
+            let files = Files::of(it, "include");
+            let rows = files.rows.iter().map(|at| {
+                let owner = json!({ "data": { "type": "people", "id": "41" } });
+                let to = json!({ "owner": owner, "tags": { "data": [] } });
+                json!({ "type": "files", "id": letters(*at), "relationships": to })
+            });
+            let mut answer = json!({ "data": rows.collect::<Vec<_>>() });
+            if files.has("owner") {
+                let its = json!({ "password_hash": "b", "totp_secret": "c" });
+                let one = json!({ "type": "people", "id": "41", "attributes": its });
+                answer["included"] = json!([one]);
+            }
+            of(answer)
+        },
+    ),
+    // As Rails apps have it.
+    list(
+        "the owners stand in a list of their own",
+        EXPAND,
+        "expand also takes owner: password_hash, totp_secret and 4 more fields",
+        22,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut answer = files.answer(|_, _| {});
+            if files.has("owner") {
+                let owners: Vec<_> = files.rows.iter().map(|at| user(*at)).collect();
+                answer["users"] = owners.into();
+            }
+            of(answer)
+        },
+    ),
+    // It answers what was asked for before, and no address of these was.
+    list(
+        "a cache that goes by the address, and it refuses the others",
+        EXPAND,
+        OWNER,
+        12,
+        |it| {
+            let files = Files::of(it, "expand");
+            if files.is_odd(&FILES) {
+                return with_status(400, "{\"error\":\"Nothing to expand\"}");
+            }
+            let mut reply = of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }));
+            let is_kept = it.own().ends_with(",owner") && it.asked.at > 8;
+            let says = if is_kept { "HIT" } else { "MISS" };
+            reply.headers.insert("x-cache", says.parse().unwrap());
+            reply
+        },
+    ),
+    // ── What does not ──
+    list("it takes no notice of any", EXPAND, NO_LIST, 2, |it| {
+        of(Files::of(it, "expand").answer(|_, _| {}))
+    }),
+    list(
+        "it refuses each",
+        EXPAND,
+        NO_LIST,
+        9,
+        |it| match Files::of(it, "expand").asked.len() {
+            2 => of(Files::of(it, "expand").answer(|_, _| {})),
+            _ => with_status(
+                400,
+                "{\"error\":{\"code\":\"bad_expand\",\"field\":\"expand\"}}",
+            ),
+        },
+    ),
+    list("it says what it was asked for", EXPAND, NO_LIST, 2, |it| {
+        let files = Files::of(it, "expand");
+        let mut answer = files.answer(|_, _| {});
+        answer["query"] = json!({ "expand": files.asked, "url": it.own() });
+        of(answer)
+    }),
+    list(
+        "what it was asked for are fields",
+        EXPAND,
+        NO_LIST,
+        2,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut answer = files.answer(|_, _| {});
+            for name in &files.asked {
+                answer["expanded"][name] = json!({ "found": FILES.contains(&&**name) });
+                answer["meta"][format!("with_{name}")] = true.into();
+                let upper = name[..1].to_uppercase() + &name[1..];
+                answer["options"][format!("with{upper}")] = json!({ "on": true });
+            }
+            of(answer)
+        },
+    ),
+    list(
+        "an error beside the rows for each",
+        EXPAND,
+        NO_LIST,
+        2,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut answer = files.answer(|_, _| {});
+            let wrong = files.asked.iter().skip(2);
+            let wrong = wrong.map(|it| match &**it {
+                "owner" | "size" => json!({ "code": "not_expandable", "field": it }),
+                _ => json!({ "code": "unknown" }),
+            });
+            let wrong: Vec<_> = wrong.collect();
+            if !wrong.is_empty() {
+                answer["errors"] = wrong.into();
+            }
+            of(answer)
+        },
+    ),
+    list(
+        "an error for what it knows alone",
+        EXPAND,
+        NO_LIST,
+        9,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut answer = files.answer(|_, _| {});
+            if files.has("owner") {
+                answer["errors"] = json!([{ "message": "Not allowed", "field": "owner" }]);
+            }
+            of(answer)
+        },
+    ),
+    list("fields that come by chance", EXPAND, NO_LIST, 60, |it| {
+        let files = Files::of(it, "expand");
+        let mut some = || it.any.gen_bool(0.5);
+        let (note, by, sale) = (some(), some(), some());
+        let mut answer = files.answer(|_, row| {
+            if note {
+                row["note"] = json!({ "text": "Paid" });
+            }
+            if by {
+                row["approved_by"] = json!({ "id": 3, "at": 7 });
+            }
+        });
+        if sale {
+            answer["ad"] = json!({ "title": "Sale", "link": "/sale" });
+        }
+        of(answer)
+    }),
+    list(
+        "fields that come by chance, and it refuses each",
+        EXPAND,
+        NO_LIST,
+        60,
+        |it| {
+            let files = Files::of(it, "expand");
+            if files.is_odd(&["tags", "uploader", "owner", "id", "name", "size"]) {
+                return with_status(400, "{\"error\":\"Nothing to expand\"}");
+            }
+            let mut some = || it.any.gen_bool(0.5);
+            let (note, by) = (some(), some());
+            of(files.answer(|_, row| {
+                if note {
+                    row["note"] = json!({ "text": "Paid" });
+                }
+                if by {
+                    row["approved_by"] = json!({ "id": 3, "at": 7 });
+                }
+            }))
+        },
+    ),
+    // The newer one shows the user of each file.
+    list("two servers in turn", EXPAND, NO_LIST, 30, |it| {
+        let is_new = it.asked.at % 2 == 0;
+        of(Files::of(it, "expand").answer(|at, row| {
+            if is_new {
+                owned(at, row);
+            }
+        }))
+    }),
+    list("two servers by chance", EXPAND, NO_LIST, 30, |it| {
+        let is_new = it.any.gen_bool(0.5);
+        let known = ["tags", "uploader", "owner", "id", "name", "size"];
+        if Files::of(it, "expand").is_odd(&known) {
+            return with_status(400, "{}");
+        }
+        of(Files::of(it, "expand").answer(|_, row| {
+            if is_new {
+                row["place"] = json!({ "city": "Seoul" });
+            }
+        }))
+    }),
+    list("a cache that ignores the query", EXPAND, NO_LIST, 1, |it| {
+        let mut files = Files::of(it, "expand");
+        files.asked.truncate(2);
+        let mut reply = of(files.answer(|_, _| {}));
+        let says = if it.asked.at == 1 { "MISS" } else { "HIT" };
+        reply.headers.insert("x-cache", says.parse().unwrap());
+        reply
+    }),
+    // Each more in the list leaves fewer rows, or none and what one can search for.
+    list(
+        "all of the tags",
+        "/files?with=tags,uploader",
+        NO_LIST,
+        9,
+        |it| {
+            let mut files = Files::of(it, "with");
+            let more = files.asked.len() - 2;
+            files.rows.truncate(3usize.saturating_sub(more));
+            let mut answer = files.answer(|_, _| {});
+            if files.rows.is_empty() {
+                answer["hint"] = json!({ "text": "Nothing found", "try": "uploader" });
+            }
+            of(answer)
+        },
+    ),
+    // More in the list gives more rows, and one of these has a field that no other has.
+    list(
+        "any of the kinds",
+        "/files?kind=tags,uploader",
+        NO_LIST,
+        30,
+        |it| {
+            let mut files = Files::of(it, "kind");
+            if files.has("owner") {
+                files.rows.push(4);
+            }
+            of(files.answer(|at, row| {
+                if at == 4 {
+                    row["deleted"] = json!({ "at": "2026-01-02", "by": 7 });
+                }
+            }))
+        },
+    ),
+    // The page has how many there are of each kind, so their names are fields of it.
+    list(
+        "any of the kinds, with how many there are of each",
+        "/files?kind=image,video",
+        NO_LIST,
+        40,
+        |it| of(by_kind(&Files::of(it, "kind"), |count, _| count.into())),
+    ),
+    list(
+        "any of the kinds, and it marks those that it was asked for",
+        "/files?kind=image,video",
+        NO_LIST,
+        40,
+        |it| {
+            of(by_kind(
+                &Files::of(it, "kind"),
+                |count, is_asked| match is_asked {
+                    true => json!({ "count": count, "since": "2026-01-02" }),
+                    false => json!({ "count": count }),
+                },
+            ))
+        },
+    ),
+    // One more person is found, whose record has what no other has.
+    list(
+        "fields to search in, and each row under its ID",
+        "/people?search_in=name,email&q=ann",
+        NO_LIST,
+        40,
+        |it| {
+            let files = Files::of(it, "search_in");
+            let mut people = json!({
+                "101": { "id": 101, "name": "Ann", "email": "ann@example.com", "city": "Seoul" },
+                "102": { "id": 102, "name": "Joanna", "email": "jo@example.com", "city": "Busan" },
+            });
+            if files.has("city") {
+                let left = json!({ "at": "2026-01-02", "why": "moved" });
+                people["103"] = json!({
+                    "id": 103, "name": "Max", "email": "max@example.com", "city": "Annapolis",
+                    "left": left,
+                });
+            }
+            of(json!({ "people": people }))
+        },
+    ),
+    list(
+        "the same, and the new one has more in the field that is searched",
+        "/people?search_in=name,email&q=ann",
+        NO_LIST,
+        40,
+        |it| {
+            let files = Files::of(it, "search_in");
+            let mut people = json!({
+                "101": { "id": 101, "name": "Ann", "email": "ann@example.com", "home": null },
+                "102": { "id": 102, "name": "Joanna", "email": "jo@example.com", "home": null },
+            });
+            if files.has("home") {
+                let home = json!({ "street": "Annweg 1", "city": "Bern" });
+                people["103"] = json!({
+                    "id": 103, "name": "Max", "email": "max@example.com", "home": home,
+                });
+            }
+            of(json!({ "people": people }))
+        },
+    ),
+    // The first three by another order are other ones.
+    list("an order", "/files?sort=name,uploader", NO_LIST, 40, |it| {
+        let mut files = Files::of(it, "sort");
+        if files.has("size") || files.has("owner") {
+            files.rows = vec![2, 3, 9];
+        }
+        of(files.answer(|at, row| {
+            if at == 9 {
+                row["paid"] = json!({ "at": "2026-01-02", "by": 7 });
+            }
+        }))
+    }),
+    list(
+        "fields to leave out",
+        "/files?without=name,size",
+        NO_LIST,
+        9,
+        |it| {
+            let files = Files::of(it, "without");
+            of(files.answer(|_, row| {
+                let row = row.as_object_mut().unwrap();
+                row.retain(|name, _| !files.asked.contains(name) || name == "name");
+            }))
+        },
+    ),
+    // A new row came while the names went out.
+    list("a row that comes in between", EXPAND, NO_LIST, 30, |it| {
+        let mut files = Files::of(it, "expand");
+        if it.asked.at > 3 + it.run % 6 {
+            files.rows.push(4);
+        }
+        if files.is_odd(&["tags", "uploader", "owner", "id", "name", "size"]) {
+            return with_status(400, "{}");
+        }
+        of(files.answer(|at, row| {
+            if at == 4 {
+                row["paid"] = json!({ "at": "2026-01-02", "by": 7 });
+            }
+        }))
+    }),
+    // The app has an answer for each address and keeps it for a minute.
+    list(
+        "the plain address has an older page",
+        EXPAND,
+        NO_LIST,
+        40,
+        |it| {
+            let files = Files::of(it, "expand");
+            if files.is_odd(&PLAIN) {
+                return with_status(400, "{\"error\":\"Nothing to expand\"}");
+            }
+            let is_old = it.own() == EXPAND;
+            of(files.answer(|at, row| {
+                if !is_old {
+                    row["preview"] = json!({ "url": letters(at), "width": 64 });
+                }
+            }))
+        },
+    ),
+    list(
+        "two versions of the app by the address",
+        EXPAND,
+        NO_LIST,
+        70,
+        |it| {
+            let files = Files::of(it, "expand");
+            if files.is_odd(&PLAIN) {
+                return with_status(400, "{\"error\":\"Nothing to expand\"}");
+            }
+            let hash = it.own().bytes().map(usize::from).sum::<usize>() + it.run;
+            of(files.answer(|at, row| {
+                if hash % 2 == 1 {
+                    row["checksum"] = json!({ "md5": letters(at) });
+                }
+            }))
+        },
+    ),
+    // It knows its fields, and says which of them have nothing to expand.
+    list("a note for what it knows", EXPAND, NO_LIST, 60, |it| {
+        let files = Files::of(it, "expand");
+        let mut answer = files.answer(|_, _| {});
+        let known = files.asked.iter().filter(|it| PLAIN[2..].contains(&&***it));
+        let known = known.map(|it| json!({ "param": "expand", "value": it, "reason": "plain" }));
+        let known: Vec<_> = known.collect();
+        if !known.is_empty() {
+            answer["warnings"] = known.into();
+        }
+        of(answer)
+    }),
+    // The number in it is by chance the ID of the one row.
+    list(
+        "a note with the number of what it knows",
+        EXPAND,
+        NO_LIST,
+        60,
+        |it| {
+            let mut files = Files::of(it, "expand");
+            files.rows.truncate(1);
+            let mut answer = files.answer(|_, _| {});
+            if files.asked.iter().any(|it| PLAIN[2..].contains(&&**it)) {
+                answer["warnings"] = json!([{ "at": 1, "reason": "plain" }]);
+            }
+            of(answer)
+        },
+    ),
+    list(
+        "a note for what it knows, by its name",
+        EXPAND,
+        NO_LIST,
+        60,
+        |it| {
+            let files = Files::of(it, "expand");
+            let mut answer = files.answer(|_, _| {});
+            for name in files.asked.iter().filter(|it| PLAIN[2..].contains(&&***it)) {
+                answer["notes"][name] = json!({ "reason": "plain" });
+            }
+            of(answer)
+        },
+    ),
+    list(
+        "what it was asked for in the way that it writes its keys",
+        "/files?include=tags,uploader",
+        NO_LIST,
+        60,
+        |it| {
+            let files = Files::of(it, "include");
+            let mut answer = files.answer(|_, row| {
+                row["createdAt"] = "2026-01-02".into();
+            });
+            for name in &files.asked {
+                let snake = |it: &regex::Captures| format!("_{}", it[0].to_lowercase());
+                let name = Regex::new("[A-Z]").unwrap().replace_all(name, snake);
+                answer["meta"]["included"][&*name] = true.into();
+            }
+            of(answer)
+        },
+    ),
+    // No request of it can have an address of its own.
+    list(
+        "it refuses each parameter that it does not know",
+        EXPAND,
+        NO_LIST,
+        0,
+        |it| {
+            if it.sent().iter().any(|(name, _)| name != "expand") {
+                return with_status(400, "{\"error\":\"Unknown parameter\"}");
+            }
+            let files = Files::of(it, "expand");
+            of(files.answer(|at, row| {
+                if files.has("owner") {
+                    owned(at, row);
+                }
+            }))
+        },
+    ),
+    // ── What is no list of fields ──
+    list("words of a search", "/files?q=red,blue", NO_LIST, 0, |it| {
+        let mut files = Files::of(it, "q");
+        files.asked.clear();
+        of(files.answer(|_, _| {}))
+    }),
+    list("numbers", "/files?near=1.25,4.5", NO_LIST, 0, |it| {
+        of(Files::of(it, "near").answer(|_, _| {}))
+    }),
+    list("one name", "/files?expand=uploader", NO_LIST, 0, |it| {
+        of(Files::of(it, "expand").answer(|_, _| {}))
+    }),
+    list("a page and no JSON", EXPAND, NO_LIST, 0, |it| {
+        shop(it, "").into()
+    }),
+    list(
+        "the names in a password",
+        "/files?passwords=tags,uploader",
+        NO_LIST,
+        0,
+        |it| of(Files::of(it, "passwords").answer(|_, _| {})),
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_takes_what_its_answers_show_that_it_takes() {
+    let app = Arc::new(serve(|_| page(SHOES)).await);
+    let row = app.walk("/files", &[]).await;
+    let row = app.session.store.get(row).await.unwrap();
+    let mut runs = Vec::new();
+    for model in LISTS {
+        // Its captured request got the page as it is.
+        let uri: Uri = model.path.parse().unwrap();
+        let (headers, any) = (HeaderMap::new(), StdRng::seed_from_u64(7));
+        let asked = Asked {
+            uri: &uri,
+            headers: &headers,
+            at: 1,
+        };
+        let reply = (model.answers)(&mut Look {
+            asked,
+            part: Part::Query,
+            names: &[],
+            any,
+            run: 0,
+        });
+        let mut record = row.clone();
+        (record.id, record.path) = (Uuid::new_v4(), model.path.to_string());
+        let body = reply.body.as_bytes();
+        let answer = MessageRecord::from_headers_and_body(&reply.headers, body, usize::MAX);
+        (record.status, record.response) = (Some(reply.status), Some(answer));
+        let id = record.id;
+        app.session.store.insert(record).await;
+        for run in 0..RUNS {
+            let app = Arc::clone(&app);
+            runs.push((model, run, tokio::spawn(run_a_list(app, id, model, run))));
+        }
+    }
+    let mut wrong = Vec::new();
+    for (model, run, ran) in runs {
+        let (told, says, in_the_list) = ran.await.unwrap();
+        let expected = Vec::from_iter(Some(model.told).filter(|it| !it.is_empty()));
+        if run == 0 {
+            eprintln!("{}: {in_the_list} requests: {says} {told:?}", model.what);
+        }
+        if told != expected || in_the_list > model.most {
+            wrong.push(format!(
+                "{}, run {run}: {in_the_list} requests: {says} {told:?}",
+                model.what
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+}
+
+/// What is told of a list, what a run says, and how many requests had more in the list.
+async fn run_a_list(
+    app: Arc<App>,
+    id: Uuid,
+    model: &'static ListModel,
+    run: usize,
+) -> (Vec<String>, String, usize) {
+    let more = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&more);
+    let page = move |asked: Asked| {
+        let own = asked.uri.to_string();
+        // Names of the query go behind the captured ones, and not into them.
+        if !own.starts_with(model.path) || own[model.path.len()..].starts_with([',', '%']) {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        let any = StdRng::seed_from_u64((run * 10_000 + asked.at) as u64);
+        (model.answers)(&mut Look {
+            asked,
+            part: Part::Query,
+            names: &[],
+            any,
+            run,
+        })
+    };
+    let ran = run_without_a_server(&app, id, Part::Query, page).await;
+    let told = ran.values.into_iter().filter(|it| it.came != Came::Unclear);
+    let told = told.map(|it| it.says).collect();
+    (told, ran.says, more.load(Ordering::SeqCst))
+}

@@ -14,6 +14,8 @@ Sniper 是一个拦截代理。本指南说明如何查看客户端经由它发�
 
 Sniper 会锁定其数据目录，若在同一目录启动第二个实例，进程会退出并报错 `another Sniper runtime is already using data dir ...`。请使用独立的数据目录和端口启动临时实例来演练以下步骤，不要动你正在使用的会话。下面的临时实例 UI 位于 `http://127.0.0.1:18901`。
 
+以下命令使用 release 构建：请先在源码检出目录中运行 `cargo build --release --bins`。使用已安装的版本时，把 `./target/release/sniper-cli` 换成 `sniper-cli`；`./target/release/sniper` 在 macOS 上换成 `sniper-server`，在其他系统上换成 `sniper`。
+
 ```bash
 SNIPER_DATA_DIR=/tmp/sniper-doc-http \
 SNIPER_UI_ADDR=127.0.0.1:18901 \
@@ -27,7 +29,7 @@ until curl -s -o /dev/null -m 1 http://127.0.0.1:18901/api/runtime; do sleep 0.2
 
 ```bash
 cat > /tmp/sniper-doc-http-upstream.py <<'PY'
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 
 class Upstream(BaseHTTPRequestHandler):
@@ -47,7 +49,7 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-HTTPServer(("127.0.0.1", 18911), Upstream).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", 18911), Upstream).serve_forever()
 PY
 python3 /tmp/sniper-doc-http-upstream.py &
 ```
@@ -177,6 +179,7 @@ console.log(String(await page.snapshot()));
 - 代理监听在非回环地址时，禁止开启 DevTools 端口，因为此类代理可能把外部请求转发到本地端口。该检查仅在打开浏览器时执行，因此在将代理改绑到非回环地址前，请先退出所有开了 DevTools 端口的浏览器。
 - 启动失败或立即退出的浏览器会在 `warnings`（UI 中以提示条显示）里附带末尾输出。持久化配置文件会在 `sniper-launch.log` 中保留完整输出。
 - 新浏览器还会自行与厂商通信（检查更新和自身的登录状态），多数发生在新配置文件首次启动时。Sniper 启动浏览器时已关闭其中大部分，剩下的由 HTTP 列表隐藏；要查看，请在 **Filter** 下取消勾选 **Hide browser requests**。这类请求的请求头会表明它不是由页面发起的。明文 HTTP 下浏览器不带这些请求头，因此仍会显示少数几条。发往 Scope 所列主机的请求始终显示，Electron 应用的这类请求也一样。
+- 如果只想看应用自己做了什么，不看 Sniper 尝试的请求，请在同一处取消勾选 **Show requests sent by checks**。列表就不再显示各项检查、Fuzzer 和 Active Scan 发送的请求。
 
 ## 将流量转发到上游代理
 
@@ -218,7 +221,7 @@ sniper-cli capture connect-elsewhere get
 #1 GET    http://127.0.0.1:18911/api/orders?status=open -> 200 (8 ms)
 ```
 
-`capture http list` 还支持 `--host`、`--method`、`--status`、`--status-range`、`--mime`、`--since`、`--hide-browser-requests`、`--query`，以及返回分页信息的 `--page`。`--query` 只匹配请求元数据：方法、主机、路径、状态码和 MIME 类型。要在请求/响应头或正文中查找内容，请使用搜索命令：
+`capture http list` 还支持 `--host`、`--method`、`--status`、`--status-range`、`--mime`、`--since`、`--hide-browser-requests`、`--hide-sent-by-checks`、`--query`，以及返回分页信息的 `--page`。`--query` 只匹配请求元数据：方法、主机、路径、状态码和 MIME 类型。要在请求/响应头或正文中查找内容，请使用搜索命令：
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -262,6 +265,8 @@ HAR 文件中的 WebSocket 消息不会导入。只有 Java 才认识的时区�
 也可以用 HTTP 中该行的编号代替 ID，下文的命令同样适用。
 
 返回对象包含 `method`、`scheme`、`host`、`path`、`status`、`duration_ms`，以及 `request` 和 `response` 对象，各自含 `headers`、`body_preview`、`body_size`、`body_encoding`、`content_type` 和 `preview_truncated`。
+
+在 UI 中，右侧边缘的 **Inspector** 列出查询参数、表单和 Cookie 中的值，以及请求头和响应头。如果某个值是 JSON 或纯文本的 Base64 编码（JWT 也算），它的下方会显示其中的内容。只是可能为 Base64 的值，下方没有这段文字。
 
 包含多个成员的 gzip 正文会整体解压。响应损坏或提前结束时，会解压到能解压的位置，并附上备注。文本超过 16 MiB 时，响应保留原始编码字节；如果响应尚未结束或被截断，则显示文本的开头部分。损坏的请求保留原始编码字节。`body_size` 始终是线上传输大小；解压后的正文会额外带上 `decoded_body_size` 和 `content_decoded`。由 0.3.3 之前的版本捕获的记录保留原有预览，重新抓包即可看到完整解压内容。
 
@@ -312,9 +317,11 @@ HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 if
 
 如果错误消息说无法打开某个文件，而这个文件名来自请求，则为 Medium，发现项会写出对应的参数。文章、issue 或 AI 助手只是展示这类文字时，不会产生发现项；把请求内容原样返回的页面也不会。
 
-点击 **Hide** 或按 `Delete`，可以去掉没有意义的发现项：它不再出现在列表、计数和 HTTP 的标记中。在收起的行上操作时，会隐藏该行的全部发现项。**Rescan** 不会让它们重新出现。**⋯ ▸ Hidden** 列出已隐藏的发现项，可用 **Show again** 恢复。**Clear findings** 会把隐藏记录也一并清除。
+点击 **Hide** 或按 `Delete`，可以去掉没有意义的发现项：它不再出现在列表、计数和 HTTP 的标记中。在收起的行上操作时，会隐藏该行的全部发现项。**Rescan** 不会让它们重新出现。**⋯ ▸ Hidden** 列出已隐藏的发现项，可用 **Show again** 恢复。**Clear findings** 会把隐藏记录和你对发现项的修改也一并清除。
 
-行菜单中的 **Copy report** 把发现项写成 Markdown，可提交给漏洞赏金计划。内容包括问题说明、要发送的请求、能证明问题的响应片段，以及上次 Retest 的结果。在收起的行上会写入其中全部发现项，最多 100 条。从名称看用于登录的值会替换为 `[hidden]`。如果链接的路径中有 `reset`、`verify`、`activate`、`confirm` 或 `password`，它后面的验证码也会替换，`Referer` 和 `Location` 中的链接也一样。看起来不随机的验证码会照常显示，其他链接中的验证码也是如此。请求和响应中隐藏的内容，只要不少于 8 个字符，在发现项的标题和说明中也会隐藏。如果 Findings 在该响应中列出了文件、机密、源代码、错误、注释或密码表单，报告会略去响应正文，因为其中可能还有其他密码；如果规则知道所在的行，会写出行号。发给别人之前，请先检查其余内容。
+行菜单和详情旁的 **⋯** 中有 **Edit…**，用于修改发现项的严重级别并添加备注。规则的原文仍显示在备注上方，并附上规则给出的严重级别。对于你或 Agent 添加的发现项，还可以用同样的方法修改标题和正文。列表、HTTP 中的标记和报告都以修改后的内容为准，**Rescan** 也会保留修改。如果规则或某项检查后来给出了另一个严重级别，就显示新的级别，你的备注仍会保留。在终端中：`sniper-cli findings edit --id <finding-uuid> --severity low --note "Only staff can reach this page." --yes`。
+
+行菜单中的 **Copy report** 把发现项写成 Markdown，可提交给漏洞赏金计划。内容包括问题说明、要发送的请求、能证明问题的响应片段，以及上次 Retest 的结果。如果发现项有对照请求，报告也会写入它，并注明两个请求各由谁发送：“What is normal: `GET /orders/1042` as omar gets 404.”在收起的行上会写入其中全部发现项，最多 100 条。从名称看用于登录的值会替换为 `[hidden]`。如果链接的路径中有 `reset`、`verify`、`activate`、`confirm` 或 `password`，它后面的验证码也会替换，`Referer` 和 `Location` 中的链接也一样。看起来不随机的验证码会照常显示，其他链接中的验证码也是如此。请求和响应中隐藏的内容，只要不少于 8 个字符，在发现项的标题和说明中也会隐藏。如果 Findings 在该响应中列出了文件、机密、源代码、错误、注释或密码表单，报告会略去响应正文，因为其中可能还有其他密码；如果规则知道所在的行，会写出行号。发给别人之前，请先检查其余内容。
 
 HTTP 或 Replay 的请求菜单中有 **Add finding…**，用于记录你自己的发现。
 
@@ -335,7 +342,7 @@ openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 
 ## 只看一次点击发出的请求
 
-在 HTTP 历史中按 **⌘E**（Windows/Linux 为 **Ctrl+E**），或在 **Filter** 下勾选 **New from now**，然后在页面上点击。列表只显示此后开始的请求，旁边标有 **Since 21:40**。再按一次重新计时，按 Esc 或点击旁边的 × 结束。每个会话各有自己的起点，保留到窗口关闭为止。在 CLI 中，`capture http list --since` 接受时间点，也接受 `30s` 这样的时长。
+在 HTTP 历史中按 **⌘E**（Windows/Linux 为 **Ctrl+E**），或在 **Filter** 下勾选 **New from now**，然后在页面上点击。列表只显示此后开始的请求，旁边标有 **Since 21:40**。再按一次重新计时，按 Esc 或点击旁边的 × 结束。每个会话各有自己的起点，保留到窗口关闭为止。在 CLI 中，`capture http list --since` 接受 `30s`、`1h`，或带时区的时间，例如 `2026-12-30T21:40:00+09:00`。
 
 ## 按 Scope 过滤
 
@@ -356,7 +363,7 @@ Scope 只匹配主机名：
 - `*.example.com` 匹配该域名及其所有子域名。
 - `log-*.example.com` 为通配符模式（glob）。
 - `api.example.com` 为精确匹配。
-- 规则中的端口和路径会被丢弃：`127.0.0.1:18911/api/*` 实际保存为 `127.0.0.1`。
+- 规则中的端口和路径会被丢弃：`127.0.0.1:18911/api/*` 实际保存为 `127.0.0.1`，并覆盖它的所有端口和路径。输入框下方会说明这一点，`set-scope` 则在 `note` 中说明。
 - 非 ASCII 名称按浏览器发送的形式保存：`bücher.example.com` 保存为 `xn--bcher-kva.example.com`。
 - 一条规则可以包含多个主机，用逗号或空格分隔。
 - 不含主机的规则以及 `192.0.2.0/24` 这样的网段会被拒绝，此时不保存任何内容。
@@ -388,7 +395,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 在 `replay open` 和 `replay update` 上传入 `--host`、`--port`、`--scheme` 可在不改动请求 `Host:` 头的情况下修改连接目的地。使用 `--host` 时，请求可以没有 `Host:`，也可以让它为空，或填写不是服务器名称的内容；在 Replay 标签页的字段中填写了服务器时也是如此。`fuzzer set-template` 和 Fuzzer 中的请求同样适用。
 
-通过 `--request-file` 或 `--stdin` 读入的请求本身不含协议方案（scheme）。此时传入 `--scheme`，或给 `--host` 传入带协议的 URL，只是补全协议而非覆盖目标。两者都不传时，无论端口是多少，都使用 HTTPS。只要 `--host` 和 `--port` 与请求中的 `Host:` 头一致，这类请求就可以通过明文 HTTP 发往 `127.0.0.1`。
+通过 `--request-file` 或 `--stdin` 读入的请求本身不含协议方案（scheme）。此时传入 `--scheme`，或给 `--host` 传入带协议的 URL，只是补全协议而非覆盖目标。两者都不传时，无论端口是多少，都使用 HTTPS，因此发往使用明文 HTTP 的本地服务器时，请传入 `--scheme http`。
 
 在 `replay open` 和 `replay update` 中使用 `--label` 可以给标签页命名，方便连续发送多个测试请求的 Agent 标注每条请求的用途：`replay update --tab-id <tab-id> --label "closed orders" --yes`。传入 `--label ""` 清除名称。仅修改标签名的操作也适用于已保存的 WebSocket 标签页，不会发送请求。标签名会折叠连续空白并限制在 80 个字符以内。将 `--label` 与修改请求或目标的参数合用时，标签页必须是 HTTP 标签页。
 
@@ -414,7 +421,7 @@ sniper-cli replay at-once --group "checkout" --dry-run
 
 Sniper 先扣住每个请求的末尾，等其他请求都就位后再一起放出。HTTP/2 下，各请求的最后一帧在同一条连接上一次写出；HTTP/1.1 下，放出的是每条连接的最后一个字节。如果服务器能同时接受的 HTTP/2 请求较少，就只发送它允许的数量，并在结果中说明。响应按类型计数，例如 `18 × 200, 2 × 409`；点击其中一类，可在 HTTP 中打开该类的一条记录。末尾等待满 10 秒的请求不再等其他请求，直接发出。
 
-只看响应无法判断是否存在竞态：对于只计一次的点赞，二十个 200 也是正常的。**Look at** 用来选择一个能显示这些请求效果的 GET（例如显示余额的页面），或一个 GraphQL 查询。它在这些请求之前发送两次，两秒后再发送一次，结果会写明它显示的内容：`10 of 10 gave 200. balance: 100 → -500.` 前两次查看之间的差异不计入，但数字除外：`stock: 497 → 96, by itself -1 each time`。来自缓存的页面为 **Unclear**。Sniper 不给出判定，因为它不知道多少次才算正确。默认选中的是同一路径或上一级路径的最新 GET，并且来自发送这些请求的账号。选择 **None** 时，只发送这些请求。如果第一次查看失败，这些请求一个也不发送。`--dry-run` 列出可供查看的请求。
+只看响应无法判断是否存在竞态：对于只计一次的点赞，二十个 200 也是正常的。**Look at** 用来选择一个能显示这些请求效果的 GET（例如显示余额的页面），或一个 GraphQL 查询。捕获到的这个请求必须带有 Cookie 或其他登录信息，并且得到 2xx。它在这些请求之前发送两次，两秒后再发送一次，结果会写明它显示的内容：`10 of 10 gave 200. balance: 100 → -500.` 前两次查看之间的差异不计入，但数字除外：`stock: 497 → 96, by itself -1 each time`。来自缓存的页面为 **Unclear**。Sniper 不给出判定，因为它不知道多少次才算正确。默认选中的是同一路径或上一级路径的最新 GET，并且来自发送这些请求的账号。选择 **None** 时，只发送这些请求。如果第一次查看失败，这些请求一个也不发送。`--dry-run` 列出可供查看的请求。
 
 ### 以另一个用户的身份发送
 
@@ -423,6 +430,10 @@ Sniper 先扣住每个请求的末尾，等其他请求都就位后再一起放�
 在 Replay 中，右键点击 Pretty 或 Raw 中的请求：**Sign in as** 列出为该主机保存的名称，**Signed out** 去掉 Cookie 和登录请求头。在 WebSocket 标签页中，这两项在 **Connect** 旁的菜单里，用于它的握手请求。响应上方出现 `user B looks signed out` 时，请在那个会话的浏览器中重新登录，然后点击 **Update**。Sniper 只在发往已保存主机的请求中使用登录信息。这些值存放在会话的目录中，随会话一起删除。
 
 如果登录信息中的令牌写明了账号（JWT），它会自动跟随那个会话的浏览器：浏览器拿到新令牌后，Sniper 下一次用该登录发送请求时就会使用新令牌，Fuzzer 攻击或检查进行到一半时也是如此。其他登录信息，以及你手动改过的值，都不会自动更新，只有你自己修改时才会变。
+
+检查较早的 GET 或 HEAD 时，会使用同一账号最新的令牌发送，对话框会写出所用登录的名称。前提是 HTTP 中有发放旧令牌的那个响应。**Retest** 也是如此，条件是发现项中的令牌已过期；如果有对照请求，它也必须是用同一个令牌登录的。这时结果会写明 `with a newer token`。其他请求都按捕获时的原样发送：会写入数据或退出登录的请求、带有曾尝试过的令牌的请求、关于令牌的发现项，以及地址中也带有令牌的请求。如果检查结束时已处于退出登录状态，而 HTTP 中有更新的登录信息，但 Sniper 无法确认它属于同一账号，就会指出那条请求：请先看清它是谁的，再点击 **Update**。
+
+有些令牌每次都带有一个新的值，例如 Entra ID 和 Keycloak 的令牌，因此看不出它们属于同一账号。带有这种令牌的较早请求按捕获时的原样发送，也不会提示有更新的令牌：请用保存的登录发送该请求，再检查新发出的那条。
 
 ```bash
 sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
@@ -456,7 +467,7 @@ GraphQL 服务的所有请求都发往同一个路径，因此 HTTP 历史会在
 
 所有者自己的两次响应之间的差异不计入比较。点击单元格可查看两个响应，差异已标出。
 
-如果某个账号得到 **Same**，该行会突出显示，除非未登录时也能拿到数据。这只是一条线索：数据可能本来就面向所有用户。如果未登录也得到 **Same**，或得到的内容几乎相同，说明页面是公开的。**Owner** 没有名称时，请留意那是谁的数据，它可能属于你勾选的某个账号。如果所有者看起来已退出登录，或没有得到 2xx，就不再以其他身份发送。
+如果某个账号得到 **Same**，该行会突出显示，除非未登录时也能拿到数据。这只是一条线索：数据可能本来就面向所有用户。如果未登录也得到 **Same**，或得到的内容几乎相同，说明页面是公开的。**Owner** 没有名称时，请留意那是谁的数据，它可能属于你勾选的某个账号。如果所有者看起来已退出登录，或没有得到 2xx，就不再以其他身份发送。突出显示的行排在最前，其中账号很少能得到的内容又排在前面：同事的账号几乎在每个端点都会得到相同的数据。
 
 每个会话保留最近 20 次检查；端点总数超过 5,000 时保留得更少。这项检查和下面各项检查的请求都在 HTTP 历史中。
 
@@ -504,10 +515,13 @@ sniper-cli access check --host app.example.com --through-cache --yes
 - **Unchanged**：该字段仍是原来的值，并且查看结果中有写请求的另一个新值，或者所查看的是发送者自己的页面，显示的正是 PUT 或 PATCH 修改的那个对象。
 - **Unclear**：查看结果中没有该字段，或看不到写请求中的其他任何内容；服务器把它改成了别的值；或者你填入的值原本就已存在，或只出现在新增的内容中。
 
+**Leave out** 去掉写请求中的某一项再发送，以了解服务器是否要求它，例如防伪造令牌、`approved_by` 或 `price`。它按名称列出正文的字段、查询参数、应用自己的请求头和 Cookie；如果名称本身可能是机密，则显示为 `part 2 of the body` 这样的形式。这时，**Changed** 表示写请求没有这一项也能生效。**如果去掉用来指明对象的内容（例如 `id`），写请求改动的可能不止那一个对象，** 因此请慎重选择。一次写请求只能添加字段或去掉某一项，不能两者同时进行。
+
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
 sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
+sniper-cli access change --tab-id <tab-id> --look 118 --leave-out approved_by --yes
 ```
 
 `--dry-run` 列出可供查看的请求，不传 `--look` 时使用其中第一个。Agent 也能做这项检查。
@@ -529,16 +543,19 @@ sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
 
 - 写请求得到的响应：`The write answers 302 to /account.`
 - 改变了什么：`email: ada@example.com → eve@example.com`，或 `Nothing changed in /account.`；标有 `The page showed it once` 的改动在两秒后已经消失。
-- 这种页面必须知道什么，或不能发送什么：`Another site has to know "_token". It went without x-team.`
+- 这种页面必须知道什么，或不能发送什么：`"_token" went out with its value and was not tried without it. It went without x-team.`
 
 可能是机密的新值（例如恢复码）显示为 `(hidden)`。要看到它的内容，请打开最后一次查看的那条请求。
 
-如果内容有改变，而这种页面不需要知道任何机密，那么任何站点都能造成这一改动：**Add finding…** 会新建一条发现项，严重级别由你选择。要了解服务器是否要求令牌，请从请求中删掉令牌，再发送一次。
+如果内容有改变，而这种页面不需要知道任何机密，那么任何站点都能造成这一改动：**Add finding…** 会新建一条发现项，严重级别由你选择。要了解服务器是否要求随请求发送的令牌，请在结果下方选择 **Leave out…**，再点击 **Send**：同一个写请求会去掉令牌，再发送一次。如果第一次已经改变了内容，请先在标签页中填入其他值，因为查看结果无法把同样的改动显示两次。
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
 sniper-cli access change --tab-id <tab-id> --as-another-site --yes
+sniper-cli access change --tab-id <tab-id> --as-another-site --leave-out _token --yes
 ```
+
+不传 `--look` 时，使用一条已捕获的 GET，它显示的正是该请求要修改的内容。如果 HTTP 中没有这样的 GET，就不发送任何内容：请先在浏览器中打开那个页面，或指定另一个 GET。
 
 <a id="trying-ways-around-a-403"></a>
 ### 尝试绕过 403
@@ -572,7 +589,7 @@ sniper-cli access around --request 12 --yes
 <a id="trying-a-request-as-another-site"></a>
 ### 以另一个站点的身份尝试请求
 
-任何站点的页面都能让浏览器带着用户的 Cookie 发送请求。**Try as another site** 检查这种页面是否还能读取响应（CORS），或打开 WebSocket。在 HTTP 历史中右键点击已登录且得到 2xx 的 GET，或状态码为 101 的 WebSocket，选择 **Check ▸ Try as another site…**。CORS 发现项的 **⋯** 菜单中也有这一项。主机必须在 Scope 内。
+任何站点的页面都能让浏览器带着用户的 Cookie 发送请求。**Try as another site** 检查这种页面是否还能读取响应（CORS），或打开 WebSocket。在 HTTP 历史中右键点击已登录且得到 2xx 的 GET，或状态码为 101 的 WebSocket，选择 **Check ▸ Try as another site…**。CORS 发现项的 **⋯** 菜单中也有这一项。主机必须在 Scope 内。POST、PUT、PATCH 和 DELETE 见[下文](#a-write-as-another-site)。
 
 **Try** 最多发送 15 个请求：原样的请求、未登录的请求，以及去掉应用自行添加的请求头、像是由以下某个页面发出的请求：
 
@@ -604,6 +621,24 @@ sniper-cli access other-site --request 12 --dry-run
 sniper-cli access other-site --request 12 --yes
 ```
 
+<a id="a-write-as-another-site"></a>
+#### 以另一个站点的身份发送写请求
+
+POST、PUT、PATCH 或 DELETE 可能修改数据，因此**最多只发送一次**。在此之前，Sniper 会像浏览器那样，针对上述每个来源用 OPTIONS 询问服务器。这不会改动任何内容。写请求以服务器允许的第一个来源发送。
+
+- 如果服务器一个来源都不允许，浏览器就不会发送写请求，Sniper 也不会。只有正文为表单或纯文本、又不带应用自己的请求头的 POST 不需要询问，无论如何都会发送。
+- 其他 POST 也可以由页面以这种方式发送，即作为纯文本，并且不带应用的请求头。服务器是否接受这样的请求没有尝试过，因此结果不明确。
+- 写请求保留原有的全部内容，因为缺少指明对象的内容时，它改动的可能不止那一个对象。浏览器不会发送的 Cookie 不发送，对话框会在开始前写出它的名称，`--dry-run` 返回的 `goes` 也会写出。
+- 满足以下三点时列为发现项：写请求的响应也允许该来源；除时间或随机值外，响应与你当时得到的相同；HTTP 中有同一写请求在未登录时被拒绝的记录。严重级别为 **Medium**；如果是子域名、通过 http 访问的页面，或响应中只有某个 true 或 false，则为 **Low**。这类发现项没有 **Retest**，因为那会把写请求再发送一次。
+- 这项检查不会以未登录状态发送写请求。如果 HTTP 中没有这样的拒绝记录，结果不明确，因为可能任何人都能得到该响应。如果 HTTP 中未登录时的响应与此相同，就不发送任何内容。
+- 地址、正文或请求头（如 `X-CSRF-Token`）中的令牌也会一起发送。这时结果不明确，并会写出该令牌的名称，因为这种页面必须知道它。
+
+**Leave the POST out** 只用 OPTIONS 询问。这时，被允许的来源只是一条线索，不是发现项。这项检查的结果只针对响应；写请求是否生效，请用 [Check change](#as-another-site) 检查。
+
+```bash
+sniper-cli access other-site --request 21 --ask-only --yes
+```
+
 <a id="checking-the-token-of-a-request"></a>
 ### 检查请求中的令牌
 
@@ -621,6 +656,8 @@ sniper-cli access other-site --request 12 --yes
 如果某个伪造的令牌两次都得到与原令牌相同的内容，而不带令牌的请求得不到，就会列为发现项。如果签名被破坏的令牌也被接受，就不再尝试表中接下来的两种。报告 JWT accepted with a broken signature 之前，请先查看响应中是否有属于该用户的内容：对所有持有令牌的人都相同的页面，也会出现这种结果。
 
 公钥取自 HTTP 历史：该站点或签发者的 JWKS、证书或 PEM。如果结果说明没有尝试公钥，请打开提供公钥的地址，例如签发者的 JWKS，然后重新检查。
+
+一次检查只针对一个请求，而同一主机的另一个文件夹可能使用另一套校验。结果下方会列出 HTTP 中还有哪些位置带有同一账号的令牌，最多三处：`The same token also signs in /api/v1 (12 requests). Not checked there.` 点击它可打开其中一条请求。
 
 它不做的事：
 
@@ -647,20 +684,22 @@ sniper-cli access token --request 12 --yes
 
 点击 **Check** 之前请注意：
 
-- **它可能修改数据。** 检查 POST、PUT、PATCH 或 DELETE 时，每个请求都可能修改数据。
+- **它可能修改数据。** 检查 POST、PUT、PATCH 或 DELETE 时，每个请求都可能修改数据。由此创建的内容会留在服务器上，结果会说明有多少个响应是 201。
 - **它可能锁定账号。** 请求中的密码、PIN 或验证码会按捕获时的原样反复发送，而它们现在可能已经不正确。
 - 检查登录请求时，每个改动了值的请求都是一次失败的登录。如果服务器按 IP 地址统计失败次数，即使密码正确，也可能封锁你的地址。
 
 请求中有密码、PIN 或验证码时，如果捕获的响应是 4xx，或者没有捕获到响应，就不发送任何内容；如果第一个响应与捕获的不同，检查就会结束。
 
-检查的值来自查询参数、表单和 JSON，以及路径中的 ID，合计最多 10 个。Cookie 和请求头不尝试。以下内容也不尝试，对话框会写出它们，例如 `Not tried: pin`：
+检查的值来自查询参数、表单、JSON 和 XML，以及路径中的 ID，合计最多 10 个。XML 中的值以路径为名称：`order/item` 是文本，`order/@id` 是属性；SOAP 中的路径从 Body 内开始。如果值位于 `<key>` 之后（如 plist），路径中写的是它的位置，例如 `dict/string[2]`，因为键名可能是机密。Cookie 和请求头不尝试。以下内容也不尝试，对话框会写出它们，例如 `Not tried: pin`：
 
 - 从名称看是密码、PIN、一次性验证码、API 密钥或令牌的值。
 - 登录请求中除用户名以外的所有值。
+- XML 中 `signOn` 或 `checkPassword` 这类操作的 `arg0`、`arg1` 等值。对于其他操作，对话框会说明这些值没有名称，因为其中可能有密码。
 - 可能修改数据的请求中四到八位的数字，除非从名称看它表示数量。
-- JSON 中的数字，以及 XML 和 multipart 表单中的所有值。
+- JSON 中的数字，以及 multipart 表单中的所有值。
+- SOAP 的 Header，以及自带 DTD、使用 UTF-8 以外的编码或有错误的 XML 正文。
 
-原样的请求发送三次，页面会自行变化时发送六次；有值产生反应后，最多再发送七次。每个值最多发送 18 个改动了该值的请求，在带密码的登录中为 22 个；如果还要把它当作路径（16 个）、重定向（11 个）、响应头（3 个）或你的 OAST 服务器上的地址（2 个，整次检查再加 1 个）来尝试，会发送更多。如果请求可能修改数据、写有用户名，或带有密码、验证码或密钥，每发送两个改动了值的请求，还会再发送一次原样的请求。
+原样的请求发送三次，页面会自行变化时发送六次；有值产生反应后，最多再发送七次。每个值最多发送 18 个改动了该值的请求，在带密码的登录中为 22 个；如果还要把它当作路径（16 个）、重定向（11 个）、响应头（3 个）或你的 OAST 服务器上的地址（2 个，整次检查再加 1 个；该地址被访问过时再加 4 个）来尝试，会发送更多。XML 正文最多再发送 11 个请求，开启 OAST 时还要再加 3 到 7 个。如果请求可能修改数据、写有用户名，或带有密码、验证码或密钥，每发送两个改动了值的请求，还会再发送一次原样的请求。
 
 | 发送的内容 | 能发现什么 |
 | --- | --- |
@@ -670,17 +709,19 @@ sniper-cli access token --request 12 --yes
 | 把 ID 换成 `x/../1002` | Medium：该值被放进了另一个请求的地址 |
 | 写在 `{{ }}`、`${ }`、`#{ }` 和 `<%= %>` 中的算式 | High：模板引擎计算了它 |
 | 在带密码的登录中，把用户名换成 `{"$eq":"bob"}` 或 `name[$eq]=bob` | High：MongoDB 之类的数据库读取了运算符，因此用 `$ne` 不需要用户名就能登录 |
-| `<`、`"`、`'` 和 `</script` | Medium：它们未经转义就出现在返回的页面中 |
+| `<`、`"`、`'` 和 `</script` | Medium：它们未经转义就出现在返回的页面中。XML 中不尝试 |
 | 把路径换成 `/etc/passwd`、`win.ini` 或 `/proc/version` | High：服务器会打开指定文件夹以外的文件 |
 | 把响应会转到的地址换成 `example.com` 上的地址 | Low，在登录请求中为 Medium：该值写什么站点，就重定向到什么站点 |
 | 换行，后面跟一个响应头 | Medium：它成为响应中的一个响应头 |
 | 你的 OAST 服务器上的地址 | High：服务器访问了该地址。Low：它只解析了主机名 |
+| 在 XML 正文中加入 `DOCTYPE`，其中的实体指向 `/etc/passwd` 或 `win.ini`，或你的 OAST 服务器上的地址 | High：解析器会打开外部实体（XXE）。Low：它只解析了主机名 |
 
-最后四项只在适用时发送：
+最后五项只在适用时发送：
 
 - **路径**：该值看起来像路径，例如 `invoice.pdf`，或名称是 `file` 之类。如果请求可能改动该文件，就换成 `/proc/version`，它不会被任何请求改动。
 - **重定向** 或 **响应头**：捕获的响应会让浏览器转到该值，或在响应头中含有该值。Sniper 不会打开该地址。
-- **OAST** 已开启，并且该值是地址，或名称是 `webhook` 之类。检查会等待回调 10 秒，更晚收到的在 **Capture ▸ OAST** 中。
+- **OAST** 已开启，并且该值是地址，或名称是 `webhook` 之类。检查会等待回调 10 秒。收到回调后，会再尝试该地址两次，每次 10 秒，同时发送一个不应有人访问的地址作为对照，因为过滤器可能会依次访问它看到的所有地址。更晚收到的回调在 **Capture ▸ OAST** 中。
+- **`DOCTYPE`**：正文是 XML。先发送带有编造单词的实体，每次替换一个值，最多五个。只有这个单词出现在响应中时，才会请求文件。必须得到文件的内容或收到访问，才会列为发现项。另有一个地址放在正文没有使用的实体中，用来识别会访问所有地址的过滤器。服务器填入这个单词本身不是问题，结果会说明这一点。
 
 `$eq` 不会在其他请求中发送：只接受文本的应用可能忽略整个过滤条件，原本关闭一个账号的请求就会关闭所有账号。要尝试它，请在 Replay 中写 `name[$eq]=bob`。
 
@@ -691,11 +732,12 @@ sniper-cli access token --request 12 --yes
 | `Nothing reacted` | 该值仍可能不安全：应用对失败的查询和没有结果的查询，可能给出同样的响应 |
 | `2 values unclear` | 没有写入任何内容，例如页面自行变化太多，或防火墙代替应用作出了响应 |
 | `Each request got 401`，或 `the request as it is gets another answer now` | 会话已结束、链接已被使用，或服务器阻止了检查。请重新捕获该请求 |
+| `The server refuses a DOCTYPE` | 实体无法进入。拒绝它的可能是前面的防火墙 |
 | `file is read as a path` | 服务器把它当作路径读取，但没有返回文件夹以外的文件。没有写入任何内容 |
 
 收到 429 或 503 时检查结束，连续三个请求没有响应时也会结束。点击 **Stop** 后，只有此前已经发现的文件、重定向或响应头会列入 **Findings**。
 
-**Retest** 适用于两个响应的状态码不同的发现项，以及模板、文件、重定向和响应头的发现项。其他情况请重新选择 **Check inputs…**。对于 POST，只发送能触发该问题的那个请求，而且只发送一次，因此显示 **Gone** 时，可能只是会话已结束，而响应与捕获的相似；显示 **Still there** 时，也可能是服务器每次都出错。
+**Retest** 适用于两个响应的状态码不同的发现项，以及模板、文件、重定向和响应头的发现项。其他情况请重新选择 **Check inputs…**。对于 POST，只发送能触发该问题的那个请求，而且只发送一次，因此显示 **Gone** 时，可能只是会话已结束，而响应与捕获的相似；显示 **Still there** 时，也可能是服务器每次都出错，并返回同样的响应。
 
 使用 `sniper-cli` 时，`--yes` 也表示同意再次发送密码；如果请求可能修改数据，还需要传入 `--can-change`。Agent 只能检查 GET 或 HEAD。
 
@@ -712,22 +754,27 @@ sniper-cli findings check-inputs --request 14 --can-change --yes
 
 - **Query** 先尝试本会话从该站点得知的名称，然后是应用中常见的约 1,450 个名称。`debug`、`is_admin` 等 32 个开关型参数还会以 `1` 和 `true` 发送。
 - **Headers** 尝试服务器和框架会读取的约 100 个请求头，例如 `X-Forwarded-Host`。缓存不会把这些响应留给其他人。
+- 如果查询参数的值是字段列表，例如 `expand=tags,uploader`，还会加上已捕获 JSON 响应中的其他字段（最多 30 个）发送。对话框会说明加到哪个参数。
 - 用于登录的名称，以及 `delete` 这类表示操作的名称，都不会发送。
 
 一个请求带上许多名称，每个名称都有一个随机值，例如 `7-k3f0a9c41b7d2e85`。应用可能会为你的账号保存 `lang` 或 `per_page` 这类参数的值。请求中的密码、PIN 或验证码每次都会发送，可能锁定账号，与 [Check inputs](#checking-the-values-of-a-request) 相同。
 
-一个名称必须五次都有同样的效果，而单独放在另一个请求中的编造名称没有效果，才算数。点击它所在的行，可在 HTTP 历史中打开对应的请求：
+一个名称必须五次都有同样的效果，而单独放在另一个请求中的编造名称没有效果，才算数。点击它所在的行，可在 HTTP 历史中打开对应的请求；查询参数的名称旁有 **Check inputs**，可用该请求继续检查。在终端中，使用 `sniper-cli findings check-inputs --request`，并传入该名称的 `number`。可能的结果有：
 
 - `include_deleted changes the answer`，或 `debug=1 changes the answer`。
 - `lang comes back in the page`：它的值出现在页面中，请查看该值是如何转义的。
+- `expand also takes owner: password_hash, totp_secret and 4 more fields`：列表中加上 `owner` 后，响应会出现这些字段。它们的值在点击该行打开的请求中。
+- `X-Forwarded-Prefix comes back in the page, and the cache gives that page to others`：如果响应显示有缓存，会把该请求头再发送一次，地址中带有随机名称；然后在未登录状态下不带该请求头请求同一地址，而缓存仍返回了含有该值的页面。
 
-**Findings** 中有一条 Info 发现项列出查询参数的全部名称，另有一条列出请求头的名称。以后再次运行时，只要没有中途停止，新结果就会替换同类的那一条。
+**Findings** 中有一条 Info 发现项列出查询参数的全部名称，另有一条列出请求头的名称。缓存会给其他人的页面另有一条 Medium 发现项。以后再次运行时，只要没有中途停止，新结果就会替换同类的发现项。
 
 它无法判断的情况：
 
 - 只有放在一起才有效果的名称不会列出。可能有这样的名称时，结果会说明。
 - 如果页面会自行变化，变化的部分和所有数字都不计入比较。如果页面中保持不变的部分不到一半，就只比较状态码。
 - 如果服务器拒绝所有不认识的名称，则什么也找不到。
+- 对于列表，只报告出现在该字段之下，或该字段的 ID 所指对象的列表中的新字段。应用放在别处的字段不会报告。
+- 如果响应显示有缓存，会先确认缓存是否区分地址中的名称，不区分时运行就会结束。需要多次请求后才保存的缓存，或轮流响应的多个缓存，仍可能把对猜测的响应返回给其他人。
 
 收到 429 或 503 时运行结束；连续三个请求没有响应，或得到的页面与之前不同（例如防火墙返回的页面）时，也会结束。
 
@@ -754,7 +801,7 @@ sniper-cli findings guess-parameters --request 12 --in headers --yes
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact session switch --id <id> --yes
 ```
 
-数据目录包含 `certificates/`、`sessions/`、`runtime-state.json`、`startup-settings.json` 和 `ui-settings.json`。每个会话目录包含 `snapshot.json`、`state.json`、`workspace.json`、`fuzzer.json`、`transactions.ndjson`、`transactions.meta.ndjson` 以及两个 `.journal` 文件。Sniper 按字节偏移量从 `transactions.ndjson` 回读正文，因此切勿在 Sniper 运行期间直接编辑这些文件。
+数据目录包含 `certificates/`、`sessions/`、`runtime-state.json`、`startup-settings.json` 和 `ui-settings.json`。每个会话目录包含 `snapshot.json`、`state.json`、`workspace.json`、`fuzzer.json`、`transactions.ndjson`、`transactions.meta.ndjson` 以及两个 `.journal` 文件。用到相应功能时，保存的登录在 `sign-ins.json` 中，Agent 面板的对话在 `agent.json` 中，中继的连接在 `tcp-history/` 中。Sniper 按字节偏移量从 `transactions.ndjson` 回读正文，因此切勿在 Sniper 运行期间直接编辑这些文件。
 
 ## CLI 返回的数据
 
@@ -762,7 +809,7 @@ sniper-cli findings guess-parameters --request 12 --in headers --yes
 
 本地 API 在默认回环地址上不设认证，因此以你当前用户身份运行的任何进程都能读取捕获内容。如果 `SNIPER_UI_ADDR` 绑定了非回环地址，其他主机上的客户端需要提供 Sniper 启动时打印的一次性引导令牌。
 
-不传 `--api` 时，`sniper-cli` 会连接默认数据目录中 `runtime-state.json` 指向的实例，这未必是你刚启动的那一个。同时运行多个实例时，请显式传入 `--api`。
+不传 `--api` 时，`sniper-cli` 会连接数据目录中 `runtime-state.json` 指向的实例：设置了 `$SNIPER_DATA_DIR` 时使用该目录，否则使用默认目录，而默认目录中的实例未必是你启动的那一个。同时运行多个实例时，请显式传入 `--api`。
 
 ## 能力边界
 

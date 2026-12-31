@@ -665,6 +665,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/findings/:id", get(get_finding))
         .route("/api/findings/report", get(crate::report::report))
         .route("/api/findings/hide", post(hide_findings))
+        .route("/api/findings/edit", post(edit_finding))
         .route("/api/findings/clear", post(clear_findings))
         .route("/api/findings/rescan", post(rescan_findings))
         .route(
@@ -1394,6 +1395,7 @@ struct TransactionQuery {
     mime_types: Option<String>,
     hidden_extensions: Option<String>,
     hide_browser_requests: Option<bool>,
+    hide_sent_by_checks: Option<bool>,
     port: Option<String>,
     color_tags: Option<String>,
     /// HTTP history's findings colour (`severity` or a tag colour), sent while
@@ -1536,6 +1538,8 @@ fn transaction_list_filters(
         mime_types: optional_csv_param(query.mime_types),
         hidden_extensions: csv_param(query.hidden_extensions),
         hide_browser_requests: query.hide_browser_requests.unwrap_or(false),
+        hide_sent_by_checks: query.hide_sent_by_checks.unwrap_or(false),
+        hide_page_of_sniper: false,
         host: query.host,
         status: query.status,
         status_range: query.status_range,
@@ -3308,7 +3312,7 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
             "Replace cannot contain more than {MAX_MATCH_REPLACE_RULES} rules"
         ));
     }
-    for rule in rules {
+    for (at, rule) in rules.iter().enumerate() {
         validate_text_field(
             "Replace rule description",
             &rule.description,
@@ -3335,10 +3339,12 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
                 .case_insensitive(!rule.case_sensitive)
                 .build()
                 .map_err(|error| {
-                    format!(
-                        "Replace rule {} has invalid regex: {error}",
-                        rule.description
-                    )
+                    // The editor asks for no description, and names a rule by its number.
+                    let name = match rule.description.trim() {
+                        "" => (at + 1).to_string(),
+                        description => description.to_string(),
+                    };
+                    format!("Replace rule {name} has invalid regex: {error}")
                 })?;
         }
     }
@@ -5530,6 +5536,9 @@ struct FindingsCountResponse {
     revision: u64,
     /// How many of them a rescan does not find again: Clear says so.
     beyond_rescan: usize,
+    /// And how many it finds again without what was changed in them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edited: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hidden: Option<usize>,
 }
@@ -5644,6 +5653,7 @@ async fn count_findings(
         severe,
         revision,
         beyond_rescan,
+        edited: Some(session.scanner.edited_count().await).filter(|count| *count > 0),
         hidden: Some(session.scanner.hidden_count().await).filter(|count| *count > 0),
     })
     .into_response()
@@ -5658,12 +5668,12 @@ async fn get_finding(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match finding_of(&state, &session, id).await {
-        Some(finding) => Json(finding).into_response(),
+        Some(finding) => Json(finding.read()).into_response(),
         None => there_is_no("finding", id),
     }
 }
 
-/// A finding with the detail that it has today.
+/// A finding with the detail that its rule has today.
 pub(crate) async fn finding_of(
     state: &AppState,
     session: &SessionContext,
@@ -5763,6 +5773,7 @@ async fn add_finding(
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
+        edit: None,
     };
     let generation = session.scanner.clear_generation();
     let Some(id) = session.list_finding(finding, generation).await else {
@@ -5811,6 +5822,52 @@ async fn hide_findings(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     Json(serde_json::json!({ "ids": changed })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EditFindingPayload {
+    session_id: Uuid,
+    id: Uuid,
+    /// What it leaves out stays.
+    #[serde(flatten)]
+    change: crate::scanner::FindingEdit,
+}
+
+/// Changes what a finding says, for the list, the marks in HTTP and the report.
+async fn edit_finding(
+    State(state): State<Arc<AppState>>,
+    allowed: Allowed,
+    Json(payload): Json<EditFindingPayload>,
+) -> Response {
+    let session =
+        ok_or_return!(resolve_session_for_optional_id(&state, Some(payload.session_id)).await);
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, false).await);
+    let _mutation_guard = session.mutation_guard().await;
+    let scanner = &session.scanner;
+    let Some(finding) = scanner.get(payload.id).await else {
+        return there_is_no("finding", payload.id);
+    };
+    if let Err(why) = is_as_allowed(&allowed, || serde_json::json!(finding.edit)) {
+        return (StatusCode::CONFLICT, why).into_response();
+    }
+    let edit = match finding.edit_with(payload.change) {
+        Ok(edit) => edit,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    if edit != finding.edit {
+        scanner.set_edit(finding.id, edit).await;
+        if let Err(error) = session.persist_state_only().await {
+            tracing::warn!(%error, session_id = %session.id(), "failed to persist an edited finding");
+            scanner.set_edit(finding.id, finding.edit).await;
+            session.schedule_state_persist();
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    match finding_of(&state, &session, payload.id).await {
+        Some(finding) => Json(finding.read()).into_response(),
+        None => there_is_no("finding", payload.id),
+    }
 }
 
 async fn clear_findings(
@@ -5942,18 +5999,14 @@ async fn rescan_findings(
         .with_templates(rescan_templates)
         .with_known_vulnerabilities(known)
         .with_history(Some(Arc::clone(&session.store)))
-        .with_scope(session.runtime.scope_lists().await);
+        .with_scope(session.runtime.scope_lists().await)
+        .without(crate::access::inputs::Retested::of(&session).await);
     let rules = rescan.rules();
-    let retested = crate::access::inputs::Retested::of(&session).await;
     let Some((rescan, unreadable)) = session
         .store
         .visit_records(
             rescan,
-            move |record| {
-                let mut found = rules.look(record)?;
-                retested.leave_out(record, &mut found);
-                Some(found)
-            },
+            move |record| rules.look(record),
             |rescan, record, found| rescan.add(record, found),
         )
         .await
@@ -5977,21 +6030,20 @@ async fn rescan_findings(
             .into_response();
     }
     let _mutation_guard = session.mutation_guard().await;
-    let (mut rescanned, scanned) = rescan.finish();
-    crate::access::other_site::without_its_own(&session, &mut rescanned).await;
-    crate::access::token::without_its_own(&session, &mut rescanned).await;
+    let (rescanned, scanned) = rescan.finish();
     let previous = session
         .scanner
         .snapshot(Some(state.config.max_entries))
         .await;
     // Rows captured during the rescan were scanned as they arrived. One that is
-    // hidden comes before the same one found again, and so stays hidden.
+    // hidden or edited comes before the same one found again, and so stays that.
     let mut findings: Vec<_> = previous
         .iter()
         .filter(|finding| {
             (finding.found_at >= started_at && !scanned.contains(&finding.record_id))
                 || finding.outlives_rescan()
                 || finding.hidden
+                || finding.edit.is_some()
                 || (not_looked_for.iter()).any(|prefix| finding.rule_id.starts_with(prefix))
         })
         .cloned()
@@ -6749,6 +6801,7 @@ struct ServiceMapQuery {
 /// Builds the map's display filter as `transaction_list_filters` would, so a
 /// condition hides exactly the rows it hides in HTTP history. Rows that the
 /// browser sent by itself are hidden with no condition; the Scope says which.
+/// So are those of Sniper's own page.
 fn service_map_row_filters(
     query: &ServiceMapQuery,
     include: &[String],
@@ -6771,6 +6824,7 @@ fn service_map_row_filters(
         advanced_negative: query.advanced_negative,
         // A site that only the browser itself asked is no part of the target.
         hide_browser_requests: true,
+        hide_page_of_sniper: true,
         // History's search always reads headers; a term only a header holds
         // hid the row on the map while History listed it.
         search_headers: true,
@@ -10988,18 +11042,12 @@ fn normalize_ws_replay_path(path: &str) -> std::result::Result<String, String> {
     if !trimmed.starts_with('/') || trimmed.starts_with("//") {
         return Err("WebSocket path must start with a single '/'".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|char| char.is_control() || char.is_whitespace())
-    {
-        return Err("WebSocket path must not include whitespace".to_string());
+    if trimmed.contains(char::is_control) {
+        return Err("WebSocket path must not include control characters".to_string());
     }
     if trimmed.contains('#') {
         return Err("WebSocket path must not include a fragment".to_string());
     }
-    trimmed
-        .parse::<PathAndQuery>()
-        .map_err(|_| format!("invalid WebSocket path: {path}"))?;
     Ok(trimmed.to_string())
 }
 
@@ -11303,6 +11351,7 @@ async fn events(
     let mut agent_seen = 0;
     let mut agent_due = tokio::time::Instant::now();
     let mut oast_told = None;
+    let mut sequences_told = None;
 
     let stream = stream! {
         let mut session_check = tokio::time::interval(Duration::from_millis(500));
@@ -11486,6 +11535,12 @@ async fn events(
                     let count = session.oast.count().await;
                     if oast_told.replace(count) != Some(count) {
                         yield Ok(Event::default().event("oast").data(count.to_string()));
+                    }
+                    // sniper-cli and an agent change them too, and the lists
+                    // are small: the window reads them again.
+                    let changes = session.sequence.changes();
+                    if sequences_told.replace(changes) != Some(changes) {
+                        yield Ok(Event::default().event("sequences").data(changes.to_string()));
                     }
                 }
             }
@@ -12083,6 +12138,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let tagged = record(1, Some("green"));
         let low = record(2, None);
@@ -14375,11 +14431,27 @@ mod tests {
         assert_eq!((status, sent()), (200, 2), "{text}");
         assert!(text.contains("\"verdict\":\"sent\""), "{text}");
 
+        // Without one thing of it, it can change more, and the card says which.
+        let mut leaves = asked.clone();
+        leaves["request"]["body"] = "{\"status\":\"open\",\"approved_by\":\"maya\"}".into();
+        leaves["leave_out"] = "approved_by".into();
+        let (title, detail, status, _) = it
+            .asked("POST", path, leaves.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!((status, sent()), (403, 2));
+        let to = format!("Change data at http://{host} as user B without approved_by?");
+        assert_eq!(title, to);
+        let without = "\n\n{\"status\":\"open\"}\n\nWithout approved_by it can change more than the one thing.\n\nLooks at GET";
+        assert!(detail.contains(without), "{detail}");
+        let (_, _, status, text) = it.asked("POST", path, leaves, super::Answer::Send).await;
+        assert_eq!((status, sent()), (200, 3), "{text}");
+        assert!(text.contains("It went without approved_by."), "{text}");
+
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;
         elsewhere["request"]["host"] = "other.example.com".into();
         let (status, why) = it.at_once("POST", path, elsewhere).await;
-        assert_eq!((status, sent()), (403, 2), "{why}");
+        assert_eq!((status, sent()), (403, 3), "{why}");
     }
 
     #[tokio::test]
@@ -14478,6 +14550,7 @@ mod tests {
             name: "Cookie".to_string(),
             value: "sid=3f9a8b7c6d5e4f3a2b1c".to_string(),
         }];
+        let mut write = record.clone();
         session.store.insert(record).await;
         let path = "/api/access/other-site";
         let asked = serde_json::json!({ "session_id": it.session, "request": "1" });
@@ -14508,6 +14581,43 @@ mod tests {
             text.contains("The answer is the same signed out."),
             "{text}"
         );
+
+        // The one of a write shows what goes out, and how often.
+        (write.id, write.method) = (Uuid::new_v4(), "POST".to_string());
+        write.request.body_preview = r#"{"name":"Ada","password":"9f8e7d6c5b4a"}"#.to_string();
+        write.request.body_size = write.request.body_preview.len();
+        write.request.headers[0].value += "; project=7";
+        write.response = Some(MessageRecord {
+            headers: vec![HeaderRecord {
+                name: "Set-Cookie".to_string(),
+                value: "project=7; SameSite=Lax".to_string(),
+            }],
+            ..write.request.clone()
+        });
+        let request = write.id;
+        session.store.insert(write).await;
+        let ends = [
+            (true, "a request", "\nOPTIONS 3 times at most"),
+            (
+                false,
+                "a POST",
+                "\n\n{\"name\":\"Ada\",\"password\":\"[hidden]\"}\n\nOPTIONS 3 times, then the POST once at most\nFrom another site it goes without the cookie project.",
+            ),
+        ];
+        for (only, what, ends) in ends {
+            let asked = serde_json::json!({
+                "session_id": it.session, "request": request, "ask_only": only,
+            });
+            let (title, detail, status, _) =
+                it.asked("POST", path, asked, super::Answer::Skip).await;
+            assert_eq!(status, 403);
+            assert_eq!(
+                title,
+                format!("Try {what} at http://{host} as another site?")
+            );
+            assert_eq!(detail, format!("POST http://{host}/me{ends}"));
+        }
+        assert_eq!(sent(), 2);
     }
 
     #[tokio::test]
@@ -14648,7 +14758,7 @@ mod tests {
         let (_, detail, ..) = card.await;
         let says = "lang: also as a path, up to /etc/passwd or win.ini\n\
                     url: also with an address at the OAST server oast.example.com, and 10 \
-                    seconds for its callbacks\nAt most 60 requests, one after the other";
+                    seconds for its callbacks\nAt most 64 requests, one after the other";
         assert!(detail.ends_with(says), "{detail}");
 
         let scope = crate::runtime::RuntimeSettingsUpdate {
@@ -14904,6 +15014,8 @@ mod tests {
             record.scheme = "http".to_string();
             record.host = format!("{host}:{port}");
             record.response = Some(record.request.clone());
+            // As the shop answers: a finding of a status alone is judged by that too.
+            record.response.as_mut().unwrap().content_type = Some("text/plain".to_string());
             record.request.headers = vec![HeaderRecord {
                 name: "Cookie".to_string(),
                 value: cookie.to_string(),
@@ -16587,6 +16699,42 @@ mod tests {
         assert_eq!(next_count().await, 1);
         session.oast.clear().await;
         assert_eq!(next_count().await, 0, "cleared from the CLI, for one");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_window_is_told_when_the_sequences_change() {
+        let (state, data_dir) = test_state("sniper-route-sequence-events");
+        let session = state.session().await;
+        let mut body = super::events(
+            State(state.clone()),
+            Query(super::EventsQuery {
+                session_id: Some(session.id()),
+            }),
+            HeaderMap::new(),
+        )
+        .await
+        .into_body();
+        let mut told = async || loop {
+            let frame = tokio::time::timeout(Duration::from_secs(30), body.frame())
+                .await
+                .expect("the window is told");
+            let bytes = frame.unwrap().unwrap().into_data().unwrap();
+            if bytes.starts_with(b"event: sequences\n") {
+                return;
+            }
+        };
+        told().await;
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "From the CLI".to_string(),
+            steps: Vec::new(),
+        };
+        let id = definition.id;
+        session.sequence.upsert_definition(definition).await;
+        told().await;
+        assert!(session.sequence.delete_definition(id).await);
+        told().await;
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -18710,7 +18858,17 @@ mod tests {
 
         assert!(validate_match_replace_rules(&[rule.clone()]).is_err());
         rule.regex = false;
-        assert!(validate_match_replace_rules(&[rule]).is_ok());
+        assert!(validate_match_replace_rules(&[rule.clone()]).is_ok());
+
+        // The editor asks for no description, and the error had two blanks there.
+        let good = rule.clone();
+        rule.regex = true;
+        for (description, name) in [("bad regex", "bad regex"), ("", "2")] {
+            rule.description = description.to_string();
+            let error = validate_match_replace_rules(&[good.clone(), rule.clone()]).unwrap_err();
+            let start = format!("Replace rule {name} has invalid regex: ");
+            assert!(error.starts_with(&start), "{error}");
+        }
     }
 
     #[test]
@@ -19121,6 +19279,11 @@ mod tests {
             build_ws_replay_url("wss", "[2001:db8::1]:9443", 443, "/").unwrap(),
             "wss://[2001:db8::1]:9443/"
         );
+        assert_eq!(
+            build_ws_replay_url("ws", "example.test", 80, "/a b?q=c d").unwrap(),
+            "ws://example.test:80/a b?q=c d"
+        );
+        assert!(build_ws_replay_url("ws", "example.test", 80, "/a\r\nX: 1").is_err());
         assert!(build_ws_replay_url("ftp", "example.test", 80, "/").is_err());
         assert!(build_ws_replay_url("wss", "example.test", 0, "/").is_err());
         assert!(build_ws_replay_url("wss", "example.test", 443, "socket").is_err());
@@ -19988,6 +20151,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         session.scanner.push(finding.clone()).await;
         let baseline: crate::scanner::ScannerConfigSnapshot = response_json(
@@ -26634,6 +26798,101 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // Who opens `http://sniper/` for the certificate got three findings of it, and
+    // Sniper as a host of the target.
+    #[tokio::test]
+    async fn the_page_of_sniper_itself_is_in_http_alone() {
+        let (state, data_dir) = test_state("sniper-own-page");
+        let session = state.session().await;
+        let page = crate::special_host::respond(
+            "/",
+            &http::Method::GET,
+            &state,
+            false,
+            "127.0.0.1:18889".parse().unwrap(),
+        );
+        let row = |host: &str, notes: Vec<String>| {
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "http".into(),
+                host.into(),
+                "/".into(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+                Some(MessageRecord::from_headers_and_body(
+                    &page.headers,
+                    &page.body,
+                    1 << 20,
+                )),
+                notes,
+                None,
+                None,
+            )
+        };
+        let get = |path: &'static str| {
+            let state = state.clone();
+            async move {
+                let (status, text) =
+                    api_route_response(state, reqwest::Method::GET, path, None).await;
+                assert_eq!(status.as_u16(), 200, "{path}: {text}");
+                serde_json::from_str::<serde_json::Value>(&text).unwrap()
+            }
+        };
+        // The Scope map, the service map both ways and the session's hosts.
+        let hosts = || async {
+            let map = get("/api/target/site-map").await;
+            let mut counts = vec![map.as_array().unwrap().len()];
+            for path in [
+                "/api/target/service-map",
+                "/api/target/service-map?all_rows=true&fresh=true",
+            ] {
+                counts.push(get(path).await["origins"].as_array().unwrap().len());
+            }
+            counts.push(session.overview().await.top_hosts.len());
+            counts
+        };
+        let found_in = || async {
+            let all = session.scanner.list(None).await.into_iter();
+            all.map(|it| it.record_id).collect::<super::HashSet<_>>()
+        };
+        let capture = |record: TransactionRecord| {
+            crate::proxy::store_record_and_scan_unconditionally(&state, &session, record)
+        };
+        capture(row("sniper", vec![])).await;
+        capture(row("sniper:8080", vec![])).await;
+        let list = get("/api/transactions?hide_browser_requests=true").await;
+        assert_eq!(list.as_array().map(Vec::len), Some(2), "{list}");
+        assert_eq!(hosts().await, [0, 0, 0, 0]);
+
+        // A host of the target can have that name, and a file says what it sent.
+        let target = row("sniper", vec![crate::model::IMPORTED_NOTE.to_string()]);
+        let its = super::HashSet::from([target.id]);
+        capture(target).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while found_in().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("no finding for the row of a file");
+        assert_eq!(found_in().await, its, "as they come");
+        assert_eq!(hosts().await, [1, 1, 1, 1]);
+        session.persist().await.unwrap();
+        session.scanner.clear().await;
+        let (status, text) = api_route_json(
+            state.clone(),
+            reqwest::Method::POST,
+            "/api/findings/rescan",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{text}");
+        assert_eq!(found_in().await, its, "by a rescan");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // The Scope screen asks every 1.2 seconds. With 20,000 paths each answer was
     // 3.6 MB, and nearly every one was the answer it already had.
     #[tokio::test]
@@ -27742,6 +28001,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let inactive_finding = ScannerFinding {
             id: Uuid::new_v4(),
@@ -27761,6 +28021,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         active.scanner.replace_all(vec![active_finding]).await;
         inactive
@@ -28139,6 +28400,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         session
             .scanner
@@ -28158,14 +28420,22 @@ mod tests {
         assert_eq!(count["severe"], 0);
         let mut severe = finding("agent:codex", held);
         severe.severity = Severity::High;
-        session
-            .scanner
-            .replace_all(vec![finding("", held), severe])
-            .await;
+        // Rescan finds the first again as its rule has it.
+        let mut edited = finding("", held);
+        edited.edit = Some(crate::scanner::FindingEdit {
+            note: Some("Known to the team".into()),
+            ..Default::default()
+        });
+        severe.edit.clone_from(&edited.edit);
+        session.scanner.replace_all(vec![edited, severe]).await;
         let query = Query(super::SessionScopedQuery { session_id: None });
         let count: serde_json::Value =
             response_json(super::count_findings(State(state.clone()), query).await).await;
         assert_eq!(count["severe"], 1);
+        assert_eq!(
+            (&count["beyond_rescan"], &count["edited"]),
+            (&1.into(), &1.into())
+        );
 
         let _ = std::fs::remove_dir_all(path);
     }
@@ -28501,6 +28771,163 @@ mod tests {
         assert!(hidden().await.is_empty());
         rescan().await;
         assert!(listed().await.iter().any(|it| it == version));
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // Somebody's own words must outlive what finds the same again, and the
+    // rule's must stay to be read.
+    #[tokio::test]
+    async fn an_edited_finding_stays_edited_and_says_what_it_was() {
+        let (state, path) = test_state("findings-edited");
+        let session = state.session().await;
+        let id = session.id();
+        let page = || {
+            let mut headers = HeaderMap::new();
+            headers.insert("server", "nginx/1.25.3".parse().unwrap());
+            headers.insert("content-type", "text/html".parse().unwrap());
+            let none = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096);
+            let page = MessageRecord::from_headers_and_body(&headers, b"<html></html>", 4096);
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                "/".into(),
+                Some(200),
+                1,
+                none,
+                Some(page),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let call = |method: reqwest::Method, path: &str, body: serde_json::Value| {
+            let (state, path) = (state.clone(), path.to_string());
+            async move {
+                let (status, text) = api_route_json(state, method, &path, body).await;
+                let answer = serde_json::from_str(&text).unwrap_or(serde_json::json!(text));
+                (status.as_u16(), answer)
+            }
+        };
+        let get = |path: &str| call(reqwest::Method::GET, path, serde_json::json!({}));
+        let post = |path: &str, body| call(reqwest::Method::POST, path, body);
+        let edit = |finding: &str, mut change: serde_json::Value| {
+            (change["session_id"], change["id"]) = (serde_json::json!(id), finding.into());
+            post("/api/findings/edit", change)
+        };
+        let read = |finding: &str| {
+            let path = format!("/api/findings/{finding}");
+            async move { get(&path).await.1 }
+        };
+        let rescan = || post("/api/findings/rescan", serde_json::json!({}));
+
+        let shown = page();
+        session.store.insert(shown.clone()).await;
+        assert_eq!(rescan().await.0, 200);
+        let title = "Server version disclosure";
+        let all = session.scanner.list(None).await;
+        let of_rule = all.iter().find(|it| it.title == title).unwrap().clone();
+        let its = of_rule.id.to_string();
+        let was = read(&its).await;
+        assert!(was.get("note").is_none() && was.get("original").is_none());
+
+        // Of a rule: its severity and a note beside its text.
+        let change = serde_json::json!({ "severity": "critical", "note": " Leads to CVE-0000.\n" });
+        let (status, told) = edit(&its, change).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(told, read(&its).await);
+        assert_eq!(
+            (&told["title"], &told["detail"]),
+            (&was["title"], &was["detail"])
+        );
+        assert_eq!(told["note"], "Leads to CVE-0000.");
+        assert_eq!(told["severity"], "critical");
+        assert_eq!(
+            told["original"],
+            serde_json::json!({ "severity": was["severity"] })
+        );
+        let change = serde_json::json!({ "severity": "info", "title": "Mine" });
+        let (status, told) = edit(&its, change).await;
+        assert_eq!(status, 400, "{told}");
+
+        // Whatever counts, lists or marks goes by the new one.
+        let listed = |all: Vec<crate::scanner::FindingSummary>| {
+            all.into_iter().find(|it| it.id == of_rule.id).unwrap()
+        };
+        let is_critical = |it: crate::scanner::FindingSummary| {
+            assert_eq!((it.severity, &*it.title), (Severity::Critical, title));
+        };
+        is_critical(listed(session.scanner.list(None).await));
+        assert_eq!(get("/api/findings/count").await.1["severe"], 1);
+        assert_eq!(session.overview().await.findings.critical, 1);
+        let worst = session.scanner.worst_severity_by_record().await;
+        assert_eq!(worst[&shown.id], Severity::Critical);
+        let report = |finding: &str| {
+            let path = format!("/api/findings/report?ids={finding}");
+            async move { get(&path).await.1.as_str().unwrap().to_string() }
+        };
+        let told = report(&its).await;
+        assert!(told.contains("Severity: Critical"), "{told}");
+        for text in [was["detail"].as_str().unwrap(), "Leads to CVE-0000."] {
+            assert!(told.contains(text), "{told}");
+        }
+
+        // After a rescan, a start, and when another request shows the same.
+        assert_eq!(rescan().await.0, 200);
+        is_critical(listed(session.scanner.list(None).await));
+        let loaded = state.sessions.load_context(id).unwrap();
+        is_critical(listed(loaded.scanner.list(None).await));
+        session.store.delete_all().await.unwrap();
+        let newer = page();
+        session.store.insert(newer.clone()).await;
+        let mut again = session.scanner.get(of_rule.id).await.unwrap();
+        (again.id, again.record_id, again.edit) = (Uuid::new_v4(), newer.id, None);
+        let generation = session.scanner.clear_generation();
+        assert!(session.list_finding(again, generation).await.is_some());
+        is_critical(listed(session.scanner.list(None).await));
+
+        // Back as the rule has it, with nothing left of the edit.
+        let change = serde_json::json!({ "severity": was["severity"], "note": "" });
+        let (_, told) = edit(&its, change).await;
+        assert!(
+            told.get("note").is_none() && told.get("original").is_none(),
+            "{told}"
+        );
+        assert_eq!(session.scanner.get(of_rule.id).await.unwrap().edit, None);
+
+        // One that the person added: its title too, and its note is its detail.
+        let body = serde_json::json!({
+            "session_id": id, "record_id": newer.id, "title": "A guess", "severity": "low", "detail": "At first sight.",
+        });
+        let own = post("/api/findings", body.clone()).await.1["id"].clone();
+        let own = own.as_str().unwrap();
+        let change =
+            serde_json::json!({ "title": "Any order can be read", "note": "By its number." });
+        assert_eq!(edit(own, change).await.0, 200);
+        let told = read(own).await;
+        assert_eq!(told["title"], "Any order can be read");
+        assert_eq!(
+            (&told["detail"], &told["severity"]),
+            (&"By its number.".into(), &"low".into())
+        );
+        assert!(told.get("note").is_none());
+        let original = serde_json::json!({ "title": "A guess", "note": "At first sight." });
+        assert_eq!(told["original"], original);
+        let told = report(own).await;
+        assert!(told.starts_with("# Any order can be read\n"), "{told}");
+        assert!(
+            told.contains("By its number.") && !told.contains("At first sight."),
+            "{told}"
+        );
+        // An agent that writes the same one again gets no second one.
+        assert_eq!(post("/api/findings", body).await.0, 409);
+        assert_eq!(edit(own, serde_json::json!({ "title": " " })).await.0, 400);
+        let long = "x".repeat(crate::scanner::MAX_SCANNER_FIELD_BYTES + 1);
+        assert_eq!(edit(own, serde_json::json!({ "note": long })).await.0, 400);
+        let gone = Uuid::new_v4().to_string();
+        assert_eq!(edit(&gone, serde_json::json!({ "note": "x" })).await.0, 404);
 
         let _ = std::fs::remove_dir_all(path);
     }
@@ -28869,6 +29296,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let mut legacy_cache = stale.clone();
         legacy_cache.id = Uuid::new_v4();
@@ -29029,6 +29457,7 @@ mod tests {
                     hidden: false,
                     also_at: Vec::new(),
                     digest: String::new(),
+                    edit: None,
                 })
                 .await;
         }
@@ -29115,6 +29544,7 @@ mod tests {
                 hidden: false,
                 also_at: Vec::new(),
                 digest: String::new(),
+                edit: None,
             };
             session.scanner.push(finding).await;
         }

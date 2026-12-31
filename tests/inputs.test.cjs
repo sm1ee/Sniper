@@ -38,7 +38,7 @@ class Node {
     if (this.children.includes(Node.focused)) Node.focused = null;
     this.children = nodes;
   }
-  setAttribute() {}
+  setAttribute(name, value) { (this.attributes ||= {})[name] = value; }
   addEventListener(kind, run) { this.listeners[kind] = run; }
   focus() { Node.focused = this; }
   all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
@@ -78,6 +78,11 @@ async function dialog(answer, preview = () => plan, show = open) {
   it.submit = async () => { it.page.all("form")[0].listeners.submit({ preventDefault() {} }); await settle(); };
   return it;
 }
+
+test("it says as whom it goes out", async () => {
+  const it = await dialog(() => result, () => ({ ...plan, sign_in: "ada" }));
+  assert.equal(it.lines()[1], "About 25 requests, at most 51, one after the other, as ada.");
+});
 
 test("it counts first, sends once, and a line opens its finding", async () => {
   const it = await dialog(() => result);
@@ -147,6 +152,22 @@ test("a request that can change data says so, and no key sends it at once", asyn
   assert.equal(it.asked[1][1].can_change, true);
   assert.deepEqual(warning(), []);
   assert.deepEqual(it.buttons(), ["Check again", "Close"]);
+});
+
+// A redirect that came once: whoever wants to know more looks at its row.
+test("an unclear value that showed something once leads to its row", async () => {
+  const once = { name: "next", came: "unclear", says: "https://k1.example.com/ sent a browser to https://k1.example.com/ once: its answers do not agree", request: "r9", number: 9 };
+  const line = `next: ${once.says}`;
+  // The line above says the same where it is the only value, and leads nowhere.
+  for (const values of [[once], [once, result.values[1]]]) {
+    const it = await dialog(() => ({ ...plan, values, says: `1 value unclear: ${once.says}.` }), () => ({ ...plan, values: values.map(({ name }) => name) }));
+    await it.submit();
+    assert.deepEqual(it.buttons(), [line, "Check again", "Close"]);
+    assert.equal(it.lines().includes("page: its answers do not agree"), values.length > 1);
+    assert.equal(it.button(line).title, "Open in HTTP");
+    it.button(line).listeners.click();
+    assert.deepEqual([it.opened, it.closes], [[["row", "r9"]], 1]);
+  }
 });
 
 test("a request with a password says how often it goes out, and no key sends it at once", async () => {
@@ -227,6 +248,8 @@ test("names go to the place that is chosen, and each opens its row", async () =>
   assert.deepEqual(it.lines(), ["GET /search: 105 headers", says]);
   // Close on the left and what follows on the right, as in the other windows.
   assert.deepEqual(it.buttons(), [...values.map((it) => it.says), "Guess again", "Close", "Open in Findings"]);
+  // Check inputs takes no header.
+  assert.equal(it.button("Check inputs"), undefined);
   assert.equal(it.button("Open in Findings").className, "primary-action");
   assert.equal(Node.focused, it.button("Close"));
   it.button("X-Debug changes the answer").listeners.click();
@@ -253,6 +276,24 @@ test("the count of a place that is no longer chosen is not shown", async () => {
   await settle();
   assert.equal(it.lines()[0], "GET /search: 105 headers");
   assert.equal(it.button("Guess").disabled, false);
+});
+
+test("a name of the query that was found goes on to Check inputs with its row", async () => {
+  const values = [
+    { name: "debug", came: "comes_back", says: "debug comes back in the page", request: "r9", number: 9 },
+    { name: "lang", came: "changes", says: "lang changes the answer, and the cache gives that page to others", request: "r8", number: 8, finding: "f2" },
+    { name: "mode", came: "unclear", says: "its answers do not agree" },
+  ];
+  const it = await dialog((asked) => ({ ...names(asked), says: "2 names found.", finding: "f1", values }), (asked) => (asked.in ? names(asked) : plan), guess);
+  await it.submit();
+  assert.deepEqual(it.buttons(), [values[0].says, "Check inputs", values[1].says, "Check inputs", "Guess again", "Close", "Open in Findings"]);
+  const [first] = it.page.all("button").filter((button) => button.textContent === "Check inputs");
+  assert.equal(first.attributes["aria-label"], "Check inputs of the request with debug");
+  first.listeners.click();
+  await settle();
+  assert.equal(it.closes, 1);
+  assert.deepEqual(it.asked.at(-1), ["/api/access/inputs", { session_id: "s1", request: "r9", preview: true }]);
+  assert.deepEqual(it.opened, []);
 });
 
 test("only a GET or HEAD is guessed at", () => {

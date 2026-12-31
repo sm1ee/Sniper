@@ -175,7 +175,7 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
 test("a session that recorded nothing says so, and no session shows nothing", () => {
   const empty = dashboardFixture([session("shown")]);
   empty.context.renderDashboard();
-  assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Nothing recorded yet</p>');
+  assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Hosts, notes, scans and findings appear here as you work.</p>');
   assert.doesNotMatch(empty.els.sessionOverviewTiles.innerHTML, /Last HTTP capture/);
   const tcp = dashboardFixture([session("shown", { tcp_connection_count: 2 })]);
   tcp.context.renderDashboard();

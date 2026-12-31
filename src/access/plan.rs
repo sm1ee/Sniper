@@ -13,13 +13,13 @@ use uuid::Uuid;
 use super::{cache::Caches, has_random_name};
 use crate::{
     graphql::{self, Kind},
-    model::{EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE},
+    model::{EditableRequest, HeaderRecord, TrafficKind, TransactionRecord, INPUTS_NOTE},
     scanner::percent_decode,
     scope::is_host_in_scope,
     service_map::{path_group, request_kind},
     service_map_auth::{has_key_in_url, names_a_session},
     session::SessionContext,
-    sign_ins::{may_sign_in, place_of, SignIns},
+    sign_ins::{may_sign_in, place_of, SignIns, Taken},
 };
 
 /// Why a request does not go out again.
@@ -132,14 +132,17 @@ impl Plan {
         // Each account's own: a request of the one that is asked for says
         // nothing of what it gets of another's.
         let mut best: HashMap<(Key, Option<String>), Candidate> = HashMap::new();
+        let taken = Taken::of(&session.store);
         for candidate in read {
             let out = match candidate.unwrap_or(Err(LeftOut::Gone)) {
                 Err(why) => why,
                 Ok(mut new) => {
                     let Endpoint { asks, place, .. } = &new.endpoint;
-                    let had = sign_ins.had(&asks.headers, place);
+                    let who = sign_ins
+                        .goes_on_as(asks, place, new.only_reads, &taken)
+                        .await;
                     let owner = sign_ins.owner(&asks.headers, place);
-                    new.endpoint.who = had.and_then(|name| sign_ins.id(&name, place));
+                    new.endpoint.who = who.and_then(|name| sign_ins.id(&name, place));
                     new.endpoint.owner = owner;
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {
@@ -277,6 +280,7 @@ struct Candidate {
     /// Sniper sent may be altered, and with one that got nothing nothing can be
     /// said: the newest of the rest it is.
     rank: (bool, bool, bool, DateTime<Utc>, u64),
+    only_reads: bool,
     endpoint: Endpoint,
 }
 
@@ -321,12 +325,7 @@ impl Candidate {
         let (path, query) = record.path.split_once('?').unwrap_or((&record.path, ""));
         let query: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
         let has = |name: &str| query.iter().any(|(it, _)| it.eq_ignore_ascii_case(name));
-        let mutates = |(name, value): &(_, _)| {
-            let (name, value): (&std::borrow::Cow<str>, &std::borrow::Cow<str>) = (name, value);
-            let mut words = value.split(|letter: char| !letter.is_alphanumeric() && letter != '_');
-            name == "query" && words.any(|word| word == "mutation")
-        };
-        if graphql.is_none() && query.iter().any(mutates) {
+        if graphql.is_none() && has_a_mutation(&record.path) {
             return Err(LeftOut::Mutation);
         }
         if !may_sign_in(&record.request.headers) {
@@ -367,6 +366,7 @@ impl Candidate {
                 record.started_at,
                 record.sequence,
             ),
+            only_reads: is_read && !names_another_method(&record.request.headers),
             endpoint: Endpoint {
                 request: record.id,
                 number: record.sequence,
@@ -396,9 +396,40 @@ static SIGNS_OUT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("a valid pattern")
 });
 
+/// Whether an address has the text of a mutation that `graphql` cannot read.
+fn has_a_mutation(path: &str) -> bool {
+    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let mut query = url::form_urlencoded::parse(query.as_bytes());
+    query.any(|(name, value)| {
+        let mut words = value.split(|letter: char| !letter.is_alphanumeric() && letter != '_');
+        name == "query" && words.any(|word| word == "mutation")
+    })
+}
+
+/// `X-HTTP-Method-Override: DELETE`
+fn names_another_method(headers: &[HeaderRecord]) -> bool {
+    let mut headers = headers.iter();
+    headers.any(|it| it.name.to_ascii_lowercase().contains("method"))
+}
+
+/// Whether a request changes nothing when it is sent once more, by all that is known of
+/// it: a GET can sign out, have a mutation in its address or name another method.
+pub(crate) fn only_reads(record: &TransactionRecord) -> bool {
+    let graphql = record.graphql.as_ref().map(|it| it.does);
+    let graphql = graphql.or_else(|| Some(graphql::of(&record.path, "")?.does));
+    let mutates = match graphql {
+        Some(does) => does == Kind::Mutation,
+        None => has_a_mutation(&record.path),
+    };
+    matches!(&*record.method, "GET" | "HEAD")
+        && !mutates
+        && !names_another_method(&record.request.headers)
+        && !signs_out(record)
+}
+
 /// Whether a request ends the sign-in: its URL says so, or its answer took the
 /// cookie back.
-fn signs_out(record: &TransactionRecord) -> bool {
+pub(crate) fn signs_out(record: &TransactionRecord) -> bool {
     if SIGNS_OUT.is_match(&percent_decode(&record.path)) {
         return true;
     }

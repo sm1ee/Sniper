@@ -178,12 +178,29 @@ test("a binary frame reads as in Capture", () => {
   for (const bytes of [BYTES, '{"a": 1}', "<b>\xff"]) {
     const frame = { index: 0, direction: "client_to_server", kind: "binary", body: base64(bytes), body_preview: base64(bytes), body_size: bytes.length, body_encoding: "base64" };
     const context = loadFunctions(["renderWsFrameDetail", "showFrameDetail", "renderBinaryFrameDetailText", "toHexDumpFromBytes", "base64ToBytes", "formatSize", "escapeHtml", "prettyJsonText"], {
-      els, getActiveReplayTab: () => ({ type: "websocket", wsSelectedFrameIndex: 0 }), getWsReplayFrames: () => [frame], formatWsFrameSize: String, renderCodeHtml: (text) => text,
+      els, getActiveReplayTab: () => ({ type: "websocket", wsSelectedFrameIndex: 0 }), getWsReplayFrames: () => [frame], formatWsFrameSize: String,
     });
     context.renderWsFrameDetail();
     context.showFrameDetail(frame);
     assert.equal(els.wsFrameDetailView.innerHTML, els.frameDetailBody.innerHTML);
     assert.ok(els.wsFrameDetailView.innerHTML.includes(base64(bytes)));
+  }
+});
+
+// It was drawn as a response: the first line bold, and the next ones as headers.
+test("a text frame reads as in Capture, from its first line on", () => {
+  const els = { wsFrameDetail: {}, wsReplayFrameResizer: {}, wsFrameDetailPath: {}, wsFrameDetailTitle: {}, wsFrameDetailView: {}, frameDetailMeta: {}, frameDetailBody: {},
+    frameDetailResizer: { classList: { remove() {} } }, frameDetailPanel: { classList: { remove() {} } } };
+  for (const body of ["INVITE sip:a@example.com SIP/2.0\nVia: SIP/2.0/UDP\n\nv=0", '{"a": {"b": 1}}', "hello"]) {
+    const frame = { index: 0, direction: "server_to_client", kind: "text", body, body_preview: body, body_size: body.length, body_encoding: "utf8" };
+    const context = loadFunctions(["renderWsFrameDetail", "showFrameDetail", "formatSize", "escapeHtml", "prettyJsonText", "highlightBodyLine", "bodyLineMode",
+      "highlightBodyPart", "looksLikeJson", "looksLikeMarkup", "looksLikeFormEncoded", "highlightJsonLine", "highlightQueryString"], {
+      els, getActiveReplayTab: () => ({ type: "websocket", wsSelectedFrameIndex: 0 }), getWsReplayFrames: () => [frame], formatWsFrameSize: String,
+      wrapCodeLine: (line, name) => (assert.equal(name, "code-line code-line-body"), `${line}\n`),
+    });
+    context.renderWsFrameDetail();
+    context.showFrameDetail(frame);
+    assert.equal(els.wsFrameDetailView.innerHTML, `${els.frameDetailBody.innerHTML}\n`);
   }
 });
 

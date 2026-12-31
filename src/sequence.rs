@@ -4,7 +4,10 @@ use std::{
     error::Error as StdError,
     fmt,
     ops::Range,
-    sync::{Arc, LazyLock, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, Weak,
+    },
 };
 
 use anyhow::{anyhow, Result};
@@ -237,6 +240,8 @@ pub struct SequenceStore {
     /// What a save says of the runs at work, for the case that a crash makes
     /// it the last word on them. The lists have a run when it ends.
     cut_runs: RwLock<Vec<SequenceRunRecord>>,
+    /// Goes up with each change of the two lists, for the windows.
+    changes: AtomicU64,
 }
 
 impl SequenceStore {
@@ -246,6 +251,7 @@ impl SequenceStore {
             definitions: RwLock::new(Vec::new()),
             runs: RwLock::new(VecDeque::new()),
             cut_runs: RwLock::default(),
+            changes: AtomicU64::default(),
         }
     }
 
@@ -260,7 +266,16 @@ impl SequenceStore {
             definitions: RwLock::new(bound_sequence_definitions(definitions, max_entries)),
             runs: RwLock::new(run_deque),
             cut_runs: RwLock::default(),
+            changes: AtomicU64::default(),
         }
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
     }
 
     pub async fn list_definitions(&self) -> Vec<SequenceDefinition> {
@@ -286,16 +301,19 @@ impl SequenceStore {
                 defs.remove(0);
             }
         }
+        self.changed();
     }
 
     pub async fn replace_definitions(&self, definitions: Vec<SequenceDefinition>) {
         *self.definitions.write().await = bound_sequence_definitions(definitions, self.max_entries);
+        self.changed();
     }
 
     pub async fn delete_definition(&self, id: Uuid) -> bool {
         let mut defs = self.definitions.write().await;
         let before = defs.len();
         defs.retain(|d| d.id != id);
+        self.changed();
         defs.len() < before
     }
 
@@ -312,6 +330,7 @@ impl SequenceStore {
             .await
             .retain(|run| run.id != record.id);
         runs.push_front(record);
+        self.changed();
         let mut evicted = Vec::new();
         while runs.len() > self.max_entries {
             if let Some(record) = runs.pop_back() {
@@ -325,6 +344,7 @@ impl SequenceStore {
         let mut runs = self.runs.write().await;
         let before = runs.len();
         runs.retain(|run| run.id != id);
+        self.changed();
         let removed = runs.len() < before;
         if removed {
             for record in restore {

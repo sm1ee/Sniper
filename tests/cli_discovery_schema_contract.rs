@@ -439,6 +439,7 @@ fn summary(annotated: bool) -> TransactionSummary {
         note_preview: annotated.then(|| "Synthetic note".into()),
         annotation_revision: u64::from(annotated),
         browser_request: annotated,
+        sent_by_check: annotated,
         has_jwt: annotated,
         operation: annotated.then(|| "query GetOrder".into()),
         answer_open: true,
@@ -511,7 +512,13 @@ fn history_output_schema_matches_labeled_summaries_and_nullable_page_metadata() 
         .unwrap();
     let mut expected_summary = sniper::saved_contract::transaction_summary_schema();
     expected_summary["properties"]["label"] = json!({"type":"string"});
-    for newer in ["browser_request", "has_jwt", "operation", "answer_open"] {
+    for newer in [
+        "browser_request",
+        "sent_by_check",
+        "has_jwt",
+        "operation",
+        "answer_open",
+    ] {
         expected_summary["properties"][newer] = array["items"]["properties"][newer].clone();
     }
     expected_summary["required"]
@@ -3238,8 +3245,8 @@ mod history_fixture {
             assert!(help.status.success());
             let text = String::from_utf8(help.stdout).unwrap();
             for required in [
-                "active session",
-                "physical endpoint",
+                "has to receive traffic now",
+                "on one server",
                 "--evidence-id",
                 "--max-records",
                 "--in-scope-only",
@@ -4608,7 +4615,7 @@ mod history_fixture {
                 .unwrap();
             assert!(help.status.success());
             let text = String::from_utf8(help.stdout).unwrap();
-            assert!(text.contains("Partial or unsupported"));
+            assert!(text.contains("Where `complete` is false"));
             assert!(text.contains("--session-id") && text.contains("--evidence-id"));
         }
         for field in ["session_id", "evidence_id"] {
@@ -4793,7 +4800,7 @@ mod history_fixture {
                 .unwrap();
             assert!(help.status.success());
             let text = String::from_utf8(help.stdout).unwrap();
-            assert!(text.contains("Partial or unsupported"));
+            assert!(text.contains("Where `complete` is false"));
             assert!(text.contains("--session-id") && text.contains("--evidence-id"));
         }
         for field in ["session_id", "evidence_id"] {

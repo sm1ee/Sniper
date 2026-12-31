@@ -19,20 +19,21 @@ use url::form_urlencoded;
 use super::{
     super::{
         super::{follow, tests::App, RUN_HEADER},
-        tests::{escaped, listed, page, run, run_as},
+        tests::{answered, escaped, listed, page, run, run_as},
     },
     *,
 };
 use crate::oast::{OastConfig, OastProvider};
 
 /// The values of a request with its headers, and what the shop makes of them:
-/// the calls that it makes, each with its protocol, and its answer.
-type Shop = fn(&HashMap<String, String>, &HeaderMap) -> (Vec<(&'static str, String)>, Response);
+/// the calls that it makes, each with its protocol, and its answer. Its body has no name.
+pub(in crate::access::inputs) type Shop =
+    fn(&HashMap<String, String>, &HeaderMap) -> (Vec<(&'static str, String)>, Response);
 
 /// The calls that came to an OAST server, as it lists them.
 #[derive(Clone)]
-struct Heard {
-    calls: Arc<Mutex<Vec<Value>>>,
+pub(in crate::access::inputs) struct Heard {
+    pub calls: Arc<Mutex<Vec<Value>>>,
     was_asked: Arc<AtomicBool>,
     /// A poll waits for one of these.
     polls: Arc<Semaphore>,
@@ -62,9 +63,11 @@ impl Heard {
 
 const TOKEN: &str = "token-of-the-server";
 const NO_ANSWER: &str = "x-no-answer";
+/// Behind the protocol of a call that comes when nobody waits for the first ones any more.
+pub(in crate::access::inputs) const LATE: &str = " late";
 
 /// `opens` when a client of Sniper opens what the shop has called.
-async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
+pub(in crate::access::inputs) async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
     let heard = Heard {
         calls: Arc::default(),
         was_asked: Arc::default(),
@@ -72,7 +75,7 @@ async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
     };
     let (its, session) = (heard.clone(), Arc::new(OnceLock::new()));
     let here = Arc::clone(&session);
-    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap, body: String| {
         let (its, here) = (its.clone(), Arc::clone(&here));
         async move {
             let query = uri.query().unwrap_or_default().as_bytes();
@@ -81,8 +84,17 @@ async fn serve(shop: Shop, opens: bool) -> (App, Heard) {
             for name in ["url", "q", "page", "host", "image"] {
                 values.entry(name.to_string()).or_default();
             }
+            values.insert(String::new(), body);
             let (calls, answer) = shop(&values, &headers);
             for (protocol, address) in calls {
+                if let Some(protocol) = protocol.strip_suffix(LATE) {
+                    let its = its.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(PAUSE * (POLLS as u32 + 3)).await;
+                        its.call(protocol, &address);
+                    });
+                    continue;
+                }
                 let called = its.call(protocol, &address);
                 if let Some(host) = called.filter(|_| opens) {
                     let here: &Arc<SessionContext> = here.get().unwrap();
@@ -118,7 +130,7 @@ fn opens(address: &str) -> Vec<(&'static str, String)> {
     vec![("http", address.to_string())]
 }
 
-fn hello() -> Response {
+pub(in crate::access::inputs) fn hello() -> Response {
     page("Hello".to_string())
 }
 
@@ -309,7 +321,7 @@ async fn no_call_of_the_server_is_written_in_doubt() {
     }
     let nothing = "Nothing reacted.";
     let filter = "Nothing reacted. 1 value unclear: something calls each address that it sees.";
-    let cases: [(&str, Shop, bool, &str); 8] = [
+    let cases: [(&str, Shop, bool, &str); 11] = [
         (
             "it leads there",
             |values, _| {
@@ -333,6 +345,46 @@ async fn no_call_of_the_server_is_written_in_doubt() {
             |values, headers| (seen(values, headers), hello()),
             false,
             filter,
+        ),
+        // It calls each one when its turn comes.
+        (
+            "a filter that takes its time",
+            |values, headers| {
+                let mut calls = opens(&values["url"]);
+                let others = values.iter().filter(|(name, _)| *name != "url");
+                let others = others.map(|(_, it)| it.clone());
+                let headers = headers.values().map(|it| it.to_str().unwrap().to_string());
+                calls.extend(others.chain(headers).map(|it| ("http late", it)));
+                (calls, hello())
+            },
+            false,
+            filter,
+        ),
+        (
+            "a call that comes once",
+            |values, _| {
+                static ONE: AtomicBool = AtomicBool::new(true);
+                let is_one = values["url"].contains(".localhost");
+                match is_one && ONE.swap(false, Ordering::SeqCst) {
+                    true => (opens(&values["url"]), hello()),
+                    false => (Vec::new(), hello()),
+                }
+            },
+            false,
+            "Nothing reacted. 1 value unclear: something called its address once and not again.",
+        ),
+        (
+            "and a look-up behind it",
+            |values, _| {
+                static ONE: AtomicBool = AtomicBool::new(true);
+                let is_one = values["url"].contains(".localhost");
+                match is_one && ONE.swap(false, Ordering::SeqCst) {
+                    true => (opens(&values["url"]), hello()),
+                    false => (vec![("dns", values["url"].clone())], hello()),
+                }
+            },
+            false,
+            "Nothing reacted. 1 value unclear: something called its address once and not again.",
         ),
         (
             "a filter for the headers",
@@ -384,6 +436,58 @@ async fn no_call_of_the_server_is_written_in_doubt() {
     }
 }
 
+/// The address of the OAST server leads away as well, where the check has proved
+/// that another one does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_listed_once_beside_the_callbacks() {
+    let shop: Shop = |values, _| match &*values["url"] {
+        // Its captured answer leads nowhere, so the check looks for no redirect.
+        "a.png" => (Vec::new(), hello()),
+        to => {
+            let to = Redirect::to(&to.replace(char::is_control, ""));
+            (Vec::new(), to.into_response())
+        }
+    };
+    for (path, titles) in [
+        (
+            "/go?url=http://127.0.0.1/a",
+            ["url leads to another site"].as_slice(),
+        ),
+        ("/show?url=a.png", &["Possible open redirect"]),
+    ] {
+        let (app, _heard) = serve(shop, false).await;
+        let id = app.walk(path, &[]).await;
+        let id = answered(&app, id).await;
+        run(&app, id, json!({})).await.unwrap();
+        let said = || async {
+            let mut all = app.session.scanner.snapshot(None).await;
+            all.retain(|it| it.title.contains("redirect") || it.title.contains("another site"));
+            all.into_iter().map(|it| it.title).collect::<Vec<_>>()
+        };
+        let waits = async {
+            while said().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(30), waits).await;
+        assert!(waited.is_ok(), "{path}");
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert_eq!(said().await, titles, "{path}");
+        }
+        app.session.persist().await.unwrap();
+        let api = crate::api::router(Arc::clone(&app.state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rescan = client.post(format!("http://{at}/api/findings/rescan"));
+        let answer = rescan.json(&json!({})).send().await.unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+        assert_eq!(said().await, titles, "{path} by a rescan");
+    }
+}
+
 #[tokio::test]
 async fn what_goes_out_is_counted_and_said_first() {
     let shop: Shop = |values, _| (opens(&values["url"]), hello());
@@ -417,7 +521,9 @@ async fn what_goes_out_is_counted_and_said_first() {
     );
     assert!(heard.calls.lock().unwrap().is_empty());
     let off = run(&app, id, json!({ "preview": true })).await.unwrap();
-    assert_eq!(count(&on), count(&off).map(|it| it + 2));
+    // What is called goes out twice more, beside the one that no app reads.
+    let [usual, planned] = count(&off);
+    assert_eq!(count(&on), [usual + 2, planned + 6]);
     let now = asked.plan(&app.session, &app.state).await.unwrap().reads();
     assert_ne!(now, reads);
 

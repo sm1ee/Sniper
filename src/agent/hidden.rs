@@ -527,6 +527,9 @@ pub fn from_its_key(text: &[u8], from: usize) -> usize {
     last.map_or(from, |last| first + last)
 }
 
+/// What `credentials` is in the options of `fetch`: no value of anybody.
+pub(crate) const OF_FETCH: [&str; 3] = ["include", "omit", "same-origin"];
+
 /// How long the value of a field is at least when it signs in, by the name of
 /// the field. None for a name that says nothing of the kind.
 fn shortest(its: &str, in_url: bool, after_cut: bool) -> Option<usize> {
@@ -797,7 +800,8 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         };
         // A script's `;a.b=c` and `a = b` are none that was typed.
         let typed = in_url && spaced.is_empty() && !before.ends_with(';');
-        if is_told(shortest, &meant, typed) && !is_a_name {
+        let is_of_fetch = its.0 == "credentials" && OF_FETCH.contains(&&*meant);
+        if is_told(shortest, &meant, typed) && !is_a_name && !is_of_fetch {
             found.push(value);
         }
     }
@@ -1887,6 +1891,7 @@ mod tests {
             "var t={password:e.password,token:t.token};n.password=r.password;f('&password='+e+'&a=1')",
             "(\"password:\"),a?t.format(\"x1y2z3\"):0",
             r#"n="?access_token=".concat(t.access_token,"&token_type=refresh_token")"#,
+            r#"fetch('/a',{credentials:'include'});fetch("/b",{"credentials":"omit"})"#,
             "f('-----BEGIN <KEY>'+e+'-----END <KEY>');g('MIIEowIBAAKCAQEA')",
             "-----BEGIN PUBLIC KEY-----\nMIIEowIBAAKCAQEA\n-----END PUBLIC KEY-----",
             // An address without a password, and one to fill in.

@@ -26,11 +26,12 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    ended_early, has_random_name, is_conditional, named, number_of,
-    params::without_sent,
-    random_name, session_load_error,
+    ended_early, has_random_name, is_conditional, named, number_of, other_site,
+    params::{is_made_up, without_sent},
+    plan::only_reads,
+    random_name, session_load_error, token,
     verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
-    wait_for, with_why, Sender, STOPPED,
+    wait_for, with_newer, with_why, Sender, STOPPED,
 };
 use crate::{
     agent::{
@@ -42,32 +43,37 @@ use crate::{
     event_log::count_of,
     model::{
         percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
+        PARAMS_NOTE,
     },
     recheck::{self, FindingCheck, Shows},
     response_changes::{compare, is_random, members, text, Change, Stopped},
     scanner::{
         is_proved_by_inputs, percent_decode, returned_input, ScannerFinding, Severity,
-        AGENT_RULE_PREFIX, INPUTS,
+        AGENT_RULE_PREFIX, INPUTS, OPEN_REDIRECT,
     },
     scope::is_host_in_scope,
     service_map::path_group,
     service_map_auth::names_a_session,
     session::SessionContext,
-    sign_ins::{self, is_against_forgery, looks_signed_out, place_of, signs_in_on},
+    sign_ins::{self, is_against_forgery, looks_signed_out, place_of, signs_in_on, Taken},
     state::AppState,
 };
 
 mod accounts;
 mod addresses;
+mod entities;
 mod moves;
 mod operators;
 mod reaches;
+mod xml;
 
 use accounts::{came_again, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
 pub(crate) use accounts::{
     hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
 };
+pub(crate) use addresses::LOOK_AGAIN;
+use entities::{Came as OfEntities, Entities};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};
 use reaches::Reach;
@@ -141,13 +147,14 @@ enum Part {
     Query,
     Form,
     Json,
-    /// A number of JSON, and a text of XML, of a form in parts or of GraphQL: it is read
-    /// for what signs in, and nothing is tried in it.
+    Xml(xml::Place),
+    /// A number of JSON, and a text of a form in parts or of GraphQL: it is read for what
+    /// signs in, and nothing is tried in it.
     Raw,
 }
 
 /// A value of the request, and where it stands.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Input {
     name: String,
     part: Part,
@@ -163,11 +170,15 @@ impl Input {
 
     /// Those of its name: `imageUrl` has two.
     fn words(&self) -> impl Iterator<Item = String> {
-        words(self.name.rsplit('.').next().unwrap_or_default()).into_iter()
+        words(self.name.rsplit(['.', '/']).next().unwrap_or_default()).into_iter()
     }
 
     fn is_id(&self) -> bool {
         is_an_id(&self.value)
+    }
+
+    fn stands_in_the_body(&self) -> bool {
+        !matches!(self.part, Part::Path | Part::Query)
     }
 
     /// The request with these texts before and after the value, which stays as
@@ -188,6 +199,7 @@ impl Input {
                 let text = Value::from(text).to_string();
                 text[1..text.len() - 1].to_string()
             }
+            Part::Xml(place) => place.written(text),
             _ => percent_encode(text, |it| {
                 it.is_ascii_alphanumeric() || b"-._~".contains(&it)
             }),
@@ -219,14 +231,19 @@ impl Input {
     fn text<'a>(&self, request: &'a mut EditableRequest) -> &'a mut String {
         match self.part {
             Part::Path | Part::Query => &mut request.path,
-            Part::Form | Part::Json | Part::Raw => &mut request.body,
+            Part::Form | Part::Json | Part::Xml(_) | Part::Raw => &mut request.body,
         }
     }
 
     /// The requests where nothing reacts: three signs, a sum or a comment, two
     /// templates, a path and a page.
     fn usual(&self) -> usize {
-        6 + usize::from(self.is_id()) + usize::from(self.part != Part::Path)
+        6 + usize::from(self.is_id()) + usize::from(self.can_come_back())
+    }
+
+    /// Whether the rule that judges a page knows its values.
+    fn can_come_back(&self) -> bool {
+        !matches!(self.part, Part::Path | Part::Xml(_))
     }
 }
 
@@ -262,6 +279,10 @@ struct Values {
     signs_in: bool,
     /// Whether a few changed ones in a row can do harm.
     is_guarded: bool,
+    /// Where a DTD goes in a body of XML.
+    dtd: Option<xml::Dtd>,
+    /// Those of `inputs` that nobody can tell from a password.
+    unnamed: Vec<String>,
 }
 
 fn is_a_file(part: &str) -> bool {
@@ -298,7 +319,26 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // Into a `Value`: that parse ends at 128 levels, and `strings` calls itself
     // for each of them.
     let is_json = is_text && from_str::<Value>(body).is_ok();
-    if !is_text {
+    let is_other = !request.has_form_body() && !request.has_json_body();
+    let xml = (is_other && body.len() <= LONGEST_BODY).then(|| xml::read(request));
+    let (mut paths, mut asks_for, mut no_xml) = (HashMap::new(), String::new(), None);
+    let mut dtd = None;
+    let xml = xml.flatten().and_then(|it| {
+        it.map_err(|why| no_xml = Some(format!("the XML body ({why})")))
+            .ok()
+    });
+    let (is_xml, mut others, mut unnamed) = (xml.is_some(), Vec::new(), HashSet::new());
+    if let Some(xml) = xml {
+        let first = found.len();
+        others = xml.others;
+        others.iter_mut().for_each(|(at, _)| *at += first);
+        found.extend(xml.found);
+        (paths, asks_for, dtd) = (xml.shown, xml.asks_for, xml.dtd);
+        unnamed = xml.unnamed;
+        no_xml = dtd
+            .is_none()
+            .then(|| "the XML body (it has a DTD of its own)".to_string());
+    } else if !is_text {
     } else if request.has_form_body() {
         pairs(body, 0, Part::Form, &mut found);
     } else if request.has_json_body() && is_json {
@@ -312,35 +352,94 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     }
     let writes = !matches!(&*request.method, "GET" | "HEAD");
     let is_a_user = |it: &Input| {
-        let name = it.name.to_ascii_lowercase();
+        let name = own_name(it, is_xml).to_ascii_lowercase();
         // `login_username` too.
         matches!(&*name, "u" | "user") || name.ends_with("username")
     };
-    let has_user = found.iter().any(is_a_user);
+    // Each value under each name that it can have.
+    let others = others.into_iter().map(|(at, name)| {
+        let input = found[at].clone();
+        (at, Input { name, ..input })
+    });
+    let others: Vec<_> = others.collect();
+    let mut all = found.iter().chain(others.iter().map(|(_, it)| it));
+    let has_user = all.any(is_a_user);
+    // What the document asks for says as much as the address.
+    let whole = format!("{path}/{asks_for}");
     let accounts = Accounts {
-        path,
+        path: &whole,
         writes,
         has_user,
         is_graphql,
+        is_xml,
         fields,
     };
-    let is_left_out = |it: &Input| {
+    let is_named_so = |it: &Input| {
         let is_of_a_code =
-            is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name);
+            is_a_code_or_key(&it.name) || is_about_a_code(&whole) && can_be_a_code(&it.name);
         // As the report writes it: in JSON `key` and `code` are names of much else.
         let is_typed = matches!(it.part, Part::Query | Part::Form);
         !accounts.held(it, accounts::DEEP).is_empty()
-            || accounts.has_digits(it)
             || it.part != Part::Path && (is_of_a_code || tells(&it.name, &it.value, is_typed))
             || is_secret(&it.name, &it.value)
     };
+    // `<password id="1">` and `<field id="password">`: the name that tells a secret counts.
+    let says = |it: &Input| {
+        (
+            !accounts.held(it, accounts::DEEP).is_empty(),
+            is_named_so(it),
+        )
+    };
+    for (at, other) in others {
+        if says(&other) > says(&found[at]) {
+            found[at] = other;
+        }
+    }
+    let is_left_out = |it: &Input| is_named_so(it) || accounts.has_digits(it);
     // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in
     // on is none. `{"method":"auth.login"}` is one at any address.
     let says_so =
         |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
-    let signs_in = (signs_in_on(path) || found.iter().any(says_so))
+    // `signOn`, `getAccessToken` and `verifyOtp` are all that says what `arg1` is.
+    let says_it_all = || {
+        let words = words(&asks_for);
+        signs_in_on(&words.join("-"))
+            || words.iter().any(|it| signs_in_on(it))
+            || is_secret(&asks_for, "")
+            || is_about_a_code(&asks_for)
+    };
+    let by_its_name = signs_in_on(&asks_for)
+        || is_a_password(&asks_for)
+        || is_a_code_or_key(&asks_for)
+        || !unnamed.is_empty() && says_it_all();
+    let signs_in = (signs_in_on(path) || by_its_name || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
-    let secrets = accounts.secrets(&request.headers, &found, signs_in);
+    let mut secrets = accounts.secrets(&request.headers, &found, signs_in);
+    if is_xml {
+        let in_body = found.iter().filter(|it| it.stands_in_the_body());
+        let mut more = Vec::new();
+        for it in in_body {
+            let of_it = secrets.iter_mut();
+            let of_it = of_it.filter(|its| its.name == it.name && its.value == it.value);
+            for its in of_it {
+                its.name = paths[&it.at.start].clone();
+                // A report has the body as it was sent: `a&amp;b`.
+                let text = &body[it.at.clone()];
+                if text != it.value {
+                    let mut its = its.clone();
+                    its.value = text.to_string();
+                    more.push(its);
+                }
+            }
+        }
+        secrets.extend(more);
+    }
+    if no_xml.is_some() {
+        let in_xml = found
+            .iter_mut()
+            .filter(|it| matches!(it.part, Part::Xml(_)));
+        in_xml.for_each(|it| it.part = Part::Raw);
+    }
     found.retain(|it| {
         // The text of an operation is no value of it.
         let name = it.name.to_ascii_lowercase();
@@ -349,27 +448,50 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     });
     let is_known = |it: &Input| it.part != Part::Raw || is_left_out(it);
     let (mut found, mut raw): (Vec<_>, Vec<_>) = found.into_iter().partition(is_known);
+    // By where it stands in the body.
+    let path_of = |it: &Input| {
+        let path = paths.get(&it.at.start);
+        path.filter(|_| it.stands_in_the_body())
+    };
     let mut seen = HashSet::new();
-    let mut is_new = |it: &Input| seen.insert(it.name.clone());
+    let mut is_new = |it: &Input| seen.insert(path_of(it).unwrap_or(&it.name).clone());
     found.retain(&mut is_new);
     // What stands in an element or in a part of a form: `encoding="UTF-8"` does not.
     let is_a_value = |it: &Input| is_json || body[..it.at.start].ends_with(['>', '\n']);
-    raw.retain(|it| is_a_value(it) && is_new(it));
+    raw.retain(|it| no_xml.is_none() && is_a_value(it) && is_new(it));
     let (found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
         !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
     });
     let shown = |it: Input| Input {
-        name: it.name.chars().take(LONGEST_NAME).collect(),
+        name: match path_of(&it) {
+            Some(path) => path.clone(),
+            None => it.name.chars().take(LONGEST_NAME).collect(),
+        },
         ..it
     };
+    let raw = raw.into_iter().map(|it| shown(it).name);
+    let is_unnamed = |it: &&Input| it.stands_in_the_body() && unnamed.contains(&it.at.start);
+    let unnamed = found
+        .iter()
+        .filter(is_unnamed)
+        .map(|it| shown(it.clone()).name);
     Values {
+        unnamed: unnamed.collect(),
         is_guarded: writes || has_user || !secrets.is_empty(),
         inputs: found.into_iter().map(shown).collect(),
         left_out: left_out.into_iter().map(|it| shown(it).name).collect(),
-        as_they_are: raw.into_iter().map(|it| shown(it).name).collect(),
+        as_they_are: raw.chain(no_xml).collect(),
         secrets,
         signs_in,
+        dtd,
     }
+}
+
+/// The name that a value has by itself. In XML there is always more around it.
+fn own_name(it: &Input, is_xml: bool) -> &str {
+    let name = Some(&*it.name).filter(|_| is_xml && it.stands_in_the_body());
+    let name = name.and_then(|it| it.rsplit('.').next());
+    name.unwrap_or(&it.name)
 }
 
 /// Whether it signs in or is against forgery: a wrong password sixteen times
@@ -457,7 +579,7 @@ fn is_a_code(word: &str) -> bool {
 /// Whether it names one of these: a few wrong ones use the code up or lock the account.
 /// Not `code`, which is a country or a coupon as well. For Guess parameters such a name
 /// is one to guess: no request had it.
-fn is_a_code_or_key(name: &str) -> bool {
+pub(super) fn is_a_code_or_key(name: &str) -> bool {
     static CODE: LazyLock<Regex> = LazyLock::new(|| {
         let of = "verif[a-z]*|security|sms|login|auth(?:entication|orization)?|reset|recovery|\
                   backup|confirm[a-z]*|activation|(?:one|1)time|otp|[mt]fa|(?:^|[^n])cert[a-z]*";
@@ -546,11 +668,13 @@ fn read(text: &str, any: bool) -> Vec<Input> {
     });
     let mut found = Vec::new();
     let is_a_pair = |it: &str| it.contains('=') && !it.contains(char::is_whitespace);
-    if text.starts_with(['{', '[']) && from_str::<Value>(text).is_ok() {
+    // A document in another one mostly begins on a line of its own.
+    let begins = text.trim_start();
+    if begins.starts_with(['{', '[']) && from_str::<Value>(text).is_ok() {
         strings(text, "", text.trim(), &mut found);
     } else if text.split('&').all(is_a_pair) {
         pairs(text, 0, Part::Form, &mut found);
-    } else if any || text.starts_with('<') {
+    } else if any || begins.starts_with('<') {
         found.extend(NAMED.captures_iter(text).filter_map(|it| {
             let mut its = it.iter().skip(1).flatten();
             let (name, value) = (its.next()?.as_str(), its.next()?);
@@ -649,6 +773,9 @@ pub(crate) struct Plan {
     reaches: Vec<Vec<Reach>>,
     /// Whether an operator of a database is tried in them.
     operators: bool,
+    /// What is tried in a DTD, where the body is XML.
+    entities: Option<Entities>,
+    unnamed: Vec<String>,
     /// How many values are more than one check takes.
     left_out: usize,
     /// The captured answer was one to somebody signed out.
@@ -658,12 +785,14 @@ pub(crate) struct Plan {
 }
 
 /// The captured request with this id or number, as it goes out again, with the
-/// place that it goes to and the saved sign-in that it carries. The error is a
-/// sentence for whoever asked.
+/// place that it goes to and the saved sign-in that it goes out as. A check that is
+/// `of_its_token` sends no other one than it had. The error is a sentence for whoever
+/// asked.
 pub(super) async fn to_send_again(
     session: &SessionContext,
     state: &AppState,
     request: &str,
+    of_its_token: bool,
 ) -> Result<(TransactionRecord, String, Option<String>, AtOnceRequest), String> {
     let id = named(session, request).await?;
     let captured = session.store.get(id).await;
@@ -678,7 +807,15 @@ pub(super) async fn to_send_again(
     let place = place_of(&captured)?;
     let mut request = captured.editable_request();
     request.headers.retain(|header| !is_conditional(header));
-    let sign_in = state.sign_ins.had(&request.headers, &place);
+    let sign_in = match of_its_token {
+        true => state.sign_ins.had(&request.headers, &place),
+        false => {
+            let taken = Taken::of(&session.store);
+            let reads = only_reads(&captured);
+            let sign_ins = &state.sign_ins;
+            sign_ins.goes_on_as(&request, &place, reads, &taken).await
+        }
+    };
     if let Some(name) = &sign_in {
         sign_ins::renew_as(state, name, &place, &mut request.headers).await?;
     }
@@ -710,7 +847,7 @@ impl CheckInputs {
         state: &AppState,
     ) -> Result<Plan, String> {
         let (captured, place, sign_in, request) =
-            to_send_again(session, state, &self.request).await?;
+            to_send_again(session, state, &self.request, false).await?;
         let is_graphql = captured.graphql.is_some();
         let fields = password_fields(session, &captured).await;
         let Values {
@@ -720,7 +857,13 @@ impl CheckInputs {
             secrets,
             signs_in,
             is_guarded,
+            dtd,
+            unnamed,
         } = inputs(&request.request, is_graphql, &fields);
+        // The names that Guess parameters put beside its guess do nothing.
+        if captured.notes.iter().any(|it| it == PARAMS_NOTE) {
+            inputs.retain(|it| !is_made_up(&it.name));
+        }
         if inputs.is_empty() {
             let why = [
                 (
@@ -750,6 +893,8 @@ impl CheckInputs {
             number: captured.sequence,
             sign_in,
             reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
+            entities: dtd.map(|it| Entities::of(it, &inputs, &captured)),
+            unnamed,
             inputs,
             not_tried,
             secrets,
@@ -795,12 +940,29 @@ impl Plan {
     fn changed(&self) -> usize {
         let signs = MOST_FOR_A_VALUE * self.inputs.len();
         let signs = signs + MOST_FOR_AN_OPERATOR * self.operators();
-        signs + self.reach_sends() + self.address_sends()
+        signs + self.reach_sends() + self.entity_sends() + self.address_sends()
     }
 
     /// What the person has to know of the password in it: at the end the request as it is
     /// goes out so often, and once more for a value that is refused in another way.
     pub(crate) fn warns(&self) -> Option<String> {
+        let unnamed = (!self.unnamed.is_empty()).then(|| {
+            let are = if self.unnamed.len() == 1 {
+                "is. If it"
+            } else {
+                "are. If one"
+            };
+            format!(
+                "Nothing says what {} {are} is a password, it goes out wrong too, and an \
+                 account can lock.",
+                listed(&self.unnamed)
+            )
+        });
+        let all = self.warns_of_secrets().into_iter().chain(unnamed);
+        Some(all.collect::<Vec<_>>().join(" ")).filter(|it| !it.is_empty())
+    }
+
+    fn warns_of_secrets(&self) -> Option<String> {
         let between = self.and_between(self.changed()) - self.changed();
         let as_it_is = AS_IT_IS + IF_IT_MOVES + between + TURNS - 1 + self.inputs.len();
         let as_it_is = as_it_is.min(self.sends());
@@ -832,7 +994,8 @@ impl Plan {
     fn usual(&self) -> usize {
         // An operator has a wrong value beside it.
         let signs = self.inputs.iter().map(Input::usual).sum::<usize>() + 2 * self.operators();
-        let changed = signs + self.usual_reach_sends() + self.address_sends();
+        let entities = self.usual_entity_sends();
+        let changed = signs + self.usual_reach_sends() + entities + self.usual_address_sends();
         AS_IT_IS + self.and_between(changed)
     }
 
@@ -1029,6 +1192,8 @@ enum Judged {
     /// It is worth to know, and no fault by itself: the words, and the answer.
     Told(String, Answer),
     Unclear(String),
+    /// Unclear as well, with the answer that a person can look at.
+    Once(String, Answer),
 }
 
 /// What two signs beside each other came to.
@@ -1054,6 +1219,8 @@ pub(super) const MOVES: &str = "the page changes by itself";
 const ANOTHER: &str = "the request as it is gets another answer now";
 pub(super) const IT_ANSWERS: &str = "the request as it is answers";
 const NOT_SURE: &str = "the check ended before it was sure";
+/// How the title of a redirect ends, behind the name of the value.
+const LEADS_AWAY: &str = " leads to another site";
 /// Then the value of a sign-in gets no other sign: the server has counted enough of them.
 const REFUSED: &str = "the server refuses it in another way by now";
 
@@ -1061,7 +1228,7 @@ fn short() -> String {
     random_name()[..5].to_string()
 }
 
-async fn a_second() {
+pub(super) async fn a_second() {
     // Hundreds of checks in the tests have a page that shows no time.
     #[cfg(test)]
     let waits = tests::WAITS.get();
@@ -1104,8 +1271,9 @@ pub(super) struct Asker {
     pub(super) silent: usize,
     /// The row of the last one, which it has without an answer too.
     last: Option<Uuid>,
-    /// With which statuses the server answered.
+    /// With which statuses the server answered, and how often with 201.
     statuses: HashSet<Option<u16>>,
+    created: usize,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
     /// The same for the request as it is, whatever is asked for between two of them.
@@ -1114,6 +1282,8 @@ pub(super) struct Asker {
     moves: Option<Arc<Moves>>,
     /// Why nothing can be said of what is asked for now.
     pub(super) doubt: Option<String>,
+    /// What came once and has to come again to count, in words, and the answer.
+    once: Option<(String, Answer)>,
     /// The answer to the request as it is, while a server is watched that can block or
     /// sign out the check: whatever came after that says nothing of a value.
     own: Option<Answer>,
@@ -1169,10 +1339,12 @@ impl Asker {
             silent: 0,
             last: None,
             statuses: HashSet::new(),
+            created: 0,
             by_status: None,
             settled: None,
             moves: None,
             doubt: None,
+            once: None,
             own: None,
             news: None,
             rows: Vec::new(),
@@ -1327,7 +1499,7 @@ impl Asker {
         let is_its_own = self.alike(&own, &answer, &NOTHING).await;
         match answer.status.unwrap_or_default() {
             _ if is_its_own == Some(true) => Ok(()),
-            _ if looks_signed_out(&answer) && !self.is_signed_out => Err(SIGNED_OUT.to_string()),
+            _ if looks_signed_out(&answer) && !self.is_signed_out => Err(self.signed_out().await),
             status if answer.status != own.status => Err(format!("{IT_ANSWERS} {status} now")),
             _ if is_its_own.is_none() => Err(self.unclear()),
             _ => {
@@ -1382,6 +1554,7 @@ impl Asker {
         record: TransactionRecord,
     ) -> Result<Option<Answer>, Ended> {
         self.statuses.insert(record.status);
+        self.created += usize::from(record.status == Some(201));
         if let Some(status @ (429 | 503)) = record.status {
             return Err(format!("the server answers {status}"));
         }
@@ -1393,6 +1566,15 @@ impl Asker {
             return Ok(None);
         }
         Ok(Some(Arc::new(record)))
+    }
+
+    /// What is left on the server: no check takes back what it made.
+    fn made(&self) -> String {
+        match self.created {
+            0 => String::new(),
+            1 => " 1 answer was 201, and what it made is still there.".to_string(),
+            times => format!(" {times} answers were 201, and what they made is still there."),
+        }
     }
 
     /// What is to say where nothing came of a request whose own answer is `base`: a server
@@ -1447,6 +1629,18 @@ impl Asker {
         like
     }
 
+    async fn signed_out(&self) -> Ended {
+        let Sender { state, session, .. } = &self.sender;
+        with_newer(
+            state,
+            session,
+            self.who,
+            &self.place,
+            SIGNED_OUT.to_string(),
+        )
+        .await
+    }
+
     pub(super) fn unclear(&mut self) -> String {
         self.doubt.take().unwrap_or_else(|| DIFFER.to_string())
     }
@@ -1462,7 +1656,7 @@ impl Asker {
             return Err(format!("{IT_ANSWERS} {status}"));
         }
         if looks_signed_out(&base) && !self.is_signed_out {
-            return Err(SIGNED_OUT.to_string());
+            return Err(self.signed_out().await);
         }
         if let Some(captured) = self.captured.clone() {
             if captured.status != base.status {
@@ -1543,7 +1737,11 @@ impl Run {
             Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
-                    says: format!("{}.", ended_early("", &why, self.asker.sent)),
+                    says: format!(
+                        "{}.{}",
+                        ended_early("", &why, self.asker.sent),
+                        self.asker.made()
+                    ),
                     checked: 0,
                     sent: self.asker.sent,
                     values: Vec::new(),
@@ -1623,9 +1821,6 @@ impl Run {
             None => self.last(reacts).await,
         };
         self.asker.looked = true;
-        if !self.plan.is_guarded {
-            self.asker.own = None;
-        }
         if let (Err(why), true) = (&last, self.asker.is_lost) {
             let sure = values.iter().take(self.asker.sure).map(|(name, _)| name);
             checked = sure.collect::<HashSet<_>>().len();
@@ -1638,8 +1833,22 @@ impl Run {
             stopped = last.err();
             last = Err(NOT_SURE.to_string());
         }
+        let (mut written, mut xml) = (HashMap::new(), OfEntities::default());
         if stopped.is_none() {
-            let (found, went) = self.addresses().await;
+            stopped = self.entities(&base, &mut xml).await.err();
+            proven.extend(xml.found.take().map(|(name, it)| (name, Some(it))));
+        }
+        if stopped.is_none() {
+            if !self.plan.is_guarded {
+                self.asker.own = None;
+            }
+            // Before the addresses go out: the scan of their rows asks what is proven.
+            for (_, judged) in &proven {
+                if let Some(Judged::Reacts(found)) = judged {
+                    written.insert(found.finding.id, self.write(found).await);
+                }
+            }
+            let (found, went) = self.addresses(xml.goes_on).await;
             proven.extend(found.into_iter().map(|(name, it)| (name, Some(it))));
             stopped = went.err();
         }
@@ -1659,7 +1868,10 @@ impl Run {
                 (Some(Judged::Reacts(found)), Ok(())) => {
                     let id = Some(found.shown_by.id);
                     value.number = number_of(&self.asker.sender.session, id).await;
-                    value.finding = self.write(&found).await;
+                    value.finding = match written.remove(&found.finding.id) {
+                        Some(its) => its,
+                        None => self.write(&found).await,
+                    };
                     (value.came, value.says) = (Came::Reacts, Some(found.says));
                     value.request = id;
                 }
@@ -1674,12 +1886,24 @@ impl Run {
                 (Some(Judged::Unclear(why)), _) => {
                     (value.came, value.says) = (Came::Unclear, Some(why));
                 }
+                (Some(Judged::Once(says, shown_by)), _) => {
+                    value.request = Some(shown_by.id);
+                    value.number = number_of(&self.asker.sender.session, value.request).await;
+                    (value.came, value.says) = (Came::Unclear, Some(says));
+                }
                 (None, _) => {}
             }
+            let came_once = value.came == Came::Unclear && value.request.is_some();
             match told.iter_mut().find(|it| it.name == value.name) {
                 Some(listed) if listed.came == Came::Nothing => *listed = value,
-                // Of a value that is told already, only a finding is news.
-                Some(_) if value.came != Came::Reacts => {}
+                // With what a person can look at, in place of a why alone.
+                Some(listed)
+                    if came_once && listed.came == Came::Unclear && listed.request.is_none() =>
+                {
+                    *listed = value;
+                }
+                // Of a value that is told already, only that and a finding is news.
+                Some(_) if value.came != Came::Reacts && !came_once => {}
                 _ => told.push(value),
             }
         }
@@ -1695,9 +1919,10 @@ impl Run {
         let done = format!("{checked} of {of}");
         let stopped = stopped.map(|why| ended_early(&done, &why, self.asker.sent));
         let mut says = in_words(self.plan.inputs.len(), &told, stopped, refusal);
-        if let Some(it) = self.plan.not_tried() {
+        for it in xml.says.into_iter().chain(self.plan.not_tried()) {
             says += &format!(" {it}.");
         }
+        says += &self.asker.made();
         Ok(Outcome {
             says,
             checked,
@@ -1710,8 +1935,8 @@ impl Run {
     /// turn comes, or the page is another one by now.
     async fn last(&mut self, reacts: bool) -> Result<(), String> {
         let times = if reacts { TURNS } else { 1 };
-        let addresses = self.plan.and_between(self.plan.address_sends());
-        let left = self.plan.sends() - addresses - self.asker.sent;
+        let later = self.plan.entity_sends() + self.plan.address_sends();
+        let left = self.plan.sends() - self.plan.and_between(later) - self.asker.sent;
         for _ in 0..times.min(left) {
             self.asker.look().await?;
         }
@@ -1789,10 +2014,9 @@ impl Run {
                 return Ok(Some(judged));
             }
         }
-        match input.part {
-            // The rule that judges a page knows no value of a path.
-            Part::Path => Ok(None),
-            _ => self.page(asked).await,
+        match input.can_come_back() {
+            true => self.page(asked).await,
+            false => Ok(None),
         }
     }
 
@@ -2151,6 +2375,7 @@ impl Run {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         }
     }
 
@@ -2188,19 +2413,45 @@ impl Run {
     }
 }
 
-/// The requests that the findings of this check are of. A Retest sends one again
-/// as the person or the agent, so its row has no note of this check, and the
-/// passive scan would say of it what the finding says.
-pub(crate) struct Retested(HashSet<[String; 5]>);
+/// The requests that the findings of the checks are of. A Retest sends one again
+/// as the person or the agent, so its row has no note of a check, and the passive
+/// scan would say of it what the finding says. The live scan, a rescan and the load
+/// of a journal all ask here, also for what the rows with a note show.
+#[derive(Default)]
+pub(crate) struct Retested {
+    asked: HashSet<[String; 5]>,
+    /// The endpoints and the names of the values that lead to another site.
+    leads: Vec<([String; 4], String)>,
+    /// What the other checks found.
+    others: Vec<ScannerFinding>,
+}
 
 impl Retested {
     pub(crate) async fn of(session: &SessionContext) -> Self {
-        let mut asked = HashSet::new();
-        for id in session.scanner.requests_of_inputs().await {
-            let record = session.store.get(id).await;
-            asked.extend(record.as_ref().map(Self::asked));
+        let mut all = Self::default();
+        for finding in session.scanner.of_checks().await {
+            let record = session.store.get(finding.record_id).await;
+            all.add(finding, record);
         }
-        Self(asked)
+        all
+    }
+
+    /// `record` is the row of the finding, with its body.
+    pub(crate) fn add(&mut self, finding: ScannerFinding, record: Option<TransactionRecord>) {
+        if finding.category != INPUTS {
+            self.others.push(finding);
+        } else if let Some(record) = record {
+            self.asked.insert(Self::asked(&record));
+            if let Some(name) = finding.title.strip_suffix(LEADS_AWAY) {
+                self.leads
+                    .push((Self::endpoint(&record), name.to_lowercase()));
+            }
+        }
+    }
+
+    fn endpoint(record: &TransactionRecord) -> [String; 4] {
+        let path = record.path.split('?').next().unwrap_or_default();
+        [&record.method, &record.scheme, &record.host, path].map(str::to_string)
     }
 
     fn asked(record: &TransactionRecord) -> [String; 5] {
@@ -2216,9 +2467,24 @@ impl Retested {
     }
 
     pub(crate) fn leave_out(&self, record: &TransactionRecord, found: &mut Vec<ScannerFinding>) {
+        found.retain(|it| {
+            !other_site::is_its_own(it, record, &self.others)
+                && !token::is_its_own(it, record, &self.others)
+        });
         let is_its_own = |it: &ScannerFinding| is_proved_by_inputs(it, record);
-        if found.iter().any(is_its_own) && self.0.contains(&Self::asked(record)) {
+        if found.iter().any(is_its_own) && self.asked.contains(&Self::asked(record)) {
             found.retain(|it| !is_its_own(it));
+        }
+        // An address at the OAST server in a value that is proven to lead away.
+        if record.notes.iter().any(|it| it == INPUTS_NOTE) {
+            let is_proven = |it: &ScannerFinding| {
+                let detail = it.detail.to_lowercase();
+                let mut leads = self.leads.iter();
+                leads.any(|(at, name)| {
+                    detail.contains(&format!("'{name}'")) && *at == Self::endpoint(record)
+                })
+            };
+            found.retain(|it| it.title != OPEN_REDIRECT || !is_proven(it));
         }
     }
 }
@@ -2290,6 +2556,7 @@ async fn checked(
     let mut answer = serde_json::json!({
         "session_id": session.id(),
         "number": plan.number,
+        "sign_in": plan.sign_in,
         "method": request.method,
         "host": plan.place,
         "path": request.path,
@@ -2306,7 +2573,7 @@ async fn checked(
         answer["values"] = plan.names().into();
         answer["left_out"] = plan.left_out.into();
         answer["can_change"] = plan.can_change().into();
-        answer["can_lock"] = can_lock(&plan.secrets).into();
+        answer["can_lock"] = plan.warns().is_some().into();
         answer["usual"] = plan.usual().into();
         answer["planned"] = plan.sends().into();
         return Ok(answer);

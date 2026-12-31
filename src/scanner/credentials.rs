@@ -22,6 +22,7 @@ use super::{
     words::{FirstWords, Of},
     ScannerFinding, Severity, MOST_SEARCHED,
 };
+use crate::agent::hidden::OF_FETCH;
 use crate::model::TransactionRecord;
 use crate::recon_sources::entity_decode;
 
@@ -735,6 +736,10 @@ pub(crate) fn named(text: &str) -> Vec<Range<usize>> {
     found.extend(beside.filter_map(|name| value_beside(text, name.range())));
     found.extend(secret_fields(text));
     found.extend(secret_cells(text));
+    found.retain(|at| {
+        let before = text[..at.start].trim_end_matches(|it: char| !it.is_ascii_alphanumeric());
+        !(OF_FETCH.contains(&&text[at.clone()]) && before.ends_with("credentials"))
+    });
     found
 }
 
@@ -1710,17 +1715,30 @@ fn says_what_it_is(value: &str) -> bool {
     FORM.is_match(value) || value.to_ascii_lowercase().contains("abcdefghij")
 }
 
-/// What the names in a source map tell, and the script without them does not.
+/// What the names in a source map tell, and the script without them does not. It
+/// takes the place of what the rules that go by a name found there. A key that a
+/// rule knows by its form is left to that one, which says whose it is.
 pub(super) fn in_a_source_map(
     record: &TransactionRecord,
     files: &[crate::source_maps::File],
+    findings: &mut Vec<ScannerFinding>,
 ) -> Option<ScannerFinding> {
     // What a browser may know, and code that runs on nobody's server.
     static OPEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)public|publishable|csrf|xsrf|captcha|maps|firebase|storage|cookie|header|anon|mock|fake|dummy|test|example")
             .expect("valid")
     });
-    let (mut says, mut found) = (Vec::new(), Vec::new());
+    const BY_NAME: [&str; 4] = [
+        super::PASSWORD,
+        super::API_KEY_PATTERN,
+        super::TOKEN_PATTERN,
+        SETTING,
+    ];
+    let of_the_form: Vec<_> = (findings.iter())
+        .filter(|it| it.category == "disclosure" && !BY_NAME.contains(&&*it.title))
+        .map(|it| it.evidence.clone())
+        .collect();
+    let (mut says, mut found, mut known) = (Vec::new(), Vec::new(), Vec::new());
     for file in files {
         let text = file.text.as_deref().unwrap_or("");
         if OPEN.is_match(&file.name) || file.name.contains(".stories.") {
@@ -1747,15 +1765,41 @@ pub(super) fn in_a_source_map(
             if !counts || OPEN.is_match(name) || value.as_str().contains("${") {
                 continue;
             }
+            let one = (upto_value, value.as_str().to_string());
+            if of_the_form.iter().any(|it| it.contains(&one.1)) {
+                known.push(one);
+                continue;
+            }
             says.push(format!("{} gives {name} a value in the code.", file.name));
-            found.push((upto_value, value.as_str().to_string()));
+            found.push(one);
         }
     }
     says.truncate(MOST);
     let detail = "The name says that it is a secret, and whoever loads the map has it.";
+    let mut severity = Severity::Medium;
+    // The evidence can end within the value: that of a setting has four of its bytes.
+    let shows = |evidence: &str, (name, value): &(&str, String)| {
+        let name = name.split(|it| !is_of_a_name(it)).next().unwrap_or(name);
+        value.get(..4).is_some_and(|start| {
+            evidence.match_indices(start).any(|(at, _)| {
+                let its = evidence[at..].trim_end_matches(['"', '\'', '`', '\\']);
+                its.starts_with(&**value) || value.starts_with(its) && evidence.starts_with(name)
+            })
+        })
+    };
+    findings.retain(|it| {
+        if !BY_NAME.contains(&&*it.title) {
+            return true;
+        }
+        let is_here = found.iter().any(|one| shows(&it.evidence, one));
+        if is_here {
+            severity = severity.clone().max(it.severity.clone());
+        }
+        !is_here && !known.iter().any(|one| shows(&it.evidence, one))
+    });
     of_passwords(
         record,
-        Severity::Medium,
+        severity,
         IN_A_MAP,
         &format!("{} {detail}", says.join(" ")),
         &found,

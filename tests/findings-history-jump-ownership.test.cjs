@@ -24,13 +24,13 @@ function element(id) {
     click() { if (!this.disabled) this.listeners.click?.({}); } };
 }
 function fixture() {
-  const reads = [], toasts = [], rendered = [], errors = [], findingLoads = [], paints = [], focuses = [];
+  const reads = [], toasts = [], rendered = [], errors = [], findingLoads = [], paints = [], focuses = [], offers = [];
   const timers = new Map(); let timerId = 0;
   const state = { activeSession: { id: 'session-a' }, activeTool: 'proxy', activeProxyTab: 'findings',
     selectedId: null, selectedRecord: null, sortKey: 'index', sortDirection: 'desc', filterSettings: {},
     items: [{ id: 'recent', sequence: 100 }], _itemsVersion: 0, historyPaging: { generation: 0, pageSize: 500, loading: false },
-    historyDirty: false };
-  const els = { findingsDetailJump: element(), findingsBody: element(), historyMeta: element(), historyTableBody: element(), searchInput: element() };
+    historyDirty: false, historySince: new Map() };
+  const els = { findingsDetailJump: element(), findingsBody: element(), historyMeta: element(), historyTableBody: element(), searchInput: element(), methodFilter: element() };
   els.historyMeta.textContent = 'Newer history';
   els.findingsBody.querySelector = els.historyTableBody.querySelector = () => null;
   els.findingsDetailJump.dataset.recordId = record.id;
@@ -48,7 +48,7 @@ function fixture() {
     'resetSessionScopedUiState', 'applyWorkspaceState', 'workspaceSnapshotMatchesActiveSession', 'createHistoryPagingState',
     'resetFindingsUiState', 'clearFindingDetail', 'setFindingDetailActionsEnabled', 'updateFindingsSelection',
     'selectHistoryTransaction', 'canReuseSelectedHistoryRecord', 'historyRecordSummarySignature', 'clearHttpHistorySelectionPreview',
-    'toggleSort'];
+    'toggleSort', 'showHiddenByFilter', 'clearHistoryFilters', 'clearedHistoryFilters', 'typedHistoryQuery', 'openTypedRequest', 'createDefaultFilterSettings', 'historySince'];
   const c = loadFunctions(names, { state, els, proxyTabs, workspaceLoaded: true, workspaceStateGeneration: 7, _historyDetailGeneration: 0,
     _historyPagingGeneration: 0, _historyBackfillTimer: 0, HTTP_HISTORY_PAGE_SIZE: 500, URLSearchParams,
     findingsData: [finding], selectedFindingId: finding.id, findingsLoadPromise: null, findingsLoadSessionId: null,
@@ -76,7 +76,9 @@ function fixture() {
     scheduleHistoryDetailLoading() {}, observeAnnotationRevision() {}, renderDetail: value => rendered.push(value.id),
     renderEmptyDetail: () => rendered.push('EMPTY'), renderHistory() { paints.push('history'); }, focusHistoryRecord(id) { focuses.push(id); },
     prepareHistoryItem() {}, invalidateVisibleEntriesCache() {},
-    showToast: message => toasts.push(message),
+    showToast: message => toasts.push(message), hiddenByFilterToast: null, HTTP_COLOR_TAG_ORDER: [],
+    showActionToast(message, label, action) { toasts.push(message); offers.push({ label, press: action }); return { remove() { offers.shift(); } }; },
+    syncColorTagFilterUI() {}, syncHttpInScopePill() {},
     fetch(url, options) {
       assert.equal(options, undefined, 'No writes are permitted; all fetches are fake GET reads.');
       if (url.startsWith('/api/findings')) {
@@ -148,7 +150,7 @@ function fixture() {
     c.replaceHistoryItemsForGap([{ id: 'recent', sequence: 100 }]);
   }
   return { c, state, els, reads, toasts, rendered, errors, findingLoads, clickJump, returnToFindings, finishDetail, snapshot,
-    clickHistory, doubleClickFinding, reset, paints, focuses, sortHeader };
+    clickHistory, doubleClickFinding, reset, paints, focuses, sortHeader, offers };
 }
 async function pendingReveal(f, stage = 'headers') {
   f.clickJump(); await f.finishDetail(0);
@@ -229,6 +231,40 @@ for (const outcome of ['success', 'network failure', 'JSON failure', 'HTTP failu
     if (outcome !== 'success') { await newerJump(f); assert.equal(f.state.selectedId, record.id); }
   });
 }
+// HTTP was on screen without the request, and nothing there led to it.
+test('a request that a filter hides comes into view once the person clears the filters', async () => {
+  const f = fixture(), { state, els } = f, lists = [];
+  f.c.loadTransactions = async () => { lists.push(f.c.buildTransactionsPageUrl()); };
+  const filters = { ...f.c.createDefaultFilterSettings(), inScopeOnly: true, port: '8443', searchTerm: 'orders' };
+  const hide = () => {
+    Object.assign(state, { query: 'orders', method: 'POST', filterSettings: filters });
+    [els.searchInput.value, els.methodFilter.value] = ['orders', 'POST'];
+    state.historySince.set('session-a', '2026-12-31T00:00:00Z');
+  };
+  hide(); f.clickJump(); await f.finishDetail(0);
+  assert.match(f.reads[1].url, /[?&]q=orders&method=POST&since=.*hidden_extensions=.*port=8443/);
+  f.reads[1].resolve(response({ items: [] })); await tick();
+  assert.deepEqual([f.toasts, f.offers.map(({ label }) => label)], [['A filter hides this request.'], ['Clear filters']]);
+  assert.deepEqual([state.query, state.method, state.filterSettings, lists], ['orders', 'POST', filters, []], 'nothing goes without the button');
+  f.offers[0].press(); await tick(); await f.finishDetail(2);
+  assert.deepEqual([els.searchInput.value, els.methodFilter.value, state.historySince.size, lists.length], ['', '', 0, 1]);
+  // What a new session hides is a filter as well.
+  for (const url of [lists[0], f.reads[3].url]) assert.doesNotMatch(url, /[?&](q|method|since|in_scope_only|port|advanced_search|hidden_extensions|hide_browser_requests)=/);
+  f.reads[3].resolve(response(page)); await tick();
+  assert.deepEqual([state.selectedId, f.focuses], [record.id, [record.id]]);
+
+  // The next one stands in for the last, and in another session it does nothing.
+  hide(); f.c.replaceHistoryItemsForGap([]); f.c.jumpToTransaction(record.id); await f.finishDetail(4);
+  f.reads[5].resolve(response({ items: [] })); await tick();
+  assert.equal(f.offers.length, 1);
+  state.activeSession = { id: 'session-b' }; await f.offers[0].press();
+  assert.deepEqual([state.query, f.reads.length], ['orders', 6]);
+});
+test('no filter is to blame for a CONNECT tunnel that is not in the list', async () => {
+  const f = fixture(); f.clickJump(); f.reads[0].resolve(response({ ...record, method: 'CONNECT' })); await tick();
+  f.reads[1].resolve(response({ items: [] })); await tick();
+  assert.deepEqual([f.toasts, f.offers], [['HTTP does not list CONNECT tunnels.'], []]);
+});
 for (const stage of ['headers', 'JSON']) test(`newer Jump retires old transaction detail ${stage} before reveal`, async () => {
   const f = fixture(); f.clickJump(); let pending = f.reads[0];
   if (stage === 'JSON') { const body = deferred(); pending.resolve({ ok: true, json: () => body.promise }); pending = body; await tick(); }
@@ -246,9 +282,16 @@ test('loaded record jump needs no reveal page and preserves existing boundary-ke
   f.clickJump(); f.reads[0].resolve(response(record)); await tick();
   assert.equal(f.reads.length, 1); assert.equal(f.state.selectedId, record.id); assert.deepEqual(f.focuses, [record.id]);
 });
-for (const invalid of ['sort', 'sequence']) test(`current unavailable ${invalid} retains its explanatory toast`, async () => {
-  const f = fixture(); if (invalid === 'sort') f.state.sortKey = 'host';
-  f.clickJump(); f.reads[0].resolve(response(invalid === 'sequence' ? { ...record, sequence: -1 } : record)); await tick();
+test('a jump out of another order shows the request in that of #, and says so', async () => {
+  const f = fixture(); f.state.sortKey = 'host'; f.c.scheduleUiSettingsSave = () => {};
+  f.clickJump(); f.reads[0].resolve(response(record)); await tick();
+  f.reads[1].resolve(response({ items: [record], has_more: false })); await tick();
+  assert.equal(f.state.sortKey, 'index'); assert.equal(f.state.selectedId, record.id);
+  assert.deepEqual(f.focuses, [record.id]); assert.equal(f.toasts.length, 1); assert.equal(f.state.historyPaging.loading, false);
+});
+test('current unavailable sequence retains its explanatory toast', async () => {
+  const f = fixture();
+  f.clickJump(); f.reads[0].resolve(response({ ...record, sequence: -1 })); await tick();
   assert.equal(f.reads.length, 1); assert.equal(f.state.selectedId, null); assert.equal(f.toasts.length, 1);
 });
 test('generic page caller without an owner keeps current HTTP error feedback', async () => {

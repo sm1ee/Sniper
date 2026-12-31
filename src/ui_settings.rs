@@ -270,6 +270,7 @@ pub struct HttpFilterSettingsSnapshot {
     pub status: HttpStatusFilterSnapshot,
     pub hidden_extensions: String,
     pub hide_browser_requests: bool,
+    pub hide_sent_by_checks: bool,
     pub port: String,
     pub color_tags: Vec<String>,
 }
@@ -289,6 +290,7 @@ impl Default for HttpFilterSettingsSnapshot {
             status: HttpStatusFilterSnapshot::default(),
             hidden_extensions: "png,ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif".to_string(),
             hide_browser_requests: true,
+            hide_sent_by_checks: false,
             port: String::new(),
             color_tags: Vec::new(),
         }
@@ -323,6 +325,7 @@ impl HttpFilterSettingsSnapshot {
                 HTTP_FILTER_TEXT_MAX_CHARS,
             ),
             hide_browser_requests: self.hide_browser_requests,
+            hide_sent_by_checks: self.hide_sent_by_checks,
             port: trim_to_char_limit(self.port.trim(), HTTP_FILTER_TEXT_MAX_CHARS),
             color_tags,
         }
@@ -2072,6 +2075,7 @@ mod tests {
         snapshot.http_filter_settings.status.redirect = false;
         snapshot.http_filter_settings.hidden_extensions = "png,jpg".to_string();
         snapshot.http_filter_settings.hide_browser_requests = false;
+        snapshot.http_filter_settings.hide_sent_by_checks = true;
         snapshot.http_filter_settings.port = "443".to_string();
         snapshot.http_filter_settings.color_tags =
             vec!["red".to_string(), "blue".to_string(), "red".to_string()];
@@ -2150,6 +2154,7 @@ mod tests {
         assert!(!persisted.http_filter_settings.status.redirect);
         assert_eq!(persisted.http_filter_settings.hidden_extensions, "png,jpg");
         assert!(!persisted.http_filter_settings.hide_browser_requests);
+        assert!(persisted.http_filter_settings.hide_sent_by_checks);
         assert_eq!(persisted.http_filter_settings.port, "443");
         assert_eq!(
             persisted.http_filter_settings.color_tags,

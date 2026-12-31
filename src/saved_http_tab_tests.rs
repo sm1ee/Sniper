@@ -350,6 +350,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
+        edit: None,
     };
     let finding_id = finding.id;
     session.scanner.push(finding).await;
@@ -855,18 +856,16 @@ async fn saved_http_tab_precommit_disk_failure_preserves_memory_revision_and_rea
         .await
         .unwrap();
     assert_eq!(stream.status(), StatusCode::OK);
-    // A stream begins with what the agent has said and how many OAST callbacks
-    // there are, in either order: nothing and none here.
-    let mut first = Vec::new();
-    for _ in 0..2 {
+    // A stream begins with what the agent has said, how many OAST callbacks
+    // there are and that the sequences can be read, in any order.
+    let mut first = String::new();
+    while !["agent", "oast", "sequences"]
+        .iter()
+        .all(|event| first.contains(&format!("event: {event}\n")))
+    {
         let chunk = tokio::time::timeout(Duration::from_secs(30), stream.chunk()).await;
-        first.extend(chunk.unwrap().unwrap().unwrap());
+        first += std::str::from_utf8(&chunk.unwrap().unwrap().unwrap()).unwrap();
     }
-    let first = String::from_utf8(first).unwrap();
-    assert!(
-        first.contains("event: agent") && first.contains("event: oast"),
-        "{first}"
-    );
     let mut events = session.workspace.subscribe();
     let path = session.storage_dir().join("workspace.json");
     let backup = session.storage_dir().join("workspace.before-test");

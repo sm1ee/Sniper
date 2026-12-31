@@ -45,7 +45,7 @@ const AN_ADDRESS_INSIDE: &str = r"(?i)(?:://(?:[^/@]*@)?|^)(?:(?:127|10|192\.168
 
 const CLOUD: &str = "Metadata of a cloud server in response";
 const CLOUD_IS: &str = "The server asked its cloud what it is, at an address of the request, and the answer has it (SSRF). The same address gives out the keys that the server signs in to the cloud with.";
-const SYSTEM_FILE: &str = "File of the system in response";
+pub(super) const SYSTEM_FILE: &str = "File of the system in response";
 const SYSTEM_FILE_IS: &str = "This is a file of the server's system. Whatever gave it reads any file that the app can: look for its settings, and for its source code.";
 const COMMAND: &str = "Output of a command in response";
 const COMMAND_IS: &str = "The server ran a command that the request sent.";

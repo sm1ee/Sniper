@@ -17,7 +17,7 @@ use crate::{
     model::{BodyEncoding, HeaderRecord, WebSocketFrameDirection, WebSocketFrameKind},
     proxy::{
         connected_note, open_upstream_websocket, websocket_name_at_address,
-        UpstreamWebSocketConnectError,
+        websocket_server_and_path, UpstreamWebSocketConnectError,
     },
     session::SessionContext,
     upstream_proxy::led_elsewhere,
@@ -381,7 +381,7 @@ impl WsReplayStore {
         proxy: crate::upstream_proxy::UpstreamProxy,
         log_in: Option<Arc<SessionContext>>,
     ) -> Result<()> {
-        let server: http::Uri = url.parse().context("invalid WebSocket URL")?;
+        let (server, path) = websocket_server_and_path(url).context("invalid WebSocket URL")?;
         let authority = server
             .authority()
             .map_or("", |authority| authority.as_str());
@@ -422,7 +422,7 @@ impl WsReplayStore {
 
         // Connect in the background
         let connections = Arc::clone(&self.connections);
-        let url = url.to_string();
+        let (url, path) = (url.to_string(), path.to_string());
         tokio::spawn(Abortable::new(
             async move {
                 let name = websocket_name_at_address(&server, &handshake);
@@ -431,6 +431,7 @@ impl WsReplayStore {
                 let came = Default::default();
                 let opened = open_upstream_websocket(
                     &server,
+                    &path,
                     (&handshake, &[]),
                     &came,
                     upstream_insecure,
@@ -1472,6 +1473,36 @@ mod tests {
             assert_eq!(received, vec!["hello"; usize::from(error.is_none())]);
             store.remove(id).await;
         }
+    }
+
+    // A path with a blank was refused, which Replay sends in a request of HTTP.
+    #[tokio::test]
+    async fn the_path_goes_out_as_it_is_written() {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = WsReplayStore::new();
+        let connect = |path: &str| {
+            let url = format!("ws://{addr}{path}");
+            let (id, store) = (Uuid::new_v4(), &store);
+            async move {
+                let (none, proxy) = (Vec::new(), Default::default());
+                store.connect(id, id, &url, none, false, proxy, None).await
+            }
+        };
+        for (path, sent) in [
+            ("/a b?q=c d", "/a b?q=c d"),
+            ("/a%20b?q=<한>", "/a%20b?q=<한>"),
+            ("", "/"),
+        ] {
+            connect(path).await.unwrap();
+            let accepted = tokio::time::timeout(Duration::from_secs(30), listener.accept());
+            let mut lines = BufReader::new(accepted.await.unwrap().unwrap().0).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            assert_eq!(line, format!("GET {sent} HTTP/1.1"));
+        }
+        assert!(connect("/a\r\nX: 1").await.is_err());
     }
 
     #[tokio::test]

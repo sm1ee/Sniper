@@ -110,6 +110,8 @@
     let selected = null, shown = "";
     // What the dialog was opened for, and what the server counted.
     let asked = null;
+    // Who was asked last, by session: mostly the next request is for the same.
+    const ticked = new Map();
 
     async function call(path, body) {
       const response = await app.request(path, body && {
@@ -159,7 +161,7 @@
         const counts = await call("/api/access/checks", { session_id: mine.session, requests, preview: true });
         if (asked !== mine || mine.requests !== requests) return;
         mine.counts = counts;
-        const on = new Map(boxes().map((box) => [box.value, box.checked]));
+        const on = new Map([...(ticked.get(mine.session) || []), ...boxes().map((box) => [box.value, box.checked])]);
         els.Whom.replaceChildren(
           element("span", "", "Send as"),
           ...counts.accounts.map((name) => box(`as:${name}`, name, on.get(`as:${name}`) || false)),
@@ -207,7 +209,7 @@
     async function start() {
       const mine = asked;
       if (!mine || els.Start.disabled) return;
-      const on = boxes().filter((box) => box.checked).map((box) => box.value);
+      const ticks = boxes().map((box) => [box.value, box.checked]), on = ticks.filter(([, checked]) => checked).map(([value]) => value);
       mine.busy = true;
       drawForm();
       try {
@@ -216,6 +218,7 @@
           as: on.filter((value) => value.startsWith("as:")).map((value) => value.slice(3)),
           ...(on.includes(CACHE) && { through_cache: true }),
         });
+        ticked.set(mine.session, new Map([...(ticked.get(mine.session) || []), ...ticks]));
         if (asked === mine) close();
         if (mine.session === app.sessionId()) await openCheck(check.id);
       } catch (error) {
@@ -379,6 +382,12 @@
       compare();
     }
 
+    // The request of the answer that is marked.
+    function marked() {
+      const row = open?.rows.find((it) => it.request === selected?.request);
+      return row && (answerAt(row, selected.column)?.request || row.request);
+    }
+
     function closeDetail() {
       selected = null;
       drawRows();
@@ -405,8 +414,9 @@
         if (mine !== loads || its !== session) return;
         if (!same && next?.id !== open?.id) {
           selected = null;
-          // With nobody else asked nothing can stand out, but for a cache.
-          all = next ? !next.accounts.length && !next.through_cache : null;
+          // With nobody else asked nothing can stand out, but for a cache. And one
+          // endpoint has nothing to stand out from: its answers are what was asked.
+          all = next ? next.endpoints === 1 || (!next.accounts.length && !next.through_cache) : null;
           sort = { key: "", direction: "asc" };
         }
         if (!same) {
@@ -433,21 +443,26 @@
       drawHead();
       drawRows();
     });
-    els.Rows.addEventListener("click", (event) => {
-      const row = event.target.closest("[data-request]");
-      if (row) select(row.dataset.request, event.target.closest("[data-column]")?.dataset.column);
-    });
-    els.Rows.addEventListener("contextmenu", (event) => {
+    // Marks the cell under the pointer. On an answer it is about the request
+    // that got it, and else about that of the row.
+    function pressed(event) {
       const line = event.target.closest("[data-request]");
-      if (!line) return;
-      event.preventDefault();
+      if (!line) return null;
       const column = event.target.closest("[data-column]")?.dataset.column;
       select(line.dataset.request, column);
-      const row = open.rows.find((it) => it.request === line.dataset.request);
-      // On an answer it is about the request that got it.
-      const answer = column && answerAt(row, column);
-      if (answer?.request) app.menu(event, answer.request, { method: row.method, status: answer.status });
-      else app.menu(event, row.request);
+      const row = open.rows.find((it) => it.request === line.dataset.request), answer = column && answerAt(row, column);
+      return answer?.request ? [answer.request, { method: row.method, status: answer.status }] : [row.request];
+    }
+    els.Rows.addEventListener("click", (event) => {
+      const at = pressed(event);
+      // The first click has drawn the row anew, so no dblclick comes from it.
+      if (at && event.detail === 2) app.jump(at[0]);
+    });
+    els.Rows.addEventListener("contextmenu", (event) => {
+      const at = pressed(event);
+      if (!at) return;
+      event.preventDefault();
+      app.menu(event, ...at);
     });
     els.Views.addEventListener("click", (event) => {
       const tab = event.target.closest("[data-access-view]");
@@ -495,7 +510,7 @@
       else if (!was) load();
     }
 
-    return { ask, close, openCheck, refresh: () => visible && load(), setVisible, syncSession };
+    return { ask, close, marked, openCheck, refresh: () => visible && load(), setVisible, syncSession };
   }
 
   const api = { answerAt, cellOf, columnOf, countsLine, createController, leftOutLine, nothingLine, sortRows };

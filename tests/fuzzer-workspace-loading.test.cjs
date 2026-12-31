@@ -58,7 +58,8 @@ function fixture() {
     vm.runInContext(source(name), f.context);
   }
   vm.runInContext(appSource.match(/^class WorkspaceSessionMismatchError[^]*?^\}/m)[0], f.context);
-  f.context.keepUnsavedEdits = f.context.showSearches = f.context.restoreUnsavedEdits = () => {};
+  f.context.keepPlace = f.context.keepUnsavedEdits = f.context.showSearches = f.context.restoreUnsavedEdits = () => {};
+  f.context.loadTransactionsWhereLeft = () => f.context.loadTransactions(false);
   f.context.loadSessions = async () => { f.state.activeSession = { id: 'session-b' }; };
   f.context.renderToolPanels = () => f.context.renderFuzzer();
   f.state.activeTool = 'fuzzer'; f.state.fuzzerPayloadsText = '';

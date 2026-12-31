@@ -1303,3 +1303,24 @@ async fn a_1xx_that_goes_no_further_is_in_a_note() {
     let row = proxy.replay("http", site).await;
     assert!(row.notes.iter().any(|it| it == early), "{:?}", row.notes);
 }
+
+// The library that reads an answer gives such words as none at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_words_beside_a_status_pass_in_any_letters() {
+    let proxy = Proxy::start("reason").await;
+    let hints = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+    for (path, before, line) in [
+        ("/korean", "", "HTTP/1.1 200 정상"),
+        ("/behind-hints", hints, "HTTP/1.1 404 페이지 없음"),
+        ("/mixed", "", "HTTP/1.1 200 OK 정상"),
+        ("/none", "", "HTTP/1.1 200 "),
+    ] {
+        let answer = format!("{before}{line}\r\nContent-Length: 2\r\n\r\nok");
+        let site = answers_early(answer).await;
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}{path} HTTP/1.1\r\nHost: {site}\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        let head = read_head(&mut client).await;
+        assert_eq!(head.split("\r\n").next(), Some(line), "{path}");
+    }
+}

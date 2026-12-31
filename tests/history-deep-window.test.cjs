@@ -51,7 +51,7 @@ function fixture({ total, sortKey = "index" }) {
   // the tie is broken by age.
   const server = { records: Array.from({ length: total }, (_, index) => record(total - index)), requests: [] };
   const dom = table();
-  const timers = [];
+  const timers = [], hidden = [];
   const state = {
     items: [], selectedId: null, selectedRecord: null, _itemsVersion: 0, sortKey, sortDirection, method: "", query: "",
     activeTool: "proxy", activeProxyTab: "http-history",
@@ -62,7 +62,7 @@ function fixture({ total, sortKey = "index" }) {
     "loadTransactions", "fetchTransactionPage", "createHistoryPagingState", "resetHistoryScrollPosition",
     "renderHistory", "renderHistoryVirtual", "scheduleHistoryBackfill", "clearHistoryBackfill",
     "loadMoreTransactions", "loadNewerTransactions", "mergeHistoryItems", "replaceHistoryItemsForGap",
-    "trimHistoryCache", "adjustHistoryScrollAfterHeadTrim", "holdHistoryScroll", "heldHistoryRange", "keepEvictedSelection",
+    "trimHistoryCache", "adjustHistoryScrollAfterHeadTrim", "holdHistoryScroll", "heldHistoryRange", "keepPlace", "loadTransactionsWhereLeft", "keepEvictedSelection",
     "reconcileHistorySelectionAfterTrim", "moveHistorySelectionIfMissing", "rebuildHistoryItemIndex",
     "getHistoryItem", "jsonArray", "canUseSequenceCursorForHistoryPaging", "canMergeRecentTransactions",
     "updateHistoryPagingCursor", "refreshHistoryPagingCursorFromItems", "isKnownCount", "getVisibleEntries",
@@ -76,13 +76,14 @@ function fixture({ total, sortKey = "index" }) {
     HTTP_HISTORY_PAGE_SIZE: PAGE, HTTP_HISTORY_MAX_LOADED_ITEMS: CAP, HTTP_HISTORY_BACKFILL_DELAY_MS: 80,
     HTTP_HISTORY_SCROLL_PREFETCH_ROWS: 120, HISTORY_BUFFER_ROWS: 30,
     measuredHistoryRowHeight: ROW, HISTORY_ROW_HEIGHT: ROW,
+    sessionPlaces: new Map(), selectedFindingId: null,
     _historyBackfillTimer: 0, _searchActiveUntil: 0, _historyFullLoadInFlight: 0, _historyPagingGeneration: 0,
     _incrementalTimer: 0, _transactionDeltaTimer: 0, _pendingTransactionSummaries: [], refreshTimer: null,
     buildTransactionsPageUrl: (query) => query,
     fetch: async (query) => {
       const { offset = 0, limit, beforeSequence = null, afterSequence = null } = query;
       server.requests.push({ offset, limit, beforeSequence, afterSequence });
-      const all = server.records;
+      const all = server.records.filter((row) => row.sequence !== server.hidden);
       const inRange = all.filter((row) => (beforeSequence == null || row.sequence < beforeSequence)
         && (afterSequence == null || row.sequence > afterSequence));
       // Newer rows are the ones next to the cursor, not the newest of all.
@@ -100,14 +101,15 @@ function fixture({ total, sortKey = "index" }) {
     },
     countHiddenConnectItems: () => 0, describeHttpFilters: () => [], renderSortHeaders: noop,
     getHistoryRowHeight: () => ROW, renderHistoryCell: () => "", escapeHtml: String,
-    clearHttpHistorySelectionPreview: noop, isSessionEmpty: () => false, historyEmptyMessage: () => "",
+    clearHttpHistorySelectionPreview: () => { state.selectedId = null; }, isSessionEmpty: () => false, historyEmptyMessage: () => "",
     mountBrowserLaunchers: noop, prepareHistoryItem: noop, applyPendingAnnotationsToItems: noop, releaseDetachedHistoryNoteEdits: noop,
     precomputeItemIndexes: () => c.rebuildHistoryItemIndex(), renderEmptyDetail: noop, showToast: noop,
     summaryMatchesActiveHistoryFilters: () => true, canReuseSelectedHistoryRecord: () => true,
     selectHistoryTransaction: async (id) => { state.selectedId = id; }, loadTransactionDetail: async () => null,
-    currentSessionId: () => "session-a", createHistoryQueryState: () => ({ query: state.query }),
-    historyQuerySignature: (query = { query: state.query }) => JSON.stringify(query),
-    isCurrentHistoryQuerySignature: (signature) => signature === JSON.stringify({ query: state.query }),
+    showHiddenByFilter: ({ id }) => hidden.push(id), scheduleUiSettingsSave: noop,
+    currentSessionId: () => "session-a", createHistoryQueryState: () => ({ query: state.query, sortKey: state.sortKey, sortDirection: state.sortDirection }),
+    historyQuerySignature: (query = c.createHistoryQueryState()) => JSON.stringify(query),
+    isCurrentHistoryQuerySignature: (signature) => signature === c.historyQuerySignature(),
   });
   const settle = async () => {
     for (let round = 0; round < 40; round += 1) {
@@ -163,7 +165,7 @@ function fixture({ total, sortKey = "index" }) {
     const gap = shown.findIndex((sequence, index) => sequence !== all[from + index]);
     assert.equal(gap, -1, `#${shown[gap]} stands directly under #${shown[gap - 1]}`);
   }
-  return { c, state, server, dom, settle, ids, top, scrollTo, scrollPastFirstPages, scrollToNewest, capture, captureMeanwhile, update, assertNoGap };
+  return { c, state, server, hidden, dom, settle, ids, top, scrollTo, scrollPastFirstPages, scrollToNewest, capture, captureMeanwhile, update, assertNoGap };
 }
 
 test("the list keeps two pages, and the server gives that many in one answer", () => {
@@ -230,6 +232,28 @@ test("a new request does not move the rows somebody reads, and shows at the top"
   assert.equal(f.top(), 305);
 });
 
+test("a jump out of another order goes back to that of #, but not for a request that a filter hides", async () => {
+  const f = fixture({ total: 2300, sortKey: "host" });
+  await f.c.loadTransactions();
+  await f.settle();
+  f.state.selectedId = "r40";
+  assert.equal(f.ids().includes(40), false);
+  f.server.hidden = 40;
+  assert.equal(await f.c.ensureHistoryWindowContainsRecord(record(40)), false);
+  assert.deepEqual(f.hidden, ["r40"]);
+  assert.equal(f.state.sortKey, "host");
+  f.server.hidden = null;
+  f.state.selectedId = "r40";
+  assert.equal(await f.c.ensureHistoryWindowContainsRecord(record(40)), true);
+  await f.settle();
+  assert.deepEqual([f.state.sortKey, f.state.sortDirection], ["index", "desc"]);
+  assert.ok(f.ids().includes(40));
+  assert.equal(f.state.selectedId, "r40");
+  f.assertNoGap();
+  await f.scrollToNewest();
+  assert.equal(f.top(), 2300);
+});
+
 test("a jump to an old request leaves out nothing around it", async () => {
   const f = fixture({ total: 2300 });
   await f.c.loadTransactions();
@@ -267,6 +291,45 @@ test("a reload keeps the place in the list", async () => {
   await f.c.loadTransactions(true, { resetScroll: true });
   await f.settle();
   assert.equal(f.top(), 2303);
+});
+
+for (const [name, total, deep] of [["", 300, false], [", far down a long list", 2300, true]]) {
+  test(`a session that is back on screen shows the request that was read, where it stood${name}`, async () => {
+    const f = fixture({ total });
+    await f.c.loadTransactions();
+    if (deep) await f.scrollPastFirstPages();
+    await f.scrollTo(Math.round(f.dom.max() / 2) + 5);
+    const [top, offset] = [f.top(), f.dom.shell.scrollTop % ROW];
+    f.state.selectedId = `r${top - 3}`;
+    // The window goes to another session, which empties the list.
+    f.c.keepPlace();
+    f.state.items = [];
+    f.state.selectedId = null;
+    f.state.historyPaging = { ...f.c.createHistoryPagingState(), querySignature: "the search of the other session" };
+    f.state._itemsVersion += 1;
+    f.c.invalidateVisibleEntriesCache();
+    f.c.renderHistory();
+    f.dom.shell.scrollTop = 0;
+    f.server.records.unshift(...[3, 2, 1].map((more) => record(total + more)));
+    await f.c.loadTransactionsWhereLeft();
+    await f.settle();
+    assert.equal(f.state.selectedId, `r${top - 3}`);
+    assert.equal(f.top(), top);
+    assert.equal(f.dom.shell.scrollTop % ROW, offset);
+    f.assertNoGap();
+  });
+}
+
+test("a session that was left at the top of its list goes on with the newest", async () => {
+  const f = fixture({ total: 300 });
+  await f.c.loadTransactionsWhereLeft();
+  assert.equal(f.state.selectedId, "r300", "one that was not on screen yet begins at the first row");
+  f.c.keepPlace();
+  f.server.records.unshift(record(301));
+  await f.c.loadTransactionsWhereLeft();
+  await f.settle();
+  assert.equal(f.top(), 301);
+  assert.equal(f.state.selectedId, "r300");
 });
 
 test("a reload at the top of a long list shows the new requests, and goes on following", async () => {

@@ -39,7 +39,7 @@ function fixture(findings) {
     currentSessionId: () => f.session,
     displayHost: (host) => host, findingCategoryName: (name) => name, formatCappedCount: (count) => String(count), retainedEntriesCap: () => null,
     updateFindingsLimitNote() {}, refreshHistoryFindings() { f.marked = c.findingsData.map((it) => it.id); }, updateCategoryFilter() {},
-    renderFindingsVirtual() {}, writeRows() {}, updateFindingsSelection() {},
+    renderFindingsVirtual() {}, writeRows(_body, rows) { f.says = rows.replace(/<[^>]*>/g, ""); }, updateFindingsSelection() {},
     clearFindingDetail() { c.selectedFindingId = null; },
     loadFindingDetail(id) { f.read.push(id); },
     openReplayStripMenu: (_event, items) => { f.menu = items; },
@@ -241,6 +241,23 @@ test("the hidden ones are in the same list until the last is shown again", async
   assert.equal(f.els.findingsDetailHide.textContent, "Hide");
 });
 
+// "No findings yet" stood there while ⋯ had "Hidden (1)…", and for a moment at
+// each change of the session.
+test("a list without a finding says why, and nothing before it was read", async () => {
+  const f = fixture([finding("a"), finding("b")]);
+  f.c.renderFindings();
+  assert.equal(f.says, "");
+  await f.c.loadFindings();
+  await f.c.hideFindings(["a", "b"]);
+  assert.equal(f.says, "2 findings are hidden.");
+  [f.hidden, f.shown] = [[f.hidden[0]], []];
+  await f.c.loadFindings();
+  assert.equal(f.says, "1 finding is hidden.");
+  f.hidden = [];
+  await f.c.loadFindings();
+  assert.match(f.says, /^No findings yet: /);
+});
+
 test("Undo goes to the session it was hidden in, and leaves the list on screen alone", async () => {
   const f = fixture([finding("a")]);
   await f.c.loadFindings();
@@ -290,4 +307,49 @@ test("Add finding… sends what was written, once, and stays open when it was re
     session_id: "session-a", record_id: "record", title: "Any order can be read", severity: "medium", detail: "No owner check.",
   }]);
   assert.deepEqual([f.told, f.closed], [["Finding added"], 1]);
+});
+
+test("Edit… sends what was changed alone, and reads the list again", async () => {
+  const saved = { id: "a", record_id: "r-a", rule_id: "", category: "header", severity: "medium", title: "Missing header", detail: "The rule says this.", note: "Ask Bob." };
+  const own = { ...saved, id: "b", rule_id: "agent:you", category: "you", title: "A guess", detail: "At first sight.", note: undefined };
+  const control = () => ({ value: "", focused: 0, focus() { this.focused += 1; }, addEventListener() {} });
+  const open = async (finding, change, state = {}) => {
+    const f = { sent: [], told: [], loads: 0, closed: 0 };
+    const elements = { title: control(), severity: control(), note: control() }, about = {};
+    const button = { classList: { add() {}, remove() {} } }, form = { elements, querySelector: () => button, addEventListener() {} };
+    const backdrop = { querySelector: (what) => ({ form, ".at-once-what": about })[what] || { addEventListener() {} } };
+    const c = loadFunctions(["editFinding", "askForFinding", "isAddedFinding", "saveFindingEdit", "withButtonProgress", "requireOkResponse", "sessionQueryPath", "severityLabel"], {
+      BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, URLSearchParams, findingsLoadGeneration: 1, findingsLoadPromise: {},
+      SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 }, handleFindingActionError: (error) => { throw error; },
+      state, document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null,
+      openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
+      showToast: (message) => f.told.push(message),
+      async loadFindings() { assert.equal(c.findingsLoadPromise, null); f.loads += 1; },
+      async fetch(url, options) {
+        if (options) f.sent.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => finding };
+      },
+    });
+    await c.editFinding(finding.id);
+    f.shown = [elements.title.value, elements.severity.value, elements.note.value, about.textContent];
+    f.markup = backdrop.innerHTML;
+    f.focus = Object.keys(elements).find((name) => elements[name].focused);
+    change(elements);
+    await f.apply();
+    return f;
+  };
+  let f = await open(saved, (fields) => { fields.severity.value = "low"; });
+  assert.deepEqual([f.shown, f.focus], [["Missing header", "medium", "Ask Bob.", "Missing header"], "severity"]);
+  assert.match(f.markup, /<label class="settings-field hidden"><span>Title</, "a rule keeps its title");
+  assert.deepEqual(f.sent, [["/api/findings/edit", { session_id: "session-a", id: "a", severity: "low" }]]);
+  assert.deepEqual([f.loads, f.closed, f.told], [1, 1, ["Finding changed"]]);
+  f = await open(own, (fields) => { fields.title.value = " Any order can be read "; fields.note.value = ""; });
+  assert.deepEqual([f.shown, f.focus], [["A guess", "medium", "At first sight.", ""], "title"]);
+  assert.doesNotMatch(f.markup, /settings-field hidden/);
+  assert.deepEqual(f.sent[0][1], { session_id: "session-a", id: "b", title: "Any order can be read", note: "" });
+  f = await open(saved, () => {});
+  assert.deepEqual([f.sent.length, f.closed], [0, 1]);
+  // Its row stands for three, and this is one of them.
+  f = await open({ ...saved, path: "/a" }, () => {}, { _findingsGroups: new Map([["a", { findings: [{}, {}, {}] }]]) });
+  assert.equal(f.shown[3], "Missing header. 1 of 3: /a");
 });

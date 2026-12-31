@@ -11,7 +11,8 @@
   const list = (words) => words.join(" and ");
 
   // What went, by which way, and why the rest did not go with it.
-  function resultLine({ asked, together, answered_early: early, over, server_takes: takes, not_sent: left }) {
+  function resultLine({ asked, together, answered_early: early, over, server_takes: takes, not_sent: left, stopped }) {
+    if (stopped && !together && !early) return "Not sent: it was stopped.";
     if (!over.length) return left ? `The first request did not get through, so the other ${left} were not sent.` : "Nothing was sent.";
     const all = together === asked ? `${asked}` : `${together} of ${asked}`;
     return [
@@ -19,11 +20,30 @@
       takes && `The server takes ${takes} at a time.`,
       left && `${left} ${left === 1 ? "was" : "were"} not sent.`,
       early && `${early} ${early === 1 ? "was" : "were"} answered before the end of the request went.`,
+      stopped && `It was stopped before ${stopped} ${stopped === 1 ? "was" : "were"} answered.`,
     ].filter(Boolean).join(" ");
   }
 
   const answerLabel = ({ count, status }) => `${count} × ${status ?? "no answer"}`;
   const lookLabel = ({ number, path, operation, owner }) => [`#${number} ${operation || path}`, owner].filter(Boolean).join(" · ");
+
+  // What a finding of it is about and says, for the person to change: how often is
+  // right is theirs to know. Nothing where no request was answered.
+  function finding(result, { requests, summary }) {
+    const { says, answers = [], asked, not_sent: left = 0, look } = result, sent = asked - left;
+    const came = answers.filter(({ status, transaction_ids: rows }) => status && rows.length);
+    const kind = came.find(({ status }) => status >= 200 && status < 300) || came[0];
+    if (!kind) return null;
+    const paths = new Set(requests.map(({ request }) => `${request.method} ${request.path.split("?")[0]}`));
+    const looks = (look?.sent || []).filter((row) => row.number).map((row) => `#${row.number}`);
+    return [kind.transaction_ids[0], {
+      title: `${requests.length === 1 ? `${summary} sent ${sent} times` : `${sent} requests`} at the same moment: ${kind.count} ${kind.count === 1 ? "gets" : "get"} ${kind.status}`,
+      note: [
+        requests.length > 1 && `Requests: ${[...paths].join(", ")}.`, says, resultLine(result),
+        !says && `Answers: ${answers.map(answerLabel).join(", ")}.`, looks.length && `Looks: ${looks.join(", ")}.`,
+      ].filter(Boolean).join("\n"),
+    }];
+  }
 
   // An empty dialog of Replay, and what its parts are made with.
   function frame(document, title) {
@@ -136,10 +156,6 @@
     const close = () => dismiss();
 
     const count = () => (requests.length === 1 ? Number(times.value) : requests.length);
-    const post = (path, asked, signal) => app.request(path, {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ session_id: session, requests, ...asked }), signal,
-    });
-
     // Before the first press: what a look adds to the requests.
     function ready() {
       draw({ line: look.value && count() ? `At most ${count() + LOOKS} requests.` : "" });
@@ -150,7 +166,10 @@
     async function offerLooks() {
       const option = (value, text) => Object.assign(element("option", "", text), { value });
       try {
-        const response = await post("/api/access/at-once", { copies: requests.length === 1 ? FIRST : 1, preview: true }, opened.signal);
+        const response = await app.request("/api/access/at-once", {
+          method: "POST", headers: { "content-type": "application/json" }, signal: opened.signal,
+          body: JSON.stringify({ session_id: session, requests, copies: requests.length === 1 ? FIRST : 1, preview: true }),
+        });
         const { looks, others } = await response.json();
         if (!looks.length && !others.length || sending) return;
         look.replaceChildren(option("", "None"), ...[...looks, ...others].map((it) => option(it.request, lookLabel(it))));
@@ -198,16 +217,16 @@
       }
       const mine = sending = new AbortController(), from = app.document.activeElement;
       cancel.textContent = "Stop";
+      footer.replaceChildren(cancel, send);
       // What had the focus is off until the end.
       cancel.focus();
-      draw({ line: "Sending…" });
-      let shown;
+      draw();
+      const body = { session_id: session, requests, copies, ...(look.value && { look: look.value }) };
+      const path = look.value ? "/api/access/at-once" : "/api/replay/at-once";
+      run = ask(app, { path, body, signal: mine.signal, says, planned: count() + (look.value ? LOOKS : 0) });
+      let shown, found;
       try {
-        if (look.value) {
-          const body = { session_id: session, requests, copies, look: look.value };
-          run = ask(app, { path: "/api/access/at-once", body, signal: mine.signal, says, planned: count() + LOOKS });
-        }
-        const response = await (run?.answer ?? post("/api/replay/at-once", { copies }, mine.signal));
+        const response = await run.answer;
         if (!response.ok) throw new Error(await response.text() || "Sniper did not send them. Try again.");
         const result = await response.json();
         const { says: seen, over, answers: kinds = [], look: looked } = result;
@@ -215,6 +234,7 @@
           line: [seen, over && resultLine(result)].filter(Boolean).join(" "),
           warns: looked?.verdict === "not_sent", kinds, looks: looked?.sent,
         };
+        found = finding(result, { requests, summary });
       } catch (error) {
         shown = { line: error.message, warns: true };
       }
@@ -222,6 +242,11 @@
       sending = run = null;
       draw(shown);
       cancel.textContent = "Close";
+      // On their left, or Send would stand where Stop was.
+      if (found) footer.replaceChildren(button("secondary-action", "Add finding…", () => {
+        close();
+        app.askForFinding(...found);
+      }), cancel, send);
       // Off while it went, the number or Send lost the focus.
       from?.focus();
     });
@@ -231,7 +256,7 @@
     return offerLooks();
   }
 
-  const api = { MOST, answerLabel, ask, frame, lookLabel, open, resultLine };
+  const api = { MOST, answerLabel, ask, finding, frame, lookLabel, open, resultLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAtOnce = api;
 })(typeof window !== "undefined" ? window : globalThis);

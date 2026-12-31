@@ -170,6 +170,10 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
         "give at least one of `color`, `clear_color`, `note` and `clear_note`",
     ),
     ("--clear-color", "`clear_color`"),
+    (
+        "provide at least one of --title, --severity, or --note",
+        "give at least one of `title`, `severity` and `note`",
+    ),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
     ("findings.get", "findings_read"),

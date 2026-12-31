@@ -5042,11 +5042,11 @@ mod tests {
 
             // A browser that stays open for exactly as long as the test does. A fixed
             // `sleep` made these tests depend on the loop finishing before it ended,
-            // which a loaded machine does not guarantee.
+            // which a loaded machine does not guarantee. It looks for itself and not
+            // for the folder, which stays when something is written during its removal.
             fn open_browser(&self, before: &str) -> PathBuf {
                 self.script(&format!(
-                    "{before}\nwhile [ -d '{}' ]; do sleep 0.05; done",
-                    self.dir.display()
+                    "{before}\nwhile [ -e \"$0\" ]; do sleep 0.05; done"
                 ))
             }
 

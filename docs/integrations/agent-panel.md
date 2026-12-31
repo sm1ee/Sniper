@@ -161,8 +161,9 @@ works, once you have updated its sign-in.
 An answer that is about the server and not about the finding changes nothing: the
 server is busy or down, or the attack no longer shows the bug and the control is not
 answered as when it was captured: another status or type of content, an error or a page
-to sign in on, which can come with 200 too. **Retest** says so, and the finding keeps
-its last result.
+to sign in on, which can come with 200 too. Nor does one without the bug where a cache
+gave the captured answer, or gave each of the new ones or can have, as `Cache-Control` lets
+it. **Retest** says so, and the finding keeps its last result.
 
 Only a request whose method changes nothing, such as GET, is sent like this. The
 agent cannot send any other again. **Retest** can, once, without the control, after
@@ -203,7 +204,7 @@ do. It leaves the browser alone until you write to it again.
 - A dialog that is open before a step does something is yours to answer. One that a
   step brings up is closed with Cancel, unless the card says that it answers OK.
 - It never closes a tab of yours, and opens an address in a tab of its own.
-- A page can send requests by itself, to any host. **Block requests outside Scope**
+- A page can send requests by itself, to any host. **Block out-of-scope requests**
   in Scope stops those too.
 - Chrome, Edge, Brave and Chromium open with a port for this. While such a browser is
   open, programs on your computer can control it. The card for opening one says so.
@@ -240,7 +241,7 @@ leads, and if it leads to another site it is not opened. The card of a
 [check](../guides/http-debugging.md#checking-who-else-gets-the-same) shows what goes out,
 as whom, and how many requests it takes at most.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
-**Block requests outside Scope** stops both.
+**Block out-of-scope requests** stops both.
 
 **Look only** still lets it read the page that is open, scroll in it and give you
 the browser.

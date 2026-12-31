@@ -105,17 +105,22 @@ pub(crate) fn measure(captured: &TransactionRecord) -> Option<Answer> {
     (is_one && has_any).then(|| Arc::new(captured.clone()))
 }
 
-/// What a request has of these, for a check that puts nothing in its place. The error is
-/// why it does not begin.
+/// What a request has of these, for a check that puts nothing in its place, and which
+/// other values of its query one may add to: the name, and where it stands in the path. The
+/// error is why the check does not begin.
 pub(crate) async fn secrets_in(
     session: &SessionContext,
     captured: &TransactionRecord,
     request: &EditableRequest,
-) -> Result<Vec<Secret>, String> {
+) -> Result<(Vec<Secret>, Vec<(String, Range<usize>)>), String> {
     let fields = password_fields(session, captured).await;
-    let secrets = inputs(request, captured.graphql.is_some(), &fields).secrets;
-    refuses(&secrets, captured)?;
-    Ok(secrets)
+    let values = inputs(request, captured.graphql.is_some(), &fields);
+    refuses(&values.secrets, captured)?;
+    let query = values
+        .inputs
+        .into_iter()
+        .filter(|it| it.part == Part::Query);
+    Ok((values.secrets, query.map(|it| (it.name, it.at)).collect()))
 }
 
 /// And what a report of it hides: also the code in the address of the page that sent it,
@@ -279,6 +284,7 @@ pub(super) struct Accounts<'a> {
     pub writes: bool,
     pub has_user: bool,
     pub is_graphql: bool,
+    pub is_xml: bool,
     /// The fields for a password in the page that the request came from.
     pub fields: &'a HashSet<String>,
 }
@@ -296,10 +302,11 @@ impl Accounts<'_> {
         match it.part {
             Part::Path => is_about_a_code(&self.path[..it.at.start]),
             _ => {
-                self.fields.contains(&it.name)
+                let alone = own_name(it, self.is_xml);
+                self.fields.contains(alone)
                     || is_of_an_account(&it.name)
                     || is_code && !is_a_token(&it.name)
-                    || self.has_user && matches!(&*it.name, "p" | "response")
+                    || self.has_user && matches!(alone, "p" | "response")
             }
         }
     }
@@ -336,11 +343,12 @@ impl Accounts<'_> {
         // whatever name.
         if signs_in && all.is_empty() {
             let is_one = |it: &&Input| {
-                (matches!(it.part, Part::Form | Part::Json) || it.is_number())
+                let alone = own_name(it, self.is_xml);
+                (matches!(it.part, Part::Form | Part::Json | Part::Xml(_)) || it.is_number())
                     && it.part != Part::Path
                     && !names_the_user(&it.name)
-                    && !chooses(&it.name)
-                    && !is_secret(&it.name, &it.value)
+                    && !chooses(alone)
+                    && !is_secret(alone, &it.value)
                     && !matches!(&*it.value, "" | "0" | "1" | "true" | "false")
             };
             let mut ones: Vec<_> = found.iter().filter(is_one).collect();

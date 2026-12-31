@@ -200,7 +200,7 @@ function assertCleared(f) {
   assert.equal(f.c.lastFindingsBadgePollAt, 0);
   assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined);
   assert.equal(f.selectedRow.classes.has("selected"), false);
-  assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
+  assert.equal(f.els.findingsBody.innerHTML.replace(/<[^>]*>/g, ""), "", "the findings of this session are not read yet");
   assert.equal(f.els.findingsDetailContent.classes.has("hidden"), true);
   for (const name of ["findingsDetailTitle", "findingsDetailDesc",
     "findingsBadge"]) assert.equal(f.els[name].textContent, "", name);
@@ -414,4 +414,22 @@ for (const source of ["settings", "sessions"]) {
       });
     }
   }
+}
+
+for (const [what, list, reads] of [["is open again", [finding], ["/api/findings/finding-a?session_id=session-a"]], ["is left alone when it is gone", [], []]]) {
+  test(`the finding that was read when the session was left ${what}`, async () => {
+    const f = fixture();
+    f.c.resetFindingsUiState();
+    Object.assign(f.c, { SEVERITY_ORDER: {}, renderFindingsVirtual() {} });
+    f.state._findingLeft = finding.id;
+    const loading = f.c.loadFindings();
+    f.reads[0].resolve(response({ count: list.length }));
+    f.reads[1].resolve(response(list));
+    await loading;
+    assert.deepEqual(f.errors, []);
+    assert.deepEqual(f.reads.slice(2).map(read => read.url), reads);
+    assert.equal(vm.runInContext("selectedFindingId", f.c), list.length ? finding.id : null);
+    // Once: a click on another one, or on none, is not undone by the next read.
+    assert.equal(f.state._findingLeft, null);
+  });
 }

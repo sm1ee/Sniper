@@ -70,8 +70,8 @@ SNIPER_DATA_DIR=/tmp/sniper-test sniper-cli --output compact session list
 ```
 
 If no instance owns that directory, the CLI exits `6` with `could not discover`.
-On macOS, the headless `sniper` binary comes only from a source checkout; the
-app bundle ships `sniper-desktop` and `sniper-cli`.
+An installed copy has the headless server too: `sniper-server` on macOS, inside the
+app and on your `PATH` with Homebrew, and `sniper` on Windows and Linux.
 
 `--api http://127.0.0.1:PORT`, or `SNIPER_API_ADDR` with the same value, skips
 the lookup and probes that address. Tell Claude Code the port once and it passes
@@ -107,8 +107,11 @@ sniper-cli --output compact capture intercept forward --id <uuid> --yes
 
 `intercept_scope_only` defaults to `true`, so an out-of-scope request goes
 straight through without an error. Set scope to your target first.
-`capture intercept off` forwards whatever is still held, as the switch in the
-UI does.
+The answer to a request that you forward is held next. Let it go with
+`capture response-intercept list` and
+`capture response-intercept forward --id <uuid> --yes`, or turn the hold off:
+`capture intercept off --yes` forwards whatever is still held, as the switch in
+the UI does.
 
 **"Resend that 404 and tell me whether it is consistent."**
 
@@ -199,7 +202,7 @@ whether the change applied, so check `session list` before you write again.
 
 ## Limits
 
-Paths on this page are macOS paths. The headless `sniper` binary serves the same
+Paths on this page are macOS paths. The headless `sniper` binary (`sniper-server` on macOS) serves the same
 API as `sniper-desktop`. The local API is unauthenticated and bound to loopback
 by design ([architecture](../architecture.md)). A remote headless listener adds
 a bootstrap token, but point the agent at a loopback instance.

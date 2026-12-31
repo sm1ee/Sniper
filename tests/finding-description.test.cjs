@@ -5,13 +5,13 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-function render(detail, also_at) {
+function render(detail, also_at, more = {}) {
   const desc = { innerHTML: "" };
   const c = loadFunctions(
-    ["renderFindingDescription", "escapeHtml"],
+    ["renderFindingDescription", "findingNote", "severityLabel", "escapeHtml"],
     { els: { findingsDetailDesc: desc } },
   );
-  c.renderFindingDescription({ detail, also_at });
+  c.renderFindingDescription({ detail, also_at, ...more });
   return desc.innerHTML;
 }
 
@@ -35,4 +35,12 @@ test("the other addresses of a finding open behind its line", () => {
   assert.match(html, /<div class="findings-desc-rest">api\.example\.com\nwww\.example\.com<\/div>/);
   assert.match(render("One.", ["api.example.com/v3/api-docs"]), /One\. Also at 1 other address\./);
   assert.doesNotMatch(render("One.", []), /Also at/);
+});
+
+test("a note and the first severity stand below the words of the rule, which stay", () => {
+  const html = render("The rule says this.", [], { note: "Only <staff>.\nAsk Bob.", severity: "low", original: { severity: "high" } });
+  assert.match(html, /^<span class="findings-desc-text">The rule says this\.<\/span><div class="findings-desc-note">/);
+  assert.match(html, /Note: Only &lt;staff&gt;\.\nAsk Bob\.\nSeverity was High at first\.<\/div>$/);
+  // An added one has its own words there, and no rule to keep.
+  assert.doesNotMatch(render("Mine.", [], { original: { title: "Before", note: "Before" } }), /desc-note|Before/);
 });

@@ -1620,7 +1620,11 @@ impl Tools {
         };
         let finding = finding_of(&findings, &id)?;
         let path = format!("/api/findings/{}", finding.id);
-        let finding: ScannerFinding = self
+        let ReadFinding {
+            finding,
+            note,
+            original,
+        } = self
             .get(&session_query_path(&path, Some(self.session)))
             .await?;
         self.step(
@@ -1680,8 +1684,19 @@ impl Tools {
             true => String::new(),
             false => format!("\nAlso at: {}", finding.also_at.join(", ")),
         };
+        let was = original.and_then(|it| it.severity).map(|it| json!(it));
+        let was = was
+            .as_ref()
+            .and_then(Value::as_str)
+            .map_or_else(String::new, |was| {
+                format!("\nIts severity was {was} at first.")
+            });
+        let note = match note.is_empty() {
+            true => note,
+            false => format!("\n\nNote: {note}"),
+        };
         Ok(format!(
-            "{}{request}{also_at}{check}\n\n{}\n\nEvidence:\n{evidence}",
+            "{}{request}{also_at}{was}{check}\n\n{}{note}\n\nEvidence:\n{evidence}",
             finding_text(&finding.summary()),
             finding.detail,
         ))

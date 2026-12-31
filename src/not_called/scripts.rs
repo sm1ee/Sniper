@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use super::{read_aside, requests::MAX_ADDRESS, NotCalledList, MAX_ROWS};
+use super::{is_of_the_site, read_aside, requests::MAX_ADDRESS, NotCalledList, MAX_ROWS};
 use crate::{
     access::{is_conditional, Going},
     agent::acts::{is_as_allowed, Allowed},
@@ -36,7 +36,7 @@ use crate::{
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{try_send_replay_request_for_session, SentFrom},
     recon_sources::{inline_scripts, is_javascript_document, js_literals},
-    scanner::{origin_is_same_site, percent_decode},
+    scanner::percent_decode,
     scope::is_host_in_scope,
     session::SessionContext,
     sign_ins,
@@ -137,7 +137,7 @@ impl Missing {
         let (host, site) = (host_of(url), page.origin().ascii_serialization());
         // Without a Scope they are those of the page's own site.
         is_host_in_scope(&host, &self.include, &self.exclude)
-            && (!self.include.is_empty() || origin_is_same_site(&site, url.scheme(), &host))
+            && (!self.include.is_empty() || is_of_the_site(&site, &host))
     }
 
     /// What `script`, of `size` bytes, says of its map.

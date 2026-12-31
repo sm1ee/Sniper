@@ -37,10 +37,10 @@ export SNIPER_API_ADDR=http://127.0.0.1:23001
 The CLI does not fall back to discovery. If nothing at that address is Sniper,
 the command fails with `API_UNAVAILABLE` and exit code `6`.
 
-Exit codes: `0` success, `1` CLI error, `2` bad input, `5` an API 4xx such as an
-unknown record id, `6` the API is unreachable or returned a 5xx. The `2` an agent
-hits most is `CONFIRMATION_REQUIRED`, a write run with neither `--dry-run` nor
-`--yes`.
+Exit codes: `0` success, `1` CLI error such as a number that is not in HTTP
+history, `2` bad input, `5` an API 4xx such as an unknown UUID, `6` the API is
+unreachable or returned a 5xx. The `2` an agent hits most is
+`CONFIRMATION_REQUIRED`, a write run with neither `--dry-run` nor `--yes`.
 
 When a subcommand such as `session list` gets an HTTP error, it reports
 `HTTP_STATUS_ERROR` with the status in `error.details.status`. When Sniper
@@ -159,7 +159,8 @@ both agents.
 
 ## Limits
 
-- Most commands need a running `sniper-desktop` or headless `sniper`.
+- Most commands need a running `sniper-desktop` or headless `sniper`
+  (`sniper-server` on macOS).
   `skills install`, `manifest`, `schema` and `examples` do not.
 - Sniper locks its data directory, so a second instance on the same
   `SNIPER_DATA_DIR` does not start. Give an agent-driven instance its own data

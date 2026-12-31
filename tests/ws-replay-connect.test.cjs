@@ -16,7 +16,7 @@ function setup(tab) {
   const context = loadFunctions(["renderWsStatus", "wsConnectClicked", "renderWsFrameDetail", "escapeHtml"], {
     els, getActiveReplayTab: () => tab, handleWsReplayActionError() {},
     getWsReplayFrames: () => [{ index: 2, direction: "client_to_server", kind: "text", body_size: 4 }],
-    formatWsFrameSize: (size) => `${size} B`, prettyJsonText: (text) => text, renderCodeHtml: (text) => text,
+    formatWsFrameSize: (size) => `${size} B`, prettyJsonText: (text) => text, highlightBodyLine: (line) => line, wrapCodeLine: (line) => line,
     wsConnect: async () => { calls.push("connect"); }, wsDisconnect: async () => { calls.push("disconnect"); },
     withButtonProgress: (button, work) => work(),
   });

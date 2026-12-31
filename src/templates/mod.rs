@@ -196,6 +196,7 @@ fn finding(
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
+        edit: None,
     };
     finding.location = crate::scanner::infer_finding_location(record, &finding);
     finding

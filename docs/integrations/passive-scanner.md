@@ -95,7 +95,8 @@ token with a new signature.
 
 The list is tried once for a host, algorithm, key ID and issuer until Sniper
 restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
-the response counts, since a token in them can be one you signed.
+the response counts, since a token in them can be one you signed. For the same reason
+a token does not count when the server answered it with an error, or led to a sign-in.
 
 ## JWTs that nobody signed
 
@@ -145,6 +146,10 @@ of a class, or the file that failed and its line (**Low**). A page that was serv
 counts only when the request sent a sign that breaks a query or a template, such as
 `'` or `{{`, or when the error stands before, after or at the end of the page: an
 article quotes these errors too. One in a comment of the page counts.
+
+A parser of XML that could not open the address of an entity or a DTD, and names the one that
+the request sent, is **Medium**: it read the `DOCTYPE`, so it may open others (XXE). The words
+of libxml2, Java and .NET count, and only with that very address.
 
 An error that an answer keeps as data is none of the server's: the line of a log, an
 issue, a job, a test, the run of somebody's program, a row of a table, or a message of
@@ -230,6 +235,12 @@ a GraphQL server that suggests the names of
 fields, a Firebase database that answered without a sign-in, a bucket whose access
 list lets anyone write, and a host that leads to a service, such as Amazon S3 or
 GitHub Pages, where nobody has it any more.
+
+`Links to different files have the same signature` is **Low**: whoever has one such link
+can try the path of another file with it. Only documents and tables count, such as `.pdf`
+and `.csv`, and only where nothing but a time stands beside the signature: any other value
+can say how far it reaches, as a folder, a policy or a container of Azure does. Forms and
+pages of one document are not listed.
 
 ## Who else gets it
 

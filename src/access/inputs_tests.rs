@@ -12,7 +12,7 @@ use url::{form_urlencoded, Url};
 use super::{
     super::{
         follow,
-        tests::{renewing, token, App, Stops, ADA},
+        tests::{from_before, renewing, token, with_a_newer_one, App, Stops, ADA},
         Going, RUN_HEADER,
     },
     *,
@@ -727,6 +727,23 @@ async fn a_token_that_was_renewed_meanwhile_is_taken() {
     assert!(since.len() > 3 && since.iter().all(|it| *it == token(301)));
 }
 
+// With tokens of five minutes, each check of a request from before looked signed out.
+#[tokio::test]
+async fn a_request_from_before_goes_on_as_the_same_account() {
+    let (app, id, seen) = from_before(|_| page("nothing of it".to_string())).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["sign_in"], "ada", "{answer}");
+    let seen = seen.lock().unwrap();
+    assert!(seen.len() > 3 && seen.iter().all(|it| *it == token(301)));
+}
+
+#[tokio::test]
+async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
+    let (app, id, says) = with_a_newer_one().await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["says"], format!("Stopped: {says}."));
+}
+
 #[tokio::test]
 async fn a_fault_that_is_found_again_is_still_there() {
     let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;
@@ -1266,7 +1283,7 @@ async fn nothing_is_written_in_doubt() {
                 )
                     .into_response()
             },
-            nothing,
+            "Nothing reacted. 12 answers were 201, and what they made is still there.",
         ),
         (
             "an app of the phone, whatever stands behind its name",
@@ -1309,7 +1326,7 @@ async fn nothing_is_written_in_doubt() {
                 }
                 answer
             },
-            "1 value unclear: its answers do not agree.",
+            "1 value unclear: %0D%0Ax-NAME: 1 came back as a header once: its answers do not agree.",
         ),
         // Whoever asks next gets what the one before was sent to.
         (
@@ -1322,12 +1339,14 @@ async fn nothing_is_written_in_doubt() {
                     false => leads("/account"),
                 }
             },
-            "1 value unclear: its answers do not agree.",
+            "1 value unclear: https://NAME.example.com/ sent a browser to https://NAME.example.com/ once: its answers do not agree.",
         ),
     ];
+    let at_random = Regex::new("k[0-9a-f]{15}").unwrap();
     for (what, path, page, expected) in cases {
         let app = serve(page).await;
         let (told, reacted) = says_of(&app, browsed(&app, path, page).await).await;
+        let told = at_random.replace_all(&told, "NAME");
         assert!(reacted.is_empty(), "{what}: {reacted:?}");
         assert_eq!(told, expected, "{what}");
         assert!(listed(&app).await.is_empty(), "{what}");
@@ -1457,7 +1476,7 @@ async fn a_value_that_gets_no_sign_is_named() {
                  Content-Disposition: form-data; name=\"photo\"; filename=\"a.txt\"\r\n\
                  Content-Type: text/plain\r\n\r\nA shoe: red\r\n--x1--\r\n";
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<order xmlns=\"http://example.com/order\">\n  \
-               <title>Red shoe</title>\n  <text lang=\"en\">Ring twice</text>\n</order>";
+               <title>Red shoe</title>\n  <text lang=\"en\">Ring twice</order>";
     let graphql = |variables: Value| {
         let query = "query Shoes($first: Int, $name: String) { shoes(first: $first, name: $name, \
                      size: 42) { id } }";
@@ -1476,7 +1495,7 @@ async fn a_value_that_gets_no_sign_is_named() {
         (json, &graphql(json!({ "first": 3 })), "", "variables.first is not tried"),
         (json, r#"{"password":"x","qty":2}"#, "", "password is left out, as a wrong one can sign out or lock an account, and qty is not tried"),
         (FORM, parts, "", "title, photo are not tried"),
-        (xml_type, xml, "", "title, text are not tried"),
+        (xml_type, xml, "", "the XML body (it is not well-formed) is not tried"),
         // The text of an operation is no value, and neither is a text of no kind.
         (gql, "query Shoes { shoes(first: 3, name: \"Ada\") { id } }", "", ""),
         ("text/plain", "Dear shop: a shoe = red", "", ""),
@@ -1647,6 +1666,38 @@ async fn retested(app: &App, finding: Uuid) -> String {
     }
 }
 
+// Each value that goes out can make one more webhook, and nobody takes them away.
+#[tokio::test]
+async fn what_a_check_made_is_told() {
+    let form = "application/x-www-form-urlencoded";
+    let made: Page = |_, _| (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response();
+    let once: Page = |_, at| match at {
+        0 => (StatusCode::CREATED, Json(json!({ "ok": true }))).into_response(),
+        _ => status(429, "Later"),
+    };
+    let none: Page = |_, _| Json(json!({ "ok": true })).into_response();
+    for (page, ends) in [
+        (
+            made,
+            " answers were 201, and what they made is still there.",
+        ),
+        (once, " 1 answer was 201, and what it made is still there."),
+        (none, "Nothing reacted."),
+    ] {
+        let app = serve(page).await;
+        let id = post(&app, "POST", form, "q=shoe").await;
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        let says = answer["says"].as_str().unwrap();
+        assert!(says.ends_with(ends), "{answer}");
+        if ends.starts_with(" answers") {
+            assert!(
+                says.contains(&format!(" {}{ends}", answer["sent"])),
+                "{answer}"
+            );
+        }
+    }
+}
+
 // A session ends before a finding is checked again, and each framework says so in its own
 // way before the app reads a value. A POST goes out alone, so no control tells it.
 #[tokio::test]
@@ -1699,6 +1750,11 @@ async fn a_refusal_of_a_request_that_goes_out_alone_is_no_repair() {
             (
                 422,
                 "The server answered 422, which says nothing of the finding.",
+            ),
+            // The status of the fault, but not its answer.
+            (
+                500,
+                "The server answered 500, which says nothing of the finding.",
             ),
             (302, "Signed out"),
             (401, "Signed out"),

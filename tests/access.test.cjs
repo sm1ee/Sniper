@@ -70,7 +70,7 @@ const controllers = [];
 test.afterEach(() => controllers.splice(0).forEach((controller) => controller.setVisible(false)));
 
 function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
-  const nodes = new Map(), sent = [], drawn = [], menus = [], painted = [], toasts = [];
+  const nodes = new Map(), sent = [], drawn = [], menus = [], jumps = [], painted = [], toasts = [];
   const get = (id) => nodes.get(id) || nodes.set(id, Object.assign(new Node(), { id })).get(id);
   const document = Object.assign(new Node("document"), { getElementById: get, createElement: (tag) => new Node(tag) });
   Object.defineProperty(document, "activeElement", { get: () => Node.focused });
@@ -105,6 +105,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     async shownRequests() { return { ids: shown, more: false }; },
     showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
     menu: (event, id, answered) => menus.push([id, answered]),
+    jump: (id) => jumps.push(id),
     row: (id) => (id === "q2" ? { method: "GET", path: "/orders/2?page=1" } : null),
     restoreFocus: () => {},
     toast: (...said) => toasts.push(said),
@@ -116,7 +117,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   const controller = createController(app);
   controllers.push(controller);
   const table = () => get("accessRows").children.map((line) => line.children.map((cell) => cell.textContent));
-  return { app, controller, document, drawn, get, menus, painted, sent, table, toasts };
+  return { app, controller, document, drawn, get, jumps, menus, painted, sent, table, toasts };
 }
 
 test("the lines say how many requests there are and why the rest is left out", () => {
@@ -219,6 +220,36 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   assert.equal(f.app.screens, 2);
 });
 
+test("the dialog opens with who was asked last in this session", async () => {
+  const f = fixture({ preview: { accounts: ["bob", "cy"] } });
+  const ticks = () => f.get("accessWhom").querySelectorAll("input").map((box) => [box.value, box.checked]);
+  const ask = async () => { await f.controller.ask("q2"); await settle(); };
+  f.app.showScreen();
+  await ask();
+  const [bob, , nobody] = f.get("accessWhom").querySelectorAll("input");
+  bob.checked = true;
+  nobody.checked = false;
+  bob.send("change");
+  // A dialog that was closed asked nobody.
+  f.controller.close();
+  await ask();
+  assert.deepEqual(ticks(), [["as:bob", false], ["as:cy", false], ["signed_out", true]]);
+  const [again, , out] = f.get("accessWhom").querySelectorAll("input");
+  again.checked = true;
+  out.checked = false;
+  again.send("change");
+  f.get("accessForm").send("submit");
+  await settle();
+  await ask();
+  assert.deepEqual(ticks(), [["as:bob", true], ["as:cy", false], ["signed_out", false]]);
+  f.controller.close();
+  // Other names stand for other people in another session.
+  f.app.session = "s2";
+  f.controller.syncSession();
+  await ask();
+  assert.deepEqual(ticks(), [["as:bob", false], ["as:cy", false], ["signed_out", true]]);
+});
+
 test("a cache is asked signed out, and only where the server saw one", async () => {
   const f = fixture({ preview: { cache_requests: 15 } });
   await f.controller.ask("q2");
@@ -312,6 +343,14 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   second.children[3].send("contextmenu");
   second.children[1].send("contextmenu");
   assert.deepEqual(f.menus, [["r203", { method: "GET", status: 200 }], ["q3", undefined]]);
+  // A double click goes to that same request, and the keys of the menu are for
+  // the answer that is marked.
+  assert.equal(f.controller.marked(), "r203");
+  f.get("accessRows").children[1].children[4].send("click", { detail: 1 });
+  assert.deepEqual(f.jumps, []);
+  f.get("accessRows").children[1].children[4].send("click", { detail: 2 });
+  f.get("accessRows").children[1].children[1].send("click", { detail: 2 });
+  assert.deepEqual(f.jumps, ["r204", "q3"]);
 
   f.app.session = "s2";
   f.controller.syncSession();
@@ -325,6 +364,15 @@ test("with nobody signed in asked, all is shown from the start", async () => {
   await settle();
   assert.deepEqual(f.table(), [["GET", "/news", "ada · 200", "Same"]]);
   assert.equal(f.get("accessRows").querySelector(".warn"), null);
+});
+
+test("the check of one request shows what came of it, whether it stands out or not", async () => {
+  const rows = [row(3, "/me", { accounts: { bob: answer("refused", 203, 403) }, signed_out: answer("refused", 204, 401) })];
+  const f = fixture({ checks: [{ ...summary({ endpoints: 1, stand_out: 0 }), rows }] });
+  f.controller.setVisible(true);
+  await settle();
+  assert.deepEqual(f.table(), [["GET", "/me", "ada · 200", "Refused", "Refused"]]);
+  assert.equal(f.get("accessViews").children[1].attributes["aria-selected"], "true");
 });
 
 test("a check that was stopped at once does not say that nothing stands out", async () => {

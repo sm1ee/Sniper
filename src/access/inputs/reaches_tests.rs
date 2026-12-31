@@ -18,6 +18,7 @@ use super::{
 
 const FILES: &str = "srv/files";
 const KERNEL: &str = "Linux version 6.1.0-18-amd64 (builder@example.com) (gcc-12 (Debian 12.2.0-14) 12.2.0) #1 SMP\n";
+const MAC_ACCOUNTS: &str = "##\n# User Database\n#\nroot:*:0:0:System Administrator:/var/root:/bin/sh\ndaemon:*:1:1:System Services:/var/root:/usr/bin/false\n";
 const INI: &str = "; for 16-bit app support\r\n[fonts]\r\n";
 
 /// The file at an address below the folder of the app. `is_strict` where the
@@ -73,13 +74,13 @@ fn shown(address: &str, page_of: fn(&str) -> String) -> Response {
 }
 
 /// Checks the finding again, as the button in the window does.
-async fn retest(app: &App, id: Uuid) -> String {
+pub(in crate::access::inputs) async fn retest(app: &App, id: Uuid) -> String {
     let router = recheck::routes().with_state(Arc::clone(&app.state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });
     let session = app.session.id();
-    let url = format!("http://{at}/api/findings/{id}/retest?session_id={session}");
+    let url = format!("http://{at}/api/findings/{id}/retest?session_id={session}&once=true");
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let answer = client.post(url).send().await.unwrap();
     let text = answer.text().await.unwrap();
@@ -687,6 +688,10 @@ async fn no_file_that_can_change_is_named_in_what_can_write() {
         assert_eq!(asked("etc/passwd"), reads, "{method} {path}: {answer}");
         assert_eq!(asked("proc/version"), !reads, "{method} {path}: {answer}");
         assert!(!asked("win.ini"), "{method} {path}");
+        let config = crate::scanner::ScannerConfig::default();
+        let rows = sent.iter().map(|(row, _)| row);
+        let mut more = rows.flat_map(|it| crate::scanner::scan_transaction(it, &config));
+        assert!(!more.any(|it| it.title.ends_with(" in response")));
         assert_eq!(
             answer["values"][0]["came"], "reacts",
             "{method} {path}: {answer}"
@@ -944,6 +949,44 @@ async fn what_was_repaired_is_told_as_gone() {
     }
 }
 
+/// The load of a journal scans the row of a Retest once more, which has no note of
+/// the check. The row of the finding is in the file by then, and its body with it.
+#[tokio::test]
+async fn a_start_after_a_crash_lists_no_file_of_a_retest() {
+    const PATH: &str = r#"{"filter": {"q": "invoice.pdf"}}"#;
+    for in_a_body in [false, true] {
+        let app = serve(|q, _| open(&below(q), false)).await;
+        let id = match in_a_body {
+            true => post(&app, "POST", "application/json", PATH).await,
+            false => answered_by(&app, app.walk("/file?q=invoice.pdf", &[]).await).await,
+        };
+        run(&app, id, json!({ "can_change": true })).await.unwrap();
+        let found = listed(&app).await.remove(0);
+        app.session.persist().await.unwrap();
+        let shown = app.session.store.get(found.record_id).await.unwrap();
+        let send = |request| {
+            crate::proxy::try_send_replay_request_for_session(
+                Arc::clone(&app.state),
+                Arc::clone(&app.session),
+                request,
+                None,
+                None,
+                None,
+                crate::proxy::SentFrom::Replay,
+                &[],
+            )
+        };
+        send(shown.editable_request()).await.unwrap();
+        let told = app.listed_after_a_crash(" in response").await;
+        assert!(told.is_empty(), "{told:?} {}", found.title);
+        // What the person asks for elsewhere is told.
+        let mut other = shown.editable_request();
+        other.path = other.path.replacen('/', "/v2/", 1);
+        send(other).await.unwrap();
+        assert_eq!(app.listed_after_a_crash(" in response").await.len(), 1);
+    }
+}
+
 // An older version saved the text of the header and nothing else.
 #[tokio::test]
 async fn a_finding_of_an_older_version_keeps_its_condition() {
@@ -991,6 +1034,75 @@ async fn what_reaches_nothing_costs_nothing_more() {
     assert_eq!(counts, all);
 }
 
+/// The passive scan leaves such rows to the check, so its answer is all there is of it.
+#[tokio::test]
+async fn what_came_once_is_told_with_its_request() {
+    static LED: AtomicBool = AtomicBool::new(false);
+    fn is_the_first(is_it: bool) -> bool {
+        is_it && !LED.swap(true, Ordering::SeqCst)
+    }
+    let cases: [(&str, Page, &str); 4] = [
+        (
+            "/go?q=/account",
+            |q, _| leads(if q.starts_with('/') || is_the_first(true) { q } else { "/" }),
+            "https://HOST/ sent a browser to https://HOST/ once: its answers do not agree",
+        ),
+        // The server has enough of it, and the check ends.
+        (
+            "/go?q=/account",
+            |q, _| match q.contains("example") && !is_the_first(true) {
+                true => status(429, "Slow down"),
+                false => leads(q),
+            },
+            "https://HOST/ sent a browser to https://HOST/ once: the check ended before it was sure",
+        ),
+        (
+            "/file?q=invoice.pdf",
+            |q, _| match q.contains("etc/passwd") && !is_the_first(true) {
+                true => status(404, "nothing"),
+                false => open(&below(q), false),
+            },
+            "../ gave root:x:0:0:root:/root:/bin/bash once: its answers do not agree",
+        ),
+        (
+            "/x?q=lang-en",
+            |q, _| match q.split_once("\r\n").filter(|_| is_the_first(true)) {
+                Some((q, more)) => {
+                    let (name, value) = more.split_once(": ").unwrap();
+                    let headers = [("x-lang", q.to_string()), (name, value.to_string())];
+                    (axum::response::AppendHeaders(headers), "Hello").into_response()
+                }
+                None => {
+                    let q = q.replace(char::is_control, "");
+                    ([("x-lang", q)], "Hello").into_response()
+                }
+            },
+            "%0D%0AHEADER: 1 came back as a header once: its answers do not agree",
+        ),
+    ];
+    for (path, shop, says) in cases {
+        LED.store(false, Ordering::SeqCst);
+        let app = serve(shop).await;
+        let id = browsed(&app, path, shop).await;
+        let answer = run(&app, id, json!({})).await.unwrap();
+        let value = &answer["values"][0];
+        let made_up = Regex::new(r"k[0-9a-f]{15}\.example\.com").unwrap();
+        let told = value["says"].as_str().unwrap_or_default();
+        let told = made_up.replace_all(told, "HOST").into_owned();
+        let header = Regex::new(r"x-k[0-9a-f]{15}").unwrap();
+        assert_eq!(header.replace_all(&told, "HEADER"), says, "{answer}");
+        let all = answer["says"].as_str().unwrap();
+        assert!(all.contains(value["says"].as_str().unwrap()), "{answer}");
+        assert_eq!(value["came"], "unclear", "{answer}");
+        // The row that shows it, and nothing is written in doubt.
+        let row = value["request"].as_str().expect(says).parse().unwrap();
+        let row = app.session.store.get(row).await.unwrap();
+        assert_eq!(value["number"], row.sequence, "{answer}");
+        assert_ne!(row.path, path);
+        assert!(listed(&app).await.is_empty(), "{answer}");
+    }
+}
+
 /// The passive scan sees the same in the rows of the check and of a Retest, and
 /// says nothing more of it. What the person sends it tells.
 #[tokio::test(flavor = "multi_thread")]
@@ -1003,7 +1115,16 @@ async fn a_file_and_a_redirect_are_told_once() {
             // It takes what begins with its own address.
             "own" if value != "/account" && !value.contains("://127.0.0.1") => status(400, "no"),
             "own" => leads(&value),
-            _ => open(&below(&value), false),
+            _ => match open(&below(&value), false) {
+                // It begins with a comment, as other files of the system do.
+                it if uri.path() == "/file"
+                    || it.status() != 200
+                    || it.headers()["content-type"] == "text/html; charset=utf-8" =>
+                {
+                    it
+                }
+                _ => MAC_ACCOUNTS.into_response(),
+            },
         }
     }))
     .await;
@@ -1029,6 +1150,7 @@ async fn a_file_and_a_redirect_are_told_once() {
     let mut own = Vec::new();
     for (path, its) in [
         ("/file?file=invoice.pdf", "/file?file=../../etc/passwd"),
+        ("/mac?file=invoice.pdf", "/mac?file=../../etc/passwd"),
         ("/go?next=/account", "/go?next=https://partner.example.com/"),
         (
             "/out?own=/account",

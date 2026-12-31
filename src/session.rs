@@ -224,7 +224,7 @@ impl SeverityCounts {
     pub fn count<'a>(findings: impl IntoIterator<Item = &'a ScannerFinding>) -> Self {
         let mut counts = Self::default();
         for finding in findings.into_iter().filter(|finding| !finding.hidden) {
-            *match finding.severity {
+            *match finding.severity_now() {
                 Severity::Critical => &mut counts.critical,
                 Severity::High => &mut counts.high,
                 Severity::Medium => &mut counts.medium,
@@ -297,8 +297,8 @@ pub struct TrafficOverview {
 }
 
 impl TrafficOverview {
-    /// CONNECT tunnels, records without a host and what the browser sent by
-    /// itself stay out of the hosts, as the site map leaves them out. A mark is
+    /// CONNECT tunnels, records without a host, Sniper's own page and what the
+    /// browser sent by itself stay out of the hosts, as the site map leaves them out. A mark is
     /// a colour or the operator's note, not a note Sniper adds itself.
     pub fn from_records<'a>(
         records: impl IntoIterator<Item = &'a TransactionRecord>,
@@ -315,7 +315,10 @@ impl TrafficOverview {
             if record.color_tag.is_some() || record.user_note.is_some() {
                 overview.marked_requests += 1;
             }
-            if record.method != "CONNECT" && !record.host.is_empty() {
+            if record.method != "CONNECT"
+                && !record.host.is_empty()
+                && !record.is_the_page_of_sniper()
+            {
                 let (host, scheme) = (record.host.as_str(), record.scheme.as_str());
                 *captured
                     .entry((host, scheme, record.is_a_browser_request()))
@@ -956,6 +959,7 @@ impl SessionContext {
                 snapshot.findings_cleared_through,
                 &scanner_config,
                 max_entries,
+                |id| read_transaction_at(&storage_dir, *snapshot.transaction_locators.get(&id)?),
             )
         } else {
             snapshot.scanner_findings
@@ -2352,7 +2356,7 @@ fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnaps
 /// crash took. Rows up to `cleared_through` had theirs cleared; 0 is no clear.
 /// A saved finding stays the one of its issue. Where they are too many, the
 /// oldest go, but not those that no scan makes again: an agent's and an Active
-/// Scan's.
+/// Scan's. `saved` reads a row with its bodies from the file, if it is there.
 fn recover_missing_scanner_findings(
     session: Uuid,
     findings: Vec<ScannerFinding>,
@@ -2361,11 +2365,19 @@ fn recover_missing_scanner_findings(
     cleared_through: u64,
     config: &ScannerConfig,
     max_entries: usize,
+    saved: impl Fn(Uuid) -> Option<TransactionRecord>,
 ) -> Vec<ScannerFinding> {
     let covered_records: HashSet<Uuid> = findings.iter().map(|finding| finding.record_id).collect();
     let findings = crate::scanner::distinct_findings(findings);
+    let mut told = crate::access::inputs::Retested::default();
+    for finding in findings.iter().filter(|it| it.is_of_a_check()) {
+        let id = finding.record_id;
+        let replayed = || transactions.iter().find(|it| it.id == id).cloned();
+        told.add(finding.clone(), saved(id).or_else(replayed));
+    }
     let mut recovery = crate::scanner::Rescan::new(config.clone())
         .for_session(session)
+        .without(told)
         .beside(&findings);
     for record in transactions {
         if (cleared_through == 0 || record.sequence > cleared_through)
@@ -3299,6 +3311,7 @@ impl SessionRegistry {
                 snapshot.findings_cleared_through,
                 &snapshot.scanner_config,
                 self.max_entries,
+                |id| read_transaction_at(&storage_dir, *snapshot.transaction_locators.get(&id)?),
             );
         }
         let replayed_websocket_journal = snapshot.replayed_websocket_journal;
@@ -5055,11 +5068,6 @@ fn copy_transactions_meta(
     path: &Path,
     locators: &HashMap<Uuid, BodyLocator>,
 ) -> Result<()> {
-    #[derive(Deserialize)]
-    struct Line {
-        #[serde(rename = "o")]
-        offset: u64,
-    }
     let source_written = last_written(&transactions_path(storage_dir));
     let current = transactions_meta_paths(storage_dir)
         .into_iter()
@@ -5088,7 +5096,9 @@ fn copy_transactions_meta(
             break;
         }
         let row = trim_ascii_whitespace(&line);
-        if !row.is_empty() && offsets.contains(&serde_json::from_slice::<Line>(row)?.offset) {
+        if !row.is_empty()
+            && offsets.contains(&offset_in_meta_line(row).context("a line of another form")?)
+        {
             kept.push(BodyLocator {
                 offset: len,
                 len: u32::try_from(read)? - 1,
@@ -5109,6 +5119,17 @@ fn copy_transactions_meta(
         finalize_json,
     )
     .map_err(|failure| failure.error)
+}
+
+/// Where a `TransactionsMetaLine` says that its row is. That stands at its end:
+/// to read past the record before it took a third of the time of a delete.
+fn offset_in_meta_line(line: &[u8]) -> Option<u64> {
+    let end = &line[line.len().saturating_sub(64)..];
+    let at = end.windows(6).rposition(|part| part == br#"},"o":"#)? + 6;
+    let end = std::str::from_utf8(&end[at..]).ok()?;
+    let (offset, len) = end.strip_suffix('}')?.split_once(r#","l":"#)?;
+    len.parse::<u32>().ok()?;
+    offset.parse().ok()
 }
 
 /// Puts spaces for all but the lines at `kept`, which stay where they are. A load
@@ -12779,6 +12800,7 @@ mod tests {
             0,
             &ScannerConfig::default(),
             100,
+            |_| None,
         );
 
         assert!(findings
@@ -12961,6 +12983,7 @@ mod tests {
                 0,
                 &config,
                 max_entries,
+                |_| None,
             )
             .iter()
             .map(|finding| finding.id)
@@ -12983,6 +13006,7 @@ mod tests {
             0,
             &config,
             issues.len() + 2,
+            |_| None,
         );
         assert_eq!(cut.len(), issues.len() + 2);
         assert!(cut[..issues.len()]
@@ -13051,6 +13075,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
@@ -13062,6 +13087,7 @@ mod tests {
             0,
             &ScannerConfig::default(),
             1,
+            |_| None,
         );
 
         assert_eq!(findings.len(), 1);
@@ -14470,6 +14496,36 @@ mod tests {
         super::write_json(&dir.join("value.json"), &value).unwrap();
         written("a JSON file", len(&dir.join("value.json")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_line_of_the_metadata_says_where_its_row_is() {
+        let mut record = deletion_test_record(1);
+        for note in ["", r#"},"o":7,"l":8}"#, "\u{d55c}\u{ae00}"] {
+            record.notes = vec![note.repeat(9)];
+            for offset in [0, 6_133_040_000, u64::MAX] {
+                let line = super::TransactionsMetaLine {
+                    record: record.clone(),
+                    offset,
+                    len: u32::MAX,
+                };
+                let line = serde_json::to_vec(&line).unwrap();
+                assert_eq!(super::offset_in_meta_line(&line), Some(offset), "{note}");
+                assert_eq!(super::offset_in_meta_line(&line[..line.len() - 1]), None);
+            }
+        }
+        for other in [
+            "",
+            "{}",
+            r#"{"o":1,"l":2,"r":{}}"#,
+            r#"{"r":{},"o":1,"l":2,"x":3}"#,
+        ] {
+            assert_eq!(
+                super::offset_in_meta_line(other.as_bytes()),
+                None,
+                "{other}"
+            );
+        }
     }
 
     // Each delete wrote the whole history again, so an agent that deleted 100
@@ -17699,6 +17755,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         }
     }
 

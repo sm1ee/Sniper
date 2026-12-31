@@ -59,7 +59,7 @@ const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotCalled {
     pub origin: String,
-    /// A script names a path without its method.
+    /// A script can name a path without its method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     /// As it was named, with its query; `{id}` is where the script puts a value.
@@ -247,7 +247,10 @@ fn named_in(
         // A link is for the person, who sees it in the page.
         let read = extract_named(page, content_type, body).into_iter();
         read.filter_map(|found| match found.location.split(':').next() {
-            Some("javascript") => Named::at(&found.url, None, false),
+            Some("javascript") => {
+                let method = Some(&*found.method).filter(|it| !it.is_empty());
+                Named::at(&found.url, method, false)
+            }
             Some("form") => Named::at(&found.url, Some(&found.method), true),
             _ => None,
         })
@@ -397,6 +400,14 @@ fn beginning(part: &str) -> String {
 /// The paths that requests went to, with their origin and methods.
 type Called = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
 
+/// A method, and the parts of a path from its start or from its end.
+type CalledBy<'a> = (Option<&'a String>, Vec<&'a String>);
+
+fn starts_one<'a>(paths: &BTreeSet<CalledBy<'a>>, name: CalledBy<'a>) -> bool {
+    let next = paths.range(&name..).next();
+    next.is_some_and(|it| it.0 == name.0 && it.1.starts_with(&name.1))
+}
+
 /// Without what was called, what is only an address that called paths start
 /// with, and what is there twice. The second is whether that is all: a name that
 /// `MOST_COMPARED` leaves no room for is in no list. That a request went to its
@@ -416,15 +427,17 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
         .partition(|(it, _)| it.parts().iter().any(|part| part.contains('{')));
 
     // Next to a path without a value, in their order, are those that start with
-    // it, so it is compared with one alone. From behind it is the same.
-    let from_the_start = called.keys().map(|(_, path)| path.iter().collect());
-    let from_the_start: BTreeSet<Vec<_>> = from_the_start.collect();
-    let from_behind = called.keys().map(|(_, path)| path.iter().rev().collect());
-    let from_behind: BTreeSet<Vec<_>> = from_behind.collect();
-    let starts_one = |paths: &BTreeSet<Vec<&String>>, name: Vec<&String>| {
-        let next = paths.range::<Vec<_>, _>(&name..).next();
-        next.is_some_and(|path| path.starts_with(&name))
+    // it, so it is compared with one alone. From behind it is the same. Each is
+    // there for its methods, and once for a name that has none.
+    let by_method = |parts: fn(&[String]) -> Vec<&String>| -> BTreeSet<CalledBy> {
+        let each = called.iter().flat_map(|((_, path), methods)| {
+            let methods = methods.iter().map(Some).chain([None]);
+            methods.map(move |method| (method, parts(path)))
+        });
+        each.collect()
     };
+    let from_the_start = by_method(|path| path.iter().collect());
+    let from_behind = by_method(|path| path.iter().rev().collect());
     // `/user/login` was called and is named: that call is none of `/user/{name}`.
     let mut taken: HashMap<String, HashMap<Vec<String>, BTreeSet<Option<String>>>> = HashMap::new();
     for (it, from) in fixed {
@@ -436,12 +449,15 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
             let methods = called.get(&at);
             methods.is_some_and(|all| method.is_none_or(|method| all.contains(method)))
         } else {
-            starts_one(&from_behind, at.1.iter().rev().collect())
+            let from_its_end = at.1.iter().rev().collect();
+            starts_one(&from_behind, (it.method.as_ref(), from_its_end))
         };
         if is_one {
             let paths = taken.entry(at.0).or_default();
             paths.entry(at.1).or_default().insert(it.method);
-        } else if it.whole || !starts_one(&from_the_start, at.1.iter().collect()) {
+        } else if it.whole
+            || !starts_one(&from_the_start, (it.method.as_ref(), at.1.iter().collect()))
+        {
             left.entry(key(&it, &at.1)).or_insert((it, from));
         }
     }
@@ -487,12 +503,12 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
                     let is_at = |at: usize| {
                         let mut methods = methods.iter();
                         fits(&parts, &path[at..])
-                            && (at < before
-                                || methods.any(|method| {
-                                    it.method.as_ref().is_none_or(|it| it == method)
-                                        && !is_taken(&it.origin, &path[at..], method)
-                                        && !is_taken(origin, path, method)
-                                }))
+                            && methods.any(|method| {
+                                it.method.as_ref().is_none_or(|it| it == method)
+                                    && (at < before
+                                        || !is_taken(&it.origin, &path[at..], method)
+                                            && !is_taken(origin, path, method))
+                            })
                     };
                     // With a slash at its end it is a part from anywhere in a path.
                     let within = it.path.ends_with('/') && (0..before).any(is_at);
@@ -569,7 +585,7 @@ impl Row {
             || !in_scope && imported.is_empty()
             // The list of what was called leaves these out too.
             || record.is_a_guess()
-            || record.is_the_browsers_own(include, exclude)
+            || record.is_not_of_the_target(include, exclude)
         {
             return None;
         }
@@ -619,6 +635,17 @@ fn asked_for_a_map(record: &TransactionRecord) -> Option<((String, String), bool
     let is_page = kind.is_some_and(|it| it.to_ascii_lowercase().contains("html"));
     let is_there = matches!(record.status, Some(200..=299)) && !is_page;
     Some(((origin_of(record)?, percent_decode(path)), is_there))
+}
+
+fn host_of(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, host)| host)
+}
+
+/// Whether a host is of the site of a page, whatever the scheme of each: a page on http
+/// can have its API and its scripts on https.
+fn is_of_the_site(page: &str, host: &str) -> bool {
+    let scheme = page.split("://").next().unwrap_or_default();
+    origin_is_same_site(page, scheme, host)
 }
 
 fn origin_of(record: &TransactionRecord) -> Option<String> {
@@ -929,8 +956,12 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             // Without a Scope each script that the pages have is here, and the
             // paths in one of another site are that site's.
             let site = page.origin().ascii_serialization();
-            let own = origin_is_same_site(&site, source.url.scheme(), &source.host);
-            (own || !include.is_empty()).then_some((source.sequence, *id, source, page))
+            (is_of_the_site(&site, &source.host) || !include.is_empty()).then_some((
+                source.sequence,
+                *id,
+                source,
+                page,
+            ))
         })
         .collect();
     // The scripts that Sniper got come last: they would push out the older one
@@ -971,9 +1002,6 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
     // A host that the Scope names is one to look at before anybody went there.
     // Of one that HTTP has, only its captured origins are the site's.
-    fn host_of(origin: &str) -> &str {
-        origin.split_once("://").map_or(origin, |(_, host)| host)
-    }
     let hosts: HashSet<String> = known.iter().map(|it| host_of(it).to_string()).collect();
     let (wanted, unwanted) = (include.clone(), exclude.clone());
     let known = Arc::new(move |origin: &str| {
@@ -1091,8 +1119,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             .filter(|all| all.len() == 1)
             .and_then(|all| all.first());
         if let Some(origin) = origin.filter(|_| !it.whole && it.origin == page) {
-            let (scheme, host) = origin.split_once("://").unwrap_or_default();
-            if has_scope || origin_is_same_site(&page, scheme, host) {
+            if has_scope || is_of_the_site(&page, host_of(origin)) {
                 it.origin = origin.to_string();
             }
         }
@@ -1159,10 +1186,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         let page = from[&id].2.origin().ascii_serialization();
         let of_the_site = || {
             let mut others = asked_at.iter();
-            others.find(|(origin, _)| {
-                let (scheme, host) = origin.split_once("://").unwrap_or_default();
-                origin_is_same_site(&page, scheme, host)
-            })
+            others.find(|(origin, _)| is_of_the_site(&page, host_of(origin)))
         };
         let Some((origin, (path, like))) = asked_at.get_key_value(&page).or_else(of_the_site)
         else {
@@ -1425,6 +1449,61 @@ mod tests {
                 r#"get("/team/all") + get(`/team/${name}`)"#,
                 "/team/{name}",
             ),
+            // The method beside a path in a script.
+            (
+                "the argument before it",
+                JS,
+                r#"api("POST", "/api/v2/billing/checkout", { plan })"#,
+                "POST /api/v2/billing/checkout",
+            ),
+            (
+                "the argument after it",
+                JS,
+                r#"api("/api/v2/billing/checkout", "PUT", { plan })"#,
+                "PUT /api/v2/billing/checkout",
+            ),
+            (
+                "behind a base",
+                JS,
+                r#"fetch(BASE + "/api/v2/me", { method: "DELETE" })"#,
+                "DELETE /api/v2/me",
+            ),
+            (
+                "in the options of fetch",
+                JS,
+                "fetch(`/api/v2/keys/${key.id}`, { headers: { a: 1 }, method: 'DELETE' })",
+                "DELETE /api/v2/keys/{id}",
+            ),
+            (
+                "a path that was called with another method",
+                JS,
+                r#"api("DELETE", "/api/v2/me") + api("PATCH", "/api/v2/me")"#,
+                "DELETE /api/v2/me",
+            ),
+            (
+                "a path that others start with, of another method",
+                JS,
+                r#"api("POST", "/api/v2/orders") + api("GET", "/api/v2/orders")"#,
+                "POST /api/v2/orders",
+            ),
+            (
+                "the same with a value in it",
+                JS,
+                "api('DELETE', `/api/v2/orders/${id}`) + api('GET', `/api/v2/orders/${id}`)",
+                "DELETE /api/v2/orders/{id}",
+            ),
+            (
+                "its address in front",
+                JS,
+                r#"api("PATCH", "/me") + api("PUT", "/me")"#,
+                "PUT /me",
+            ),
+            (
+                "the same path by itself in another place",
+                JS,
+                r#"let at = "/api/v2/refund"; api("POST", "/api/v2/refund")"#,
+                "POST /api/v2/refund",
+            ),
             // What was called.
             (
                 "a fixed path of another method",
@@ -1434,6 +1513,12 @@ mod tests {
                 "POST /user/login",
             ),
             ("called", JS, r#""/api/v2/me""#, ""),
+            (
+                "called, by a protocol with methods of its own",
+                JS,
+                r#"rpc.call("/user/login", { method: "post" })"#,
+                "",
+            ),
             (
                 "the end of a called path",
                 JS,
@@ -1614,6 +1699,54 @@ mod tests {
                 .map(|it| format!("api {}", it.path))
                 .collect();
             assert_eq!(list, expected, "{sent:?}");
+            drop((session, state));
+            let _ = std::fs::remove_dir_all(config.data_dir);
+        }
+    }
+
+    // A browser takes the two for other sites, but the app is one.
+    #[tokio::test]
+    async fn a_page_on_http_can_have_its_api_and_scripts_on_https() {
+        let script = "get('/v2/admin/users');gql`query Refunds { refunds { id } }`;\
+            import('./admin-Ab12Cd34.js')";
+        for (scheme, host) in [
+            ("http", "shop.example.com"),
+            ("https", "static.example.com"),
+        ] {
+            let config = config();
+            let state = crate::state::AppState::new(config.clone()).unwrap();
+            let session = state.session().await;
+            let mut js = answered("/app.js".into(), "text/javascript", script);
+            (js.scheme, js.host) = (scheme.into(), host.into());
+            js.request.headers.push(crate::model::HeaderRecord {
+                name: "referer".into(),
+                value: "http://shop.example.com/cart".into(),
+            });
+            session.store.insert(js).await;
+            let mut page = answered("/cart".into(), "text/html", "<h1>Cart</h1>");
+            page.scheme = "http".into();
+            session.store.insert(page).await;
+            for mut row in [
+                answered("/v2/orders/7".into(), "application/json", "{}"),
+                crate::store::tests::graphql_request("query Me { me }"),
+            ] {
+                (row.scheme, row.host) = ("https".into(), "api.example.com".into());
+                session.store.insert(row).await;
+            }
+            let NotCalledList {
+                endpoints, scripts, ..
+            } = read(&session).await;
+            let shown = |it: &NotCalled| (it.origin.clone() + &it.path, it.operation.clone());
+            let shown: Vec<_> = endpoints.iter().map(shown).collect();
+            let api = |path: &str| format!("https://api.example.com{path}");
+            let expected = [
+                (api("/v2/admin/users"), None),
+                (api("/graphql"), Some("query Refunds".to_string())),
+            ];
+            assert_eq!(shown, expected, "{host}");
+            let scripts: Vec<_> = scripts.into_iter().map(|it| it.url).collect();
+            let expected = format!("{scheme}://{host}/admin-Ab12Cd34.js");
+            assert!(scripts.contains(&expected), "{scripts:?}");
             drop((session, state));
             let _ = std::fs::remove_dir_all(config.data_dir);
         }
@@ -1897,9 +2030,19 @@ mod tests {
         );
         session.store.replace_all(vec![file.clone()]).await;
         assert_eq!(list().await, [], "nothing says where GraphQL goes");
-        session.store.insert(newest).await;
+        session.store.insert(newest.clone()).await;
         let listed = list().await;
         assert_eq!((listed.len(), listed[0].1), (4, Some(file.id)));
+
+        // The same in a list, as a client that sends several at a time asks for it.
+        let mut in_a_list = answers("", json!([{ "data": null }, schema::tests::shop()]));
+        in_a_list.request.body_preview =
+            json!([{ "query": "{ me }" }, { "query": "{ __schema { types { name } } }" }])
+                .to_string();
+        in_a_list.graphql = graphql::of_record(&in_a_list);
+        let rows = [&newest, &in_a_list].map(Clone::clone).to_vec();
+        session.store.replace_all(rows).await;
+        assert_eq!(names(&list().await), format!("{all}, query owner"));
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }

@@ -75,6 +75,37 @@ test("the largest text cuts no column of the frames and pushes nothing of Replac
   assert.match(bodies("#matchReplaceEditorHeader .toolbar-actions").join(), /flex: none;\s*flex-wrap: nowrap;/);
 });
 
+// `.mini-table` stands further down, and its 640 won over the 280 of the frames.
+test("the list of frames is as wide as its pane", () => {
+  assert.match(bodies(".mini-table.frame-table").join(), /min-width: 280px/);
+  assert.deepEqual(bodies(".frame-table").filter((body) => /min-width/.test(body)), []);
+});
+
+// "+2" stood behind the text, where the cell was cut.
+test("a long note leaves the number of the others in sight", () => {
+  assert.match(bodies(".note-preview:has(+ .note-more)").join(), /max-width: calc\(100% - 3em\);[^}]*text-overflow: ellipsis/);
+});
+
+test("the WebSocket list fits as long as it has all its columns", () => {
+  const [, least] = css.match(/@container workspace \(max-width: 800px\) \{\s*#websocketTable \{ min-width: (\d+)px/);
+  const [, fewer] = css.match(/@container workspace \(max-width: (\d+)px\) \{\s*#websocketTable \{ min-width: 0/);
+  assert.ok(Number(least) + 13 <= Number(fewer) + 1, `${least} at ${fewer}`);
+});
+
+// The only session was cut in half where its table scrolls sideways.
+test("the scroll bar under All sessions covers no row", () => {
+  assert.match(bodies(".session-table").join(), /margin-bottom: 12px/);
+  assert.match(css, /\*::-webkit-scrollbar \{[^}]*height: 12px/);
+});
+
+test("the scroll bar of Scan is no bar of the color between its panes", () => {
+  for (const shell of [".recon-shell", ".templates-shell"]) {
+    const scrolls = bodies(shell).filter((body) => /flex-direction: column/.test(body));
+    assert.equal(scrolls.length, 1, shell);
+    assert.match(scrolls[0], /gap: 0;.*background: none/, shell);
+  }
+});
+
 // At 1100x700 with both side panels, each message had the height of one line.
 test("a request and a response that lie one over the other get more than half of a low window", () => {
   // The table's own floor, or its last row runs over the head of the request.
@@ -103,4 +134,43 @@ test("an open inspector hides only the panes it covers, and the Map's packets ha
   const hiding = rules.filter(({ selectors, body }) => /visibility: hidden/.test(body) && /^\.lower-workbench/.test(selectors[0]));
   assert.equal(hiding.length, 1);
   assert.match(hiding[0].selectors[0], /^\.lower-workbench:has\(> \.inspector-column\):not\(\.inspector-collapsed\)/);
+});
+
+const narrowed = (selector, width) => [...css.matchAll(/@container workspace \(max-width: (\d+)px\) \{([^@]*?\n)\}/g)]
+  .filter(([, max]) => width <= Number(max)).flatMap(([, , block]) => [...block.matchAll(/([^{}]+)\{([^{}]*)\}/g)])
+  .filter(([, selectors]) => selectors.includes(selector)).map(([, selectors, body]) => [selectors, body]);
+
+// It scrolled sideways under 852, and from 1101 to 1203.
+test("All sessions fits its centre with a name that can be read", () => {
+  const widths = [170, 84, 84, 88, 96, 64, 80, 136, 120, 156];
+  for (let width = 420; width < 1204; width += 1) {
+    const rules = narrowed(".session-table", width);
+    const gone = rules.filter(([, body]) => /display: none/.test(body)).map(([selectors]) => selectors).join();
+    const shown = widths.filter((_, at) => !gone.includes(`:nth-child(${at + 1})`) && !(gone.includes(":nth-child(n + 5):nth-child(-n + 7)") && at > 3 && at < 7));
+    const least = Number(rules.findLast(([, body]) => /min-width/.test(body))?.[1].match(/min-width: (\d+)/)[1] ?? 1204);
+    assert.ok(least <= width - 12, `${least} in ${width}`);
+    assert.ok(shown.reduce((sum, one) => sum + one) <= width, `${shown} in ${width}`);
+  }
+});
+
+// Recon's Sources and Active scan's Tags stood past the edge.
+test("a list of Scan leaves its last column out where the form beside it takes the room", () => {
+  const [[, body], [gone, hides]] = narrowed(".recon-table:not(.access-table)", 720);
+  assert.match(body, /min-width: 0/);
+  assert.match(gone, /tr > :last-child:not\(:only-child\)/, "an empty list keeps its line");
+  assert.match(hides, /display: none/);
+  // Beside the form there is what is left of it: 480, which all its columns need.
+  assert.ok(721 - Math.max(230, 721 * 0.27) - 1 >= 480);
+});
+
+// Findings and TCP gave a third of an empty table to no column.
+test("the line of an empty list spans no column that a narrow centre hides", () => {
+  const rule = css.match(/([^{}]*\.mini-table :is\(\.tcp-empty, \.recon-empty\)) \{([^}]*)\}/);
+  assert.match(rule?.[1] || "", /:is\(\.findings-table, #websocketTable\) \.empty-row > td:only-child/);
+  assert.match(rule[2], /display: block/);
+  assert.match(rule[2], /border: 0/, "no line under a part of the width");
+});
+
+test("the count of HTTP is not cut in a narrow centre, where the filters have no names", () => {
+  assert.match(css, /\.filter-short \{ display: none; \}\s*@container workspace \(max-width: 1100px\) \{\s*\.filter-names \{ display: none; \}\s*\.filter-short \{ display: inline; \}/);
 });

@@ -144,7 +144,7 @@ test("Esc closes a list's details, unless a field, a menu or a dialog has it", (
     document: { querySelectorAll: (selector) => selector === ".context-menu" ? [menu] : [detail([]), detail(drawn)] },
   });
   const press = (over = {}) => {
-    const event = { key: "Escape", prevented: false, preventDefault() { this.prevented = true; }, ...over };
+    const event = { key: "Escape", prevented: false, target: {}, preventDefault() { this.prevented = true; }, ...over };
     context.onDetailEscape(event);
     return event.prevented;
   };
@@ -154,6 +154,12 @@ test("Esc closes a list's details, unless a field, a menu or a dialog has it", (
   assert.equal(press({ isComposing: true }), false);
   field = true;
   assert.equal(press(), false);
+  const asked = [];
+  const button = (found) => ({ target: { closest: (selector) => { asked.push(selector); return found; } } });
+  assert.equal(press(button({})), true, "a button of the screen");
+  assert.equal(press(button(null)), false, "one of the Agent panel, or with its menu open");
+  assert.equal(asked[0], ".workspace button:not([aria-haspopup][aria-expanded='true'])");
+  assert.equal(clicks.pop(), drawn);
   field = false; modal = {};
   assert.equal(press(), false);
   modal = null; menu.getClientRects = () => drawn;

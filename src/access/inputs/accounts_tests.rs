@@ -272,6 +272,35 @@ fn of_an_account() -> Vec<Asks> {
             |_| no(400),
         ),
         asks(
+            "XML that says who signs the message",
+            "POST /soap",
+            "text/xml",
+            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Header><w:Security xmlns:w=\"urn:w\">\
+             <w:Username>bob</w:Username><w:Password>good1</w:Password></w:Security></s:Header>\
+             <s:Body><GetPrice><item>shoe</item></GetPrice></s:Body></s:Envelope>",
+            "good1",
+            "wrong",
+            |_| no(400),
+        ),
+        asks(
+            "XML that names its values",
+            "POST /rpc",
+            "application/xml",
+            "<call><param name=\"pin\">4711</param><param name=\"to\" value=\"Ada\"/><member><name>memo</name><value>rent</value></member></call>",
+            ">4711<",
+            ">4712<",
+            |_| no(400),
+        ),
+        asks(
+            "a sign-in in XML in other words",
+            "POST /soap",
+            "application/soap+xml",
+            "<LoginRequest><email>bob@example.com</email><geheim><![CDATA[sunshine]]></geheim></LoginRequest>",
+            "sunshine",
+            "sunshin3",
+            |_| no(401),
+        ),
+        asks(
             "a sign-in in other words",
             "POST /user/login",
             JSON,

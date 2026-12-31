@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,7 +17,11 @@ use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 use crate::{
-    access::inputs::leads_to_made_up_site,
+    access::{
+        inputs::{leads_to_made_up_site, Retested},
+        other_site::OTHER_SITE,
+        token::TOKEN,
+    },
     model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE},
     recheck::{Checked, FindingCheck, Outcome},
     recon_sources::entity_decode,
@@ -29,6 +33,7 @@ mod debug_pages;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
+mod opened_entity;
 mod opened_socket;
 mod quoted;
 pub(crate) mod returned_input;
@@ -72,13 +77,20 @@ pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
+pub(crate) const OPEN_REDIRECT: &str = "Possible open redirect";
+
 /// What Check inputs proves with a control, and has a finding of its own for, or
 /// what an address that it made up looks like.
 pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding, record: &TransactionRecord) -> bool {
     let is_its_own = match &*finding.title {
         // `origin:port@host` reads as a password.
-        "/etc/passwd in response" | "win.ini in response" | "Credentials in URL" => true,
-        "Possible open redirect" => leads_to_made_up_site(record),
+        "/etc/passwd in response"
+        | "win.ini in response"
+        | source_code::SYSTEM_FILE
+        // The check has tried what that one says to try.
+        | opened_entity::TITLE
+        | "Credentials in URL" => true,
+        OPEN_REDIRECT => leads_to_made_up_site(record),
         _ => false,
     };
     is_its_own && finding.rule_id.is_empty()
@@ -350,6 +362,35 @@ pub struct ScannerFinding {
     /// leaves it out.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
+    /// What was changed of it by hand. The rest stays as it was found, since
+    /// that tells the same one when it is found again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<FindingEdit>,
+}
+
+/// What a person or an agent put in place of what a finding says.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FindingEdit {
+    /// Only one that was added has a title of somebody's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    /// Beside what a rule says. One that was added has it as its detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// A finding as it is read: as it is now, and as it was found where that is not
+/// the same.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadFinding {
+    #[serde(flatten)]
+    pub finding: ScannerFinding,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<FindingEdit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -388,6 +429,105 @@ impl ScannerFinding {
         [crate::templates::ACTIVE_RULE_PREFIX, AGENT_RULE_PREFIX]
             .iter()
             .any(|prefix| self.rule_id.starts_with(prefix))
+    }
+
+    /// Whether the person or an agent wrote it, and no rule or check of Sniper.
+    pub fn is_added(&self) -> bool {
+        self.rule_id.starts_with(AGENT_RULE_PREFIX)
+            && [AGENT_CATEGORY, YOU].contains(&&*self.category)
+    }
+
+    pub fn title_now(&self) -> &str {
+        let edited = self.edit.as_ref().and_then(|it| it.title.as_deref());
+        edited.unwrap_or(&self.title)
+    }
+
+    pub fn severity_now(&self) -> &Severity {
+        let edited = self.edit.as_ref().and_then(|it| it.severity.as_ref());
+        edited.unwrap_or(&self.severity)
+    }
+
+    /// What its detail says now, and the note beside that.
+    pub fn detail_now(&self) -> (&str, &str) {
+        let note = self.edit.as_ref().and_then(|it| it.note.as_deref());
+        match note {
+            Some(note) if self.is_added() => (note, ""),
+            _ => (&self.detail, note.unwrap_or_default()),
+        }
+    }
+
+    pub fn read(mut self) -> ReadFinding {
+        let Some(edit) = self.edit.clone() else {
+            return ReadFinding {
+                finding: self,
+                note: String::new(),
+                original: None,
+            };
+        };
+        let (detail, note) = self.detail_now();
+        let (detail, note) = (detail.to_string(), note.to_string());
+        let (title, severity) = (self.title_now().to_string(), self.severity_now().clone());
+        let title = std::mem::replace(&mut self.title, title);
+        let severity = std::mem::replace(&mut self.severity, severity);
+        let detail = std::mem::replace(&mut self.detail, detail);
+        self.edit = None;
+        let original = FindingEdit {
+            title: edit.title.map(|_| title),
+            severity: edit.severity.map(|_| severity),
+            note: edit.note.filter(|_| self.is_added()).map(|_| detail),
+        };
+        ReadFinding {
+            finding: self,
+            note,
+            original: Some(original).filter(|it| *it != FindingEdit::default()),
+        }
+    }
+
+    /// Its edit once `change` is made too. What is said as it was found is none.
+    pub(crate) fn edit_with(&self, change: FindingEdit) -> Result<Option<FindingEdit>, String> {
+        let mut edit = self.edit.clone().unwrap_or_default();
+        let trimmed = |text: Option<String>| text.map(|it| it.trim().to_string());
+        let (title, note) = (trimmed(change.title), trimmed(change.note));
+        if [&title, &note]
+            .into_iter()
+            .flatten()
+            .any(|text| text.len() > MAX_SCANNER_FIELD_BYTES)
+        {
+            return Err("A text is too long.".to_string());
+        }
+        if let Some(title) = title {
+            if !self.is_added() {
+                return Err("The title of a rule stays. Change the severity or the note.".into());
+            }
+            if title.is_empty() {
+                return Err("The title is empty.".to_string());
+            }
+            edit.title = Some(title).filter(|it| *it != self.title);
+        }
+        if let Some(severity) = change.severity {
+            edit.severity = Some(severity).filter(|it| *it != self.severity);
+        }
+        if let Some(note) = note {
+            let found = if self.is_added() { &*self.detail } else { "" };
+            edit.note = Some(note).filter(|it| it != found);
+        }
+        Ok(Some(edit).filter(|it| *it != FindingEdit::default()))
+    }
+
+    /// What of its edit holds for `newer`, the same one as it was found since. A
+    /// severity was set in view of the one that it had, and what somebody has just
+    /// written has no older words over it.
+    fn edit_for(&self, newer: &ScannerFinding) -> Option<FindingEdit> {
+        let mut edit = self.edit.clone().filter(|_| !newer.is_added())?;
+        if newer.severity != self.severity {
+            edit.severity = None;
+        }
+        Some(edit).filter(|it| *it != FindingEdit::default())
+    }
+
+    /// Whether a check of Sniper wrote it that sends what the passive scan can see.
+    pub(crate) fn is_of_a_check(&self) -> bool {
+        [INPUTS, OTHER_SITE, TOKEN].contains(&&*self.category)
     }
 
     /// What the agent reads in place of the evidence. No name tells a password
@@ -438,9 +578,9 @@ impl ScannerFinding {
             record_id: self.record_id,
             found_at: self.found_at,
             rule_id: self.rule_id.clone(),
-            severity: self.severity.clone(),
+            severity: self.severity_now().clone(),
             category: self.category.clone(),
-            title: self.title.clone(),
+            title: self.title_now().to_string(),
             scheme: self.scheme.clone(),
             host: self.host.clone(),
             path: self.path.clone(),
@@ -627,6 +767,7 @@ impl ScannerStore {
         })?;
         let listed = entries.remove(index)?;
         (finding.id, finding.hidden) = (listed.id, listed.hidden);
+        finding.edit = listed.edit_for(&finding);
         finding.seen_also_at(&listed);
         let id = finding.id;
         seen.remove(&dedup_key);
@@ -668,6 +809,18 @@ impl ScannerStore {
             .collect();
         self.revision.store(next_revision(), Ordering::Relaxed);
         changed
+    }
+
+    /// Puts `edit` in the place of the one that a finding has. False when the
+    /// finding is gone.
+    pub async fn set_edit(&self, id: Uuid, edit: Option<FindingEdit>) -> bool {
+        let mut entries = self.entries.write().await;
+        let Some(finding) = entries.iter_mut().find(|it| it.id == id) else {
+            return false;
+        };
+        finding.edit = edit;
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        true
     }
 
     pub async fn get(&self, id: Uuid) -> Option<ScannerFinding> {
@@ -718,11 +871,11 @@ impl ScannerStore {
             worst
                 .entry(finding.record_id)
                 .and_modify(|severity| {
-                    if finding.severity > *severity {
-                        *severity = finding.severity.clone();
+                    if finding.severity_now() > severity {
+                        *severity = finding.severity_now().clone();
                     }
                 })
-                .or_insert_with(|| finding.severity.clone());
+                .or_insert_with(|| finding.severity_now().clone());
         }
         worst
     }
@@ -772,7 +925,8 @@ impl ScannerStore {
         entries
             .iter()
             .filter(|finding| {
-                !finding.hidden && matches!(finding.severity, Severity::Critical | Severity::High)
+                !finding.hidden
+                    && matches!(finding.severity_now(), Severity::Critical | Severity::High)
             })
             .count()
     }
@@ -785,6 +939,14 @@ impl ScannerStore {
             .filter(|finding| !finding.hidden && !finding.outlives_rescan())
             .map(|finding| finding.record_id)
             .collect()
+    }
+
+    /// How many findings a rescan makes again without what was changed in them.
+    pub async fn edited_count(&self) -> usize {
+        let entries = self.entries.read().await;
+        let is_lost =
+            |it: &&ScannerFinding| it.edit.is_some() && !it.hidden && !it.outlives_rescan();
+        entries.iter().filter(is_lost).count()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FindingSummary> {
@@ -842,12 +1004,12 @@ impl ScannerStore {
             .collect()
     }
 
-    /// The requests that Check inputs has findings of. The live scan asks for them,
-    /// and a list can have 20,000 findings, too many to copy for a row.
-    pub(crate) async fn requests_of_inputs(&self) -> Vec<Uuid> {
+    /// What the checks found that the passive scan can see too. The live scan asks
+    /// for it, and a list can have 20,000 findings, too many to copy for a row.
+    pub(crate) async fn of_checks(&self) -> Vec<ScannerFinding> {
         let entries = self.entries.read().await;
-        let its = entries.iter().filter(|it| it.category == INPUTS);
-        its.map(|it| it.record_id).collect()
+        let its = entries.iter().filter(|it| it.is_of_a_check());
+        its.cloned().collect()
     }
 }
 
@@ -864,6 +1026,7 @@ const API_DESCRIPTION: &str = "Swagger/OpenAPI spec exposed";
 const INTERNAL_IP: &str = "Internal IP address detected in response";
 const EMAIL_ADDRESS: &str = "Email address in response";
 const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
+const TOKEN_PATTERN: &str = "Secret/Token pattern detected in response";
 /// Its evidence has the password, so each is a finding of its own.
 const PASSWORD: &str = "Password detected in response";
 /// Findings of a password whose evidence is the name before it alone. Its digest
@@ -1102,7 +1265,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         (returned_input::CATEGORY, title) if script_flows::TITLES.contains(&title) => {
             finding.evidence.clone()
         }
-        ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
+        ("auth", OPEN_REDIRECT) | (returned_input::CATEGORY, _) => endpoint(),
         // A public policy is an endpoint's own mistake. A missing one is the
         // host's, as a missing security header is: an API has hundreds of
         // endpoints and one cache policy.
@@ -1187,6 +1350,7 @@ pub struct Rescan {
     scanned: HashSet<Uuid>,
     jwt_secrets: jwt_secrets::Tried,
     history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+    told: Retested,
 }
 
 /// What a rescan asks of a record by itself, so that several are looked at at
@@ -1224,6 +1388,7 @@ impl Rescan {
             scanned: HashSet::new(),
             jwt_secrets: Default::default(),
             history: None,
+            told: Default::default(),
         }
     }
 
@@ -1264,6 +1429,12 @@ impl Rescan {
         self
     }
 
+    /// Leaves out what the checks say of their own requests.
+    pub(crate) fn without(mut self, told: Retested) -> Self {
+        self.told = told;
+        self
+    }
+
     /// What is in Scope and what is excluded from it.
     pub fn with_scope(mut self, scope: (Vec<String>, Vec<String>)) -> Self {
         self.rules.scope = Some(scope);
@@ -1284,7 +1455,7 @@ impl RescanRules {
     /// What a record shows by itself; None for one that is not to be scanned.
     pub fn look(&self, record: &TransactionRecord) -> Option<Vec<ScannerFinding>> {
         let own = match &self.scope {
-            Some((include, exclude)) => record.is_the_browsers_own(include, exclude),
+            Some((include, exclude)) => record.is_not_of_the_target(include, exclude),
             None => record.is_a_browser_request(),
         };
         if own {
@@ -1356,6 +1527,7 @@ impl Rescan {
                 found.extend(more);
             }
         }
+        self.told.leave_out(record, &mut found);
         for finding in found {
             let key = listed_key(&self.seen, &finding);
             match self.seen.entry(key) {
@@ -1453,9 +1625,22 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
             }
             Entry::Occupied(first) => {
                 let first = &mut distinct[*first.get()];
+                // A rescan has what was edited first, then as it is found today.
+                if first.edit.is_some() && finding.edit.is_none() {
+                    let edited = std::mem::replace(first, finding);
+                    (first.id, first.hidden) = (edited.id, edited.hidden);
+                    first.edit = edited.edit_for(first);
+                    if lists_addresses(&edited) {
+                        first.seen_also_at(&edited);
+                    }
+                    continue;
+                }
                 // An earlier version listed it for each host: what the person
                 // put away on one of them must not come back with another.
                 first.hidden |= finding.hidden;
+                if first.edit.is_none() {
+                    first.edit = finding.edit_for(first);
+                }
                 if lists_addresses(&finding) {
                     first.seen_also_at(&finding);
                 }
@@ -1668,9 +1853,10 @@ fn scan(
     }
     if config.is_rule_enabled("error") {
         check_error_messages(record, words, &mut findings);
+        findings.extend(opened_entity::finding(record));
     }
     if config.is_rule_enabled("misconfig") {
-        check_security_misconfig(record, &mut findings);
+        check_security_misconfig(record, &json, &mut findings);
         check_cross_domain_policy(record, &mut findings);
     }
     if config.is_rule_enabled("info") {
@@ -1869,6 +2055,7 @@ fn make_finding(
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
+        edit: None,
     }
 }
 
@@ -2341,7 +2528,7 @@ fn looks_like_jwt(value: &str) -> bool {
         && parts[2]
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '=')
-        && decode_jwt_part(parts[0]).is_some_and(|header| jwt_alg_from_header(&header).is_some())
+        && jwt_alg(parts[0]).is_some()
 }
 
 fn normalize_jwt_token_candidate(value: &str) -> String {
@@ -2430,15 +2617,11 @@ fn analyze_jwt(
         return;
     }
 
-    let header_json = match decode_jwt_part(parts[0]) {
-        Some(json) => json,
-        None => return,
-    };
     let Some(payload_json) = decode_jwt_part(parts[1]) else {
         return;
     };
 
-    let Some(jwt_alg) = jwt_alg_from_header(&header_json) else {
+    let Some(jwt_alg) = jwt_alg(parts[0]) else {
         return;
     };
     let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
@@ -2519,12 +2702,20 @@ const ALG_NONE: &str = "JWT with alg:none";
 const IN_A_TEXT: &str = "The answer has it in a text, where it can be an example.";
 const NO_EXPIRATION: &str = "JWT without expiration";
 
-fn jwt_alg_from_header(header_json: &str) -> Option<String> {
-    let header = serde_json::from_str::<serde_json::Value>(header_json).ok()?;
-    header
-        .get("alg")?
-        .as_str()
-        .map(|alg| alg.to_ascii_lowercase())
+/// The algorithm that the first part of a token names.
+fn jwt_alg(part: &str) -> Option<String> {
+    thread_local! {
+        /// The part that was read last, and its algorithm. Three rules ask for it, some
+        /// twice, and one client sends the same token with all of its requests.
+        static LAST: RefCell<(String, Option<String>)> = RefCell::default();
+    }
+    if let Some(alg) = LAST.with_borrow(|(last, alg)| (last == part).then(|| alg.clone())) {
+        return alg;
+    }
+    let header = serde_json::from_str::<serde_json::Value>(&decode_jwt_part(part)?).ok()?;
+    let alg = header.get("alg")?.as_str()?.to_ascii_lowercase();
+    LAST.set((part.to_string(), Some(alg.clone())));
+    Some(alg)
 }
 
 // ── Rule 2: Security Headers ──
@@ -2917,7 +3108,7 @@ fn secret_patterns() -> (&'static [SecretPattern], &'static [Option<Regex>]) {
     static PATTERNS: &[SecretPattern] = &[
         // ── Cloud provider secrets ──
         (
-            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})"#,
+            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b\\*["']?\s*[:=]\s*\\*["']?([A-Za-z0-9/+=]{40})"#,
             "AWS Secret Access Key",
             Severity::High,
         ),
@@ -6241,7 +6432,11 @@ fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool 
 
 // ── Rule 8: Security Misconfiguration ──
 
-fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_security_misconfig(
+    record: &TransactionRecord,
+    json: &AnswerAsJson,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -6309,7 +6504,8 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
             crate::service_map::request_kind(record),
             "script" | "static"
         )
-        && served_a_page_or_data(record, response);
+        && served_a_page_or_data(record, response)
+        && !is_a_public_key_set(json, &response.body_preview);
     if has_auth && !has_header("cache-control") && a_cache_would_guess(record, response) {
         findings.push(make_finding(
             record,
@@ -6396,6 +6592,20 @@ fn served_a_page_or_data(record: &TransactionRecord, response: &MessageRecord) -
         || ["protobuf", "grpc", "graphql"]
             .iter()
             .any(|kind| mime.contains(kind))
+}
+
+/// A JSON Web Key Set without a private part, which a site shows to everybody.
+fn is_a_public_key_set(json: &AnswerAsJson, body: &str) -> bool {
+    const PRIVATE: [&str; 8] = ["d", "p", "q", "dp", "dq", "qi", "oth", "k"];
+    let is_public = |key: &serde_json::Value| {
+        key["kty"].is_string() && PRIVATE.iter().all(|part| key.get(part).is_none())
+    };
+    body.contains("\"kty\"")
+        && answer_as_json(json, body)
+            .and_then(|set| set.as_object())
+            .filter(|set| set.len() == 1)
+            .and_then(|set| set.get("keys")?.as_array())
+            .is_some_and(|keys| keys.iter().all(is_public))
 }
 
 #[derive(Clone, Copy)]
@@ -6928,6 +7138,9 @@ fn check_info_disclosure(
 }
 
 fn graphql_introspection_value_detected(json: &serde_json::Value) -> bool {
+    if let Some(answers) = json.as_array() {
+        return answers.iter().any(graphql_introspection_value_detected);
+    }
     json.pointer("/data/__schema").is_some_and(|schema| {
         schema["queryType"].is_object()
             || schema["types"]
@@ -7962,7 +8175,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
     // Credentials in URL (userinfo component)
     {
         // Check request path / referer for credentials
-        if url_text_carries_credentials(&record.path) {
+        if url_text_carries_credentials(&record.path, &record.host) {
             findings.push(make_finding(
                 record,
                 Severity::High,
@@ -7974,7 +8187,9 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
         }
         // Also check Referer header
         for h in &record.request.headers {
-            if h.name.eq_ignore_ascii_case("referer") && url_text_carries_credentials(&h.value) {
+            if h.name.eq_ignore_ascii_case("referer")
+                && url_text_carries_credentials(&h.value, &record.host)
+            {
                 findings.push(make_finding(
                     record,
                     Severity::High,
@@ -8050,7 +8265,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                                 record,
                                 Severity::Medium,
                                 "auth",
-                                "Possible open redirect",
+                                OPEN_REDIRECT,
                                 format!("Redirect to external URL based on user-controlled parameter. Query contains '{param}' and Location points to a different host."),
                                 format!("Location: {}", truncate_evidence(loc, 80)),
                             ));
@@ -8306,16 +8521,17 @@ fn password_key_names_a_package(body: &str, word_start: usize) -> bool {
 /// `?` or `#`, and one inside a query value ends with the value at `&`, so an
 /// encoded URL in a parameter (`goto=https://host%252Fpath:1&mail=a@b`) names
 /// none. Matching `user:pass@` across the whole text read those as one.
-fn url_text_carries_credentials(text: &str) -> bool {
-    if url_authority_carries_credentials(text) {
+fn url_text_carries_credentials(text: &str, own_host: &str) -> bool {
+    if url_authority_carries_credentials(text, own_host) {
         return true;
     }
     let once = percent_decode(text);
-    url_authority_carries_credentials(&once)
-        || url_authority_carries_credentials(&percent_decode(&once))
+    url_authority_carries_credentials(&once, own_host)
+        || url_authority_carries_credentials(&percent_decode(&once), own_host)
 }
 
-fn url_authority_carries_credentials(text: &str) -> bool {
+fn url_authority_carries_credentials(text: &str, own_host: &str) -> bool {
+    let own_host = crate::scope::host_without_port(own_host);
     text.match_indices("://").any(|(index, _)| {
         let before = &text.as_bytes()[..index];
         let ends_with = |scheme: &[u8]| {
@@ -8352,6 +8568,11 @@ fn url_authority_carries_credentials(text: &str) -> bool {
         let Some((user, password)) = userinfo.split_once(':') else {
             return false;
         };
+        // The site and a port before the `@` pass for its own address where
+        // only the beginning is checked.
+        if user.eq_ignore_ascii_case(own_host) && password.parse::<u16>().is_ok() {
+            return false;
+        }
         // A name on an internal network may carry an underscore (`db_server`).
         !user.is_empty()
             && !password.is_empty()
@@ -8638,6 +8859,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         }
     }
 
@@ -9918,7 +10140,7 @@ mod tests {
         let text = vec![("content-type", "text/plain")];
         let site = "https://k3f9a8b7c6d5e4f3.example.com/";
         let to = |site| vec![("location", site)];
-        let signed = "/go?next=http://127.0.0.1:8080@k3f9a8b7c6d5e4f3.example.com/";
+        let signed = "/go?next=http://app.example.com:8080@k3f9a8b7c6d5e4f3.example.com/";
         let page = vec![("content-type", "text/html")];
         let script = "<script>location='https://k3f9a8b7c6d5e4f3.example.com/'</script>";
         let redirect = "Possible open redirect";
@@ -9956,7 +10178,7 @@ mod tests {
                 "",
                 302,
             ),
-            // The host with the port of its own server reads as a password.
+            // The port of a host reads as a password where its server has another name.
             ("Credentials in URL", true, signed, vec![], "no", 400),
             // The address of the OAST server, of which only the calls count.
             (
@@ -10368,6 +10590,25 @@ mod tests {
                 .any(|finding| finding.title == "JWT without expiration"),
             "percent-encoded bearer JWTs should still be analyzed"
         );
+    }
+
+    // It answers from memory where the last part was the same.
+    #[test]
+    fn the_algorithm_of_a_token_is_its_own_whatever_came_before() {
+        let parts = [
+            (r#"{"alg":"HS256"}"#, Some("hs256")),
+            (r#"{"alg":"none"}"#, Some("none")),
+            (r#"{"typ":"JWT"}"#, None),
+            ("not-json", None),
+            ("", None),
+        ];
+        for before in ["", parts[0].0, parts[1].0] {
+            for (header, alg) in parts {
+                jwt_alg(&URL_SAFE_NO_PAD.encode(before));
+                let read = jwt_alg(&URL_SAFE_NO_PAD.encode(header));
+                assert_eq!(read.as_deref(), alg, "{header} after {before}");
+            }
+        }
     }
 
     #[test]
@@ -11373,6 +11614,33 @@ mod tests {
                 titles(vec![("Content-Type", content_type)], file, 200).is_empty(),
                 "{content_type}"
             );
+        }
+        // A set of public keys is there for everyone to read, and one with a
+        // private part, or with more beside the keys, is not.
+        let rsa = r#"{"kty":"RSA","kid":"a","use":"sig","alg":"RS256","n":"0vx7","e":"AQAB"}"#;
+        let ec = r#"{"kty":"EC","crv":"P-256","x":"MKBC","y":"4Etl"}"#;
+        for (keys, is_public) in [
+            (format!(r#"{{"keys":[{rsa}]}}"#), true),
+            (format!(r#"{{ "keys" : [ {rsa} , {ec} ] }}"#), true),
+            (
+                format!(
+                    r#"{{"keys":[{rsa},{}]}}"#,
+                    ec.replace("\"x\"", "\"d\":\"870M\",\"x\"")
+                ),
+                false,
+            ),
+            (r#"{"keys":[{"kty":"oct","k":"AyM1"}]}"#.to_string(), false),
+            (r#"{"keys":[{"id":7,"name":"laptop"}]}"#.to_string(), false),
+            (r#"{"keys":[]}"#.to_string(), false),
+            (format!(r#"{{"user":"ann","keys":[{ec}]}}"#), false),
+        ] {
+            for (headers, title) in [(vec![], missing), (vec![cached], public)] {
+                let mut headers = headers.clone();
+                headers.push(("Content-Type", "application/jwk-set+json"));
+                let found = titles(headers, &keys, 200);
+                assert_eq!(found.is_empty(), is_public, "{keys}: {found:?}");
+                assert!(is_public || found == [title], "{keys}: {found:?}");
+            }
         }
     }
 
@@ -12770,6 +13038,12 @@ mod tests {
                 r#"{"data":{"__schema":{"mutationType":{"name":"M"},"types":[{"name":"M"}]}}}"#,
                 1,
             ),
+            // Several questions in one request are answered by a list.
+            (
+                r#"[{"data":{"me":7}},{"data":{"__schema":{"types":[{"name":"A"}]}}}]"#,
+                1,
+            ),
+            (r#"[{"data":{"me":7}},{"data":{"__schema":null}}]"#, 0),
             (r#"{"data":{"__schema":{"types":[]}}}"#, 0),
             (r#"{"data":{"__schema":null}}"#, 0),
             (r#"{"data":{"types":[{"name":"User"}]}}"#, 0),
@@ -13090,6 +13364,18 @@ mod tests {
             (
                 "application/javascript",
                 format!("AWS.config.update({{accessKeyId:e.id,secretAccessKey:'{fake_secret}'}})"),
+            ),
+            // What a webhook got, in a text of the answer.
+            (
+                "application/json",
+                format!(r#"{{"body":"{{\"SecretAccessKey\" : \"{fake_secret}\"}}"}}"#),
+            ),
+            // And in a text within that one, as a log keeps a webhook.
+            (
+                "application/json",
+                format!(
+                    r#"{{"log":"{{\"body\":\"{{\\\"SecretAccessKey\\\":\\\"{fake_secret}\\\"}}\"}}"}}"#
+                ),
             ),
         ] {
             let titles = titles_for("/aws", kind, &body);
@@ -13971,12 +14257,18 @@ mod tests {
             "/bitrix/redirect.php?goto=https://news.example.com%252Fnews%252Fview%253Ftime%253D12:30&mail=a@example.com",
             "/r?url=https://example.com/a:b@c",
             "/r?next=https://example.com?x=1:2&y=z@w",
+            // The site itself, as a check that looks at the beginning wants it.
+            "/r?next=https://example.com:443@evil.example.org/",
+            "/r?next=https%3A%2F%2FEXAMPLE.com%3A8443%40evil.example.org%2F",
         ] {
             assert!(!titles(path, None).iter().any(|title| title == "Credentials in URL"), "{path}");
         }
         for path in [
             "/proxy?u=https://admin:s3cret@internal.example.com/",
             "/proxy?u=https%3A%2F%2Fadmin%3As3cret%40internal.example.com%2F",
+            "/proxy?u=https://example.com:s3cret@internal.example.com/",
+            "/proxy?u=https://example.com:99999@internal.example.com/",
+            "/proxy?u=https://shop:4430@internal.example.com/",
         ] {
             assert!(
                 titles(path, None)
@@ -14191,6 +14483,126 @@ mod tests {
                 .any(|finding| finding.title == "JavaScript source map reference"),
             "sourceMappingURL text outside JS/CSS responses should not create source map Findings"
         );
+    }
+
+    // The map is a text with a password beside its name too, so it was listed twice.
+    #[test]
+    fn a_password_in_a_source_map_is_listed_once() {
+        for (code, names, severity) in [
+            (
+                "export const cfg = { host: 'db1', password: 'Hy72!mmQxz' };",
+                "password",
+                Severity::High,
+            ),
+            (
+                "const cfg = { password: 'Hy72!mmQxz', smtpPassword: 'Gr33n-Kettle-77' };",
+                "password smtpPassword",
+                Severity::High,
+            ),
+            (
+                "const smtpPassword = 'Gr33n-Kettle-77';",
+                "smtpPassword",
+                Severity::Medium,
+            ),
+        ] {
+            let map = serde_json::json!({
+                "version": 3, "sources": ["webpack:///src/config.js"],
+                "sourcesContent": [code], "names": [], "mappings": "AAAA",
+            });
+            let kind = ("content-type", "application/json");
+            let mut record = make_record(vec![], vec![kind], &map.to_string(), 200);
+            record.path = "/assets/app.js.map".into();
+            let mut found = scan_transaction(&record, &ScannerConfig::default());
+            found.retain(|it| it.category == "disclosure");
+            let titles: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(titles, [credentials::IN_A_MAP], "{code}");
+            assert_eq!(found[0].severity, severity, "{code}");
+            for name in names.split(' ') {
+                let says = format!("gives {name} a value");
+                assert!(found[0].detail.contains(&says), "{}", found[0].detail);
+            }
+        }
+        // Of a library, only the text says it.
+        let library = serde_json::json!({
+            "version": 3, "sources": ["webpack:///node_modules/a/i.js", "webpack:///src/a.js"],
+            "sourcesContent": ["const cfg = { password: 'Hy72!mmQxz' };", "a();"],
+            "names": [], "mappings": "AAAA",
+        });
+        let kind = ("content-type", "application/json");
+        let mut record = make_record(vec![], vec![kind], &library.to_string(), 200);
+        record.path = "/assets/app.js.map".into();
+        let found = scan_transaction(&record, &ScannerConfig::default());
+        assert!(found.iter().any(|it| it.title == PASSWORD));
+    }
+
+    // The rules that go by the name of a secret, or by the form of a key, read the
+    // map as any text too.
+    #[test]
+    fn a_secret_in_a_source_map_is_listed_once() {
+        let stripe = concat!("sk", "_live_4eC39HqLyjWDarjtT1zdp7dc");
+        let key = "Stripe Secret Key detected in response";
+        let map = credentials::IN_A_MAP;
+        for (code, titles) in [
+            (
+                "const cfg = { clientSecret: 'Zk3vQ9pLx7Rt2WmN8sYb' };".to_string(),
+                vec![map],
+            ),
+            (
+                "const access_token = \"Zk3vQ9pL+x7Rt2WmN8sYb.a1\";".to_string(),
+                vec![map],
+            ),
+            (
+                "const cfg = { \"jwtSecret\": \"Zk3vQ9pLx7Rt2WmN8sYb\" };".to_string(),
+                vec![map],
+            ),
+            (
+                "const c = {\n  apiKey: 'Zk3vQ9pLx7Rt2WmN8sYb',\n};".to_string(),
+                vec![map],
+            ),
+            // What says whose key it is says more.
+            (
+                format!("const cfg = {{ setupToken: '{stripe}' }};"),
+                vec![key],
+            ),
+            (
+                format!(
+                    "const c = {{ secretKey: '{stripe}', jwtSecret: 'Zk3vQ9pLx7Rt2WmN8sYb' }};"
+                ),
+                vec![key, map],
+            ),
+        ] {
+            let map = serde_json::json!({
+                "version": 3, "sources": ["webpack:///src/config.js"],
+                "sourcesContent": [code], "names": [], "mappings": "AAAA",
+            });
+            let kind = ("content-type", "application/json");
+            let mut record = make_record(vec![], vec![kind], &map.to_string(), 200);
+            record.path = "/assets/app.js.map".into();
+            let mut found = scan_transaction(&record, &ScannerConfig::default());
+            found.retain(|it| it.category == "disclosure");
+            let its: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            assert_eq!(its, titles, "{code}");
+            let of_the_map = found.iter().find(|it| it.title == credentials::IN_A_MAP);
+            assert!(
+                of_the_map.is_none_or(|it| !it.detail.contains("It has ")),
+                "{code}"
+            );
+        }
+        // Another one of a library, with the same name.
+        let map = serde_json::json!({
+            "version": 3, "sources": ["webpack:///node_modules/a/i.js", "webpack:///src/a.js"],
+            "sourcesContent": [
+                "const a = { jwtSecret: 'Nq72kLm0xZNq72kLm0xZ' };",
+                "const a = { jwtSecret: 'Zk3vQ9pLx7Rt2WmN8sYb' };",
+            ],
+            "names": [], "mappings": "AAAA",
+        });
+        let kind = ("content-type", "application/json");
+        let mut record = make_record(vec![], vec![kind], &map.to_string(), 200);
+        record.path = "/assets/app.js.map".into();
+        let mut found = scan_transaction(&record, &ScannerConfig::default());
+        found.retain(|it| it.category == "disclosure");
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     // It has the code of libraries, with their authors and their error texts.
@@ -19501,6 +19913,78 @@ mod tests {
         assert!(store.push(new("Dq9sample")).await);
         assert!(!store.push(found).await);
         assert_eq!(store.count().await, 2);
+    }
+
+    // Somebody called a Low one no bug. What is found since is not what they saw.
+    #[tokio::test]
+    async fn an_edit_holds_only_for_the_severity_that_it_was_made_for() {
+        let mut low = finding("Any site can read this answer");
+        (low.rule_id, low.category) = ("agent:other_site".into(), "other_site".into());
+        low.edit = Some(FindingEdit {
+            severity: Some(Severity::Info),
+            note: Some("Not a bug.".into()),
+            ..Default::default()
+        });
+        let again = |severity| {
+            let mut again = low.clone();
+            (again.id, again.record_id) = (Uuid::new_v4(), Uuid::new_v4());
+            (again.severity, again.edit) = (severity, None);
+            again
+        };
+        let store = ScannerStore::from_findings(10, vec![low.clone()]);
+        let found = |finding: ScannerFinding| {
+            let store = &store;
+            async move {
+                let gone = store.listed_request(&finding).await.unwrap();
+                let id = store
+                    .replace_listed(finding, gone, store.clear_generation())
+                    .await;
+                store.get(id.unwrap()).await.unwrap().read()
+            }
+        };
+        let same = found(again(Severity::Low)).await;
+        assert_eq!(
+            (same.finding.id, same.finding.severity),
+            (low.id, Severity::Info)
+        );
+        assert_eq!(same.original.unwrap().severity, Some(Severity::Low));
+        let worse = found(again(Severity::High)).await;
+        assert_eq!(worse.finding.severity, Severity::High);
+        assert_eq!((&*worse.note, worse.original), ("Not a bug.", None));
+
+        // As a rescan puts them together: what was edited, what is found today,
+        // and once more the edited one where its request is gone.
+        let one = |all: Vec<ScannerFinding>| {
+            let mut all = distinct_findings(all);
+            assert_eq!(all.len(), 1);
+            all.remove(0)
+        };
+        let today = one(vec![low.clone(), again(Severity::High), low.clone()]);
+        assert_eq!((today.id, today.severity_now()), (low.id, &Severity::High));
+        let today = one(vec![low.clone(), again(Severity::Low)]);
+        assert_eq!((today.id, today.severity_now()), (low.id, &Severity::Info));
+        assert_ne!(today.record_id, low.record_id);
+
+        // What somebody has just written is what the list says.
+        let mut guess = finding("Idor");
+        (guess.rule_id, guess.category) = ("agent:you".into(), YOU.into());
+        let mut written = guess.clone();
+        guess.edit = Some(FindingEdit {
+            title: Some("Orders of others".into()),
+            severity: Some(Severity::Info),
+            note: Some("Test data.".into()),
+        });
+        (written.record_id, written.detail) = (Uuid::new_v4(), "Alice reads Bob's.".into());
+        store.replace_all(vec![guess]).await;
+        let read = found(written).await;
+        assert_eq!(
+            (&*read.finding.title, &*read.finding.detail),
+            ("Idor", "Alice reads Bob's.")
+        );
+        assert_eq!(
+            (read.finding.severity, read.original),
+            (Severity::Low, None)
+        );
     }
 
     #[test]

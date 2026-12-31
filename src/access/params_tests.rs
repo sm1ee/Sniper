@@ -5,7 +5,10 @@ use rand::{prelude::SliceRandom, rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, Stops, ADA},
+    super::{
+        inputs::CheckInputs,
+        tests::{App, Stops, ADA},
+    },
     *,
 };
 use crate::{model::MessageRecord, runtime::RuntimeSettingsUpdate};
@@ -460,6 +463,31 @@ async fn a_name_that_does_something_is_told_with_what_it_does() {
 
 // Go and Rails write the names of an address in their own order. Each name before
 // `id` was told as one that changes the page.
+#[tokio::test]
+async fn a_name_that_was_found_can_go_on_to_check_inputs_by_itself() {
+    let app = serve(|it| {
+        let shown = it.has("debug").map(|it| format!("<pre>{it}</pre>"));
+        page(&format!("{SHOES}{}", shown.unwrap_or_default()))
+    })
+    .await;
+    let id = app.walk("/shoes?id=7", &[("cookie", ADA)]).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["values"][0]["name"], "debug", "{answer}");
+    let asked = json!({
+        "session_id": app.session.id(), "request": answer["values"][0]["request"],
+    });
+    let asked: CheckInputs = serde_json::from_value(asked).unwrap();
+    let plan = asked.plan(&app.session, &app.state).await.unwrap();
+    // The names beside it are there for comparison, and no app has them.
+    assert_eq!(plan.names(), ["id", "debug"]);
+
+    let names = LIST.lines().filter(|it| is_made_up(it));
+    assert_eq!(names.collect::<Vec<_>>(), [""; 0]);
+    for name in ["aardvark", "aa", "zzz", "zz-top", "aa12", "debug"] {
+        assert!(!is_made_up(name), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_page_that_sorts_the_names_of_its_address_shows_none() {
     let app = serve(|it| {
@@ -964,6 +992,7 @@ async fn run_until<R: Into<Reply>>(
     };
     let (place, most) = (&plan.place, plan.sends().min(end));
     let mut asker = Asker::new(sender, &None, place, &plan.request, false, most);
+    asker.captured = plan.captured.clone();
     asker.stands_in = Some(Box::new(move |asks, at| {
         let mut headers = HeaderMap::new();
         for header in &asks.request.headers {
@@ -1189,6 +1218,422 @@ async fn each_guess_goes_to_an_address_that_nobody_else_asks_for() {
     let guesses = sent(&app).await;
     let guesses = guesses.iter().filter(|it| it.path != "/me").count();
     assert_eq!(others.len(), guesses);
+}
+
+/// A page that has the value of a header in it, behind a cache.
+struct Cached {
+    what: &'static str,
+    header: &'static str,
+    /// By what the cache tells one request from another. None is not kept.
+    key: fn(&Asked) -> Option<String>,
+    /// The headers by which an answer says that it is a new one, and that it was kept.
+    says: [(&'static str, &'static str); 2],
+    /// How often an address is asked for before it is kept.
+    after: usize,
+    /// How many of them there are, each with what it keeps, that answer in turn.
+    caches: usize,
+    /// The captured request, which has a session or none.
+    has_a_session: bool,
+    /// The header without which the page is not there.
+    needs: Option<&'static str>,
+    told: &'static str,
+    /// What is said of the header, without the numbers of the rows.
+    found: &'static [&'static str],
+}
+
+// The header alone was told, and both hunters had to find out by hand that the edge kept
+// the page for everybody.
+#[tokio::test]
+async fn a_header_in_a_page_that_a_cache_gives_to_others_is_told() {
+    const BACK: &str = "X-Forwarded-Prefix comes back in the page";
+    const KEPT: &str =
+        "X-Forwarded-Prefix comes back in the page, and the cache gives that page to others";
+    const IGNORES: &str = "a cache gives one answer whatever names the address has.";
+    fn address(it: &Asked) -> Option<String> {
+        Some(it.uri.to_string())
+    }
+    fn path(it: &Asked) -> Option<String> {
+        Some(it.uri.path().to_string())
+    }
+    fn device(it: &Asked) -> Option<String> {
+        Some(format!("{} {:?}", it.uri, it.headers.get("x-device-id")))
+    }
+    let x_cache = [("x-cache", "MISS"), ("x-cache", "HIT")];
+    let of = |what, key, told, found| Cached {
+        what,
+        header: "x-forwarded-prefix",
+        key,
+        says: x_cache,
+        after: 1,
+        caches: 1,
+        has_a_session: true,
+        needs: None,
+        told,
+        found,
+    };
+    let cases = [
+        of("by the address", address, "1 name found.", &[KEPT]),
+        Cached {
+            says: [("age", "0"), ("age", "1")],
+            ..of("by its age alone", address, "1 name found.", &[KEPT])
+        },
+        Cached {
+            header: "x-forwarded-host",
+            ..of(
+                "in a header of the answer",
+                address,
+                "1 name found.",
+                &["X-Forwarded-Host comes back in location, and the cache gives that page to others"],
+            )
+        },
+        of(
+            "by the address and this header",
+            |it| Some(format!("{} {:?}", it.uri, it.headers.get("x-forwarded-prefix"))),
+            "1 name found.",
+            &[BACK],
+        ),
+        // Whoever has a session gets a page of their own, and all others get one.
+        of(
+            "by the address and who asks",
+            |it| Some(format!("{} {:?}", it.uri, it.headers.get("cookie"))),
+            "1 name found.",
+            &[KEPT],
+        ),
+        of(
+            "by the address and a session",
+            |it| Some(format!("{} {:?}", it.uri, it.headers.get("cookie")?)),
+            "1 name found.",
+            &[BACK],
+        ),
+        // Most keep nothing of whoever has a session.
+        of(
+            "by the address, without a session alone",
+            |it| address(it).filter(|_| !it.headers.contains_key("cookie")),
+            "1 name found.",
+            &[KEPT],
+        ),
+        of(
+            "it does not look at the query, without a session alone",
+            |it| path(it).filter(|_| !it.headers.contains_key("cookie")),
+            IGNORES,
+            &[BACK],
+        ),
+        Cached {
+            needs: Some("cookie"),
+            ..of("a page for a session", address, "1 name found.", &[KEPT])
+        },
+        of("nothing is kept", |_| None, "1 name found.", &[BACK]),
+        of("it does not look at the query", path, IGNORES, &[]),
+        // Some keep what was asked for a few times, or so often that a guess is the first.
+        Cached {
+            after: 4,
+            ..of("nor does this one, which begins late", path, IGNORES, &[])
+        },
+        Cached {
+            after: 23,
+            ..of("nor this one, which begins at the end", path, IGNORES, &[BACK])
+        },
+        // The value then stood in the page of each visitor for as long as it was kept.
+        Cached {
+            after: 3,
+            ..of(
+                "it does not look at the query, begins late and keeps nothing of a session",
+                |it| path(it).filter(|_| !it.headers.contains_key("cookie")),
+                IGNORES,
+                &[BACK],
+            )
+        },
+        Cached {
+            caches: 3,
+            ..of(
+                "three in turn that do not look at the query, without a session alone",
+                |it| path(it).filter(|_| !it.headers.contains_key("cookie")),
+                IGNORES,
+                &[BACK],
+            )
+        },
+        Cached {
+            caches: 5,
+            has_a_session: false,
+            ..of("five in turn that do not look at the query", path, IGNORES, &[])
+        },
+        Cached {
+            caches: 3,
+            ..of("three in turn, by the address", address, "1 name found.", &[BACK])
+        },
+        // Whoever comes for the first time has no device yet.
+        of("by the address and the device", device, "1 name found.", &[KEPT]),
+        // Others have another device, and get a page of their own.
+        Cached {
+            needs: Some("x-device-id"),
+            ..of("a page for a device", device, "1 name found.", &[BACK])
+        },
+        // Nothing says that there is a cache.
+        Cached {
+            says: [("server", "nginx"), ("server", "nginx")],
+            ..of("it says nothing", address, "1 name found.", &[BACK])
+        },
+    ];
+    let app = serve(|_| page(SHOES)).await;
+    let own = [
+        ("x-device-id", "3f1c9a70-5c1e-4b0c-9a51-0a4f7a1f2b11"),
+        ("cache-control", "no-cache"),
+        ("cookie", ADA),
+    ];
+    let signed_in = app.walk("/welcome", &own).await;
+    let signed_out = app.walk("/welcome", &own[1..2]).await;
+    for case in cases {
+        let Cached {
+            what,
+            header,
+            key,
+            says,
+            after,
+            caches,
+            has_a_session,
+            needs,
+            ..
+        } = case;
+        let id = if has_a_session { signed_in } else { signed_out };
+        let it_keeps_nothing = what == "nothing is kept";
+        let kept = Arc::new(std::sync::Mutex::new(HashMap::<
+            (usize, String),
+            (usize, String),
+        >::new()));
+        let store = Arc::clone(&kept);
+        let went = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&went);
+        let page = move |asked: Asked| {
+            let mut headers: Vec<_> = asked.headers.keys().map(|it| it.to_string()).collect();
+            headers.sort();
+            log.lock().unwrap().push((asked.uri.to_string(), headers));
+            let is_out = needs.is_some_and(|it| !asked.headers.contains_key(it));
+            let value = asked.has(header).filter(|_| !is_out).unwrap_or_default();
+            let mut kept = store.lock().unwrap();
+            // It asks the app where the client says so.
+            let is_fresh = asked.headers.contains_key("cache-control");
+            let its = key(&asked).filter(|_| !is_fresh);
+            let its = its.map(|it| {
+                let its = kept.entry((asked.at % caches, it));
+                its.or_insert((0, value.clone()))
+            });
+            let (is_kept, value) = match its {
+                Some((times, was)) => {
+                    *times += 1;
+                    if *times <= after {
+                        *was = value;
+                    }
+                    (*times > after, was.clone())
+                }
+                None => (false, value),
+            };
+            let mut reply = Reply::from(match header {
+                "x-forwarded-host" => SHOES.to_string(),
+                _ => format!("{SHOES}<script src=\"{value}/a.js\"></script>"),
+            });
+            let (name, says) = says[usize::from(is_kept)];
+            reply.headers.insert(name, says.parse().unwrap());
+            if header == "x-forwarded-host" {
+                let to = format!("//{value}/shoes");
+                reply.headers.insert("location", to.parse().unwrap());
+            }
+            reply
+        };
+        let ran = run_without_a_server(&app, id, Part::Headers, page).await;
+        eprintln!("{what}: {} requests: {}", ran.sent, ran.says);
+        let found: Vec<_> = ran.values.iter().map(|it| &*it.says).collect();
+        assert!(
+            ran.says.contains(case.told),
+            "{what}: {} {found:?}",
+            ran.says
+        );
+        let plain = |it: &&str| it.split(" (#").next().unwrap().to_string();
+        let plain: Vec<_> = found.iter().map(plain).collect();
+        assert_eq!(plain, case.found, "{what}: {}", ran.says);
+        // Nobody else asks for an address that a header went to, so no page that is kept
+        // for others has a guess.
+        let went = went.lock().unwrap();
+        for (address, headers) in went.iter() {
+            let is_a_guess = headers.iter().any(|it| it == header);
+            assert!(!is_a_guess || VALUES.is_match(address), "{what}: {address}");
+        }
+        // Nothing shows a cache that begins later than anybody asks.
+        for ((_, address), (_, value)) in kept.lock().unwrap().iter() {
+            let is_a_guess = VALUES.is_match(value) && after < UNTIL_IT_IS_KEPT;
+            assert!(!is_a_guess || VALUES.is_match(address), "{what}: {address}");
+        }
+        let last = &went[went.len() - 2..];
+        let has_it = last[0].1.iter().any(|it| it == header);
+        let is_asked = has_it && last[0].0 == last[1].0;
+        // Where nothing is ever kept, nothing shows that it is safe.
+        let shows = says[0].0 != "server" && case.told == "1 name found." && !it_keeps_nothing;
+        assert_eq!(is_asked, shows, "{what}: {last:?}");
+        if is_asked {
+            assert!(last[0].1.iter().any(|it| it == header), "{last:?}");
+            // Without the header, those beside it and what signs in.
+            assert!(last[1].1.is_empty(), "{last:?}");
+        }
+    }
+}
+
+// It is written once, beside the names, with the two rows that show it.
+#[tokio::test]
+async fn a_page_that_a_cache_gives_to_others_is_a_finding_of_its_own() {
+    let kept = Arc::new(std::sync::Mutex::new(HashMap::<String, String>::new()));
+    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let value = headers.get("x-forwarded-prefix").cloned();
+        let mut kept = kept.lock().unwrap();
+        let (says, body) = match kept.get(&uri.to_string()) {
+            Some(body) => ("HIT", body.clone()),
+            None => {
+                let body = format!("{SHOES}<script src=\"{value:?}/a.js\"></script>");
+                kept.insert(uri.to_string(), body.clone());
+                ("MISS", body)
+            }
+        };
+        async move { ([("x-cache", says)], Html(body)) }
+    });
+    let app = App::with(router).await;
+    let (told, found, _) = says(&app, "/welcome", json!({ "in": "headers" })).await;
+    assert_eq!((&*told, found.len()), ("1 name found.", 1));
+    let mut rows = sent(&app).await;
+    rows.sort_by_key(|it| it.sequence);
+    let [.., with, without] = &*rows else {
+        panic!("{rows:?}")
+    };
+    assert_eq!(with.path, without.path);
+    let says = format!(
+        "X-Forwarded-Prefix comes back in the page, and the cache gives that page to others \
+         (#{} with it, then #{} without it)",
+        with.sequence, without.sequence
+    );
+    assert_eq!(found, [says.clone()]);
+    let mut listed = listed(&app).await;
+    listed.sort_by(|a, b| a.title.cmp(&b.title));
+    let titles: Vec<_> = listed.iter().map(|it| (&*it.title, &it.severity)).collect();
+    assert_eq!(
+        titles,
+        [
+            (
+                "A cache gives what a header says to others",
+                &Severity::Medium
+            ),
+            ("Headers that nothing shows", &Severity::Info),
+        ]
+    );
+    let sent = with.request.header_value("X-Forwarded-Prefix").unwrap();
+    assert_eq!(listed[0].evidence, format!("X-Forwarded-Prefix: {sent}"));
+    assert_eq!(
+        (listed[0].record_id, &*listed[0].path),
+        (with.id, "/welcome")
+    );
+    for it in &listed {
+        assert!(it.detail.contains(&says), "{}", it.detail);
+    }
+}
+
+// "the request as it is answers 400 now", it said, where only one with a new name did.
+#[tokio::test]
+async fn a_server_that_refuses_each_unknown_name_still_answers_the_captured_request() {
+    let app = serve(|it| match it.names() {
+        1 => page(SHOES),
+        _ => status(400, "Unknown parameter"),
+    })
+    .await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    let answer = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"shoes", usize::MAX);
+    (record.id, record.status, record.response) = (Uuid::new_v4(), Some(200), Some(answer));
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let ran = run(&app, id, json!({})).await.unwrap();
+    let says = "Stopped: each unknown name is answered with 400.";
+    assert_eq!(ran["says"], says);
+}
+
+// The app takes a field of its answer in `expand` too, and says so to nobody.
+#[tokio::test]
+async fn a_list_that_takes_a_field_of_its_answer_is_told_without_its_values() {
+    let router = axum::Router::new().fallback(|uri: Uri| async move {
+        let query = uri.query().unwrap_or_default().replace("%2C", ",");
+        let pairs = url::form_urlencoded::parse(query.as_bytes()).into_owned();
+        let expand: String = pairs.filter(|it| it.0 == "expand").map(|it| it.1).collect();
+        let known = ["tags", "uploader", "owner", "size"];
+        if !expand.split(',').all(|it| known.contains(&it)) {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(json!({ "error": "expand" })),
+            );
+        }
+        let mut file = json!({ "id": 7, "name": "a.txt", "size": 4, "owner": 41, "mime": "x/y" });
+        if expand.contains("tags") {
+            file["tags"] = json!(["red"]);
+        }
+        if expand.contains("owner") {
+            let hash = "scrypt$16384$cm9sbHk";
+            file["owner"] = json!({ "id": 41, "email": "ada@example.com", "password_hash": hash });
+        }
+        (
+            StatusCode::OK,
+            axum::Json(json!({ "data": [file], "next": null })),
+        )
+    });
+    let app = App::with(router).await;
+    // `size` is known to be taken.
+    app.walk("/files?expand=tags,size", &[]).await;
+    // Another endpoint says nothing of this one.
+    app.walk("/people?expand=tags,owner", &[]).await;
+
+    let id = app.walk("/files?expand=tags,uploader", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    let captured = json!({ "next": null, "data": [
+        { "id": 7, "name": "a.txt", "size": 4, "owner": 41, "mime": "x/y", "tags": ["red"] },
+    ]});
+    let captured = captured.to_string();
+    let answer =
+        MessageRecord::from_headers_and_body(&HeaderMap::new(), captured.as_bytes(), usize::MAX);
+    (record.id, record.response) = (Uuid::new_v4(), Some(answer));
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let plan = run(&app, id, json!({ "preview": true })).await.unwrap();
+    let tries = "expand: also with 6 fields of the answer";
+    assert_eq!(plan["tries"], json!([tries]));
+    let ran = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(ran["says"], "1 name found.");
+    let says = "expand also takes owner: password_hash, email and 1 more field";
+    let value = &ran["values"][0];
+    assert_eq!(
+        (&value["name"], &value["says"]),
+        (&json!("expand=owner"), &json!(says))
+    );
+    assert!(
+        ran["sent"].as_u64() <= plan["planned"].as_u64(),
+        "{plan} {ran}"
+    );
+    // Somebody who asks for one of these addresses would get the account's data out of a cache.
+    let rows = sent(&app).await.into_iter();
+    let more: Vec<_> = rows.filter(|it| it.path.contains("uploader,")).collect();
+    let addresses: HashSet<_> = more.iter().map(|it| &it.path).collect();
+    assert_eq!(addresses.len(), more.len(), "{addresses:?}");
+    for it in &more {
+        assert!(VALUES.is_match(&it.path), "{}", it.path);
+    }
+    let alone = more.iter().filter(|it| it.path.contains("uploader,owner&"));
+    let row = alone.min_by_key(|it| it.sequence).unwrap();
+    let [found] = &*listed(&app).await else {
+        panic!("one finding")
+    };
+    assert_eq!(
+        (found.record_id, &found.severity),
+        (row.id, &Severity::Info)
+    );
+    let told = format!(
+        "GET /files takes parameters that no request to it had:\n{says} (#{})",
+        row.sequence
+    );
+    assert_eq!((&*found.detail, &*found.evidence), (&*told, "expand=owner"));
+    let all = format!("{ran} {found:?}");
+    assert!(!all.contains("scrypt") && !all.contains("ada@"), "{all}");
 }
 
 #[tokio::test]

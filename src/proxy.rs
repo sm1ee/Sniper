@@ -7835,17 +7835,11 @@ fn scan_record_for_session(
     let vulndata = Arc::clone(&state.vulndata);
     spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
         let (include, exclude) = scan_session.runtime.scope_lists().await;
-        // It says nothing about the target.
-        if record.is_the_browsers_own(&include, &exclude) {
+        if record.is_not_of_the_target(&include, &exclude) {
             return;
         }
         let config = scanner.get_config().await;
         let mut findings = crate::scanner::scan_for_session(scan_session.id(), &record, &config);
-        let is_of_inputs = |it| crate::scanner::is_proved_by_inputs(it, &record);
-        if findings.iter().any(is_of_inputs) {
-            let retested = crate::access::inputs::Retested::of(&scan_session).await;
-            retested.leave_out(&record, &mut findings);
-        }
         if config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
             findings.extend(known_vulnerability_findings(&vulndata, &record).await);
         }
@@ -7861,11 +7855,19 @@ fn scan_record_for_session(
             let more = findings_in_history(&scan_session, &record, config.clone(), scope).await;
             crate::scanner::add_from_history(&mut findings, more);
         }
+        // What the checks found is looked up only for what they can have said.
+        let may_be_told = |it: &crate::scanner::ScannerFinding| {
+            crate::scanner::is_proved_by_inputs(it, &record)
+                || it.title == crate::scanner::OPEN_REDIRECT
+                || matches!(&*it.category, "cors" | "jwt")
+        };
+        if findings.iter().any(may_be_told) {
+            let retested = crate::access::inputs::Retested::of(&scan_session).await;
+            retested.leave_out(&record, &mut findings);
+        }
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
         }
-        crate::access::other_site::without_its_own(&scan_session, &mut findings).await;
-        crate::access::token::without_its_own(&scan_session, &mut findings).await;
         let mut accepted_findings = false;
         for finding in findings {
             accepted_findings |= scan_session
@@ -10876,6 +10878,18 @@ fn keep_how_it_began(
         None => response.answer_began(),
     };
     if let Some(began) = began {
+        // Words with a letter beyond ASCII are read as none.
+        let reason = response.extensions().get::<ReasonPhrase>();
+        if reason.is_some_and(|it| it.as_bytes().is_empty()) {
+            let (heads, _) = interim_heads(&began);
+            let head = &began[heads.concat().len()..];
+            let line = head.split(|it| *it == b'\n').next().unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let words = line.splitn(3, |it| *it == b' ').nth(2).unwrap_or_default();
+            if let Ok(reason) = ReasonPhrase::try_from(words) {
+                response.extensions_mut().insert(reason);
+            }
+        }
         response.extensions_mut().insert(Began(began));
     }
 }
@@ -11257,8 +11271,8 @@ pub(crate) async fn send_handshake(
     check_scope(&proxy, host, None, &request).map_err(|refusal| refused(refusal.into()))?;
     let read = check_read_one_way(&proxy, &request, None, by, true).await;
     read.map_err(refused)?;
-    let url = websocket_url(&request).and_then(|url| Ok(url.parse::<Uri>()?));
-    let url = url.map_err(refused)?;
+    let url = websocket_url(&request).map_err(refused)?;
+    let (url, target) = websocket_server_and_path(&url).map_err(refused)?;
 
     notes.push(note.to_string());
     let mut handshake = request.headers.clone();
@@ -11274,6 +11288,7 @@ pub(crate) async fn send_handshake(
         ExchangeMeta::from_request(&request, path, started_at, started, sent, original, version);
     let opened = open_upstream_websocket(
         &url,
+        target,
         (&handshake, &[]),
         &HeaderMap::new(),
         session.runtime.upstream_insecure().await,
@@ -11422,9 +11437,31 @@ async fn connect_upstream_websocket(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
-    let url = websocket_url(request).and_then(|url| Ok(url.parse()?));
-    let url = url.map_err(UpstreamWebSocketConnectError::Other)?;
-    open_upstream_websocket(&url, handshake, came, upstream_insecure, proxy, tls_name).await
+    let failed = UpstreamWebSocketConnectError::Other;
+    let url = websocket_url(request).map_err(failed)?;
+    let (url, path) = websocket_server_and_path(&url).map_err(failed)?;
+    open_upstream_websocket(
+        &url,
+        path,
+        handshake,
+        came,
+        upstream_insecure,
+        proxy,
+        tls_name,
+    )
+    .await
+}
+
+/// The server of a WebSocket, and the path that its request line takes as it is
+/// written: no `Uri` holds one with a blank.
+pub(crate) fn websocket_server_and_path(url: &str) -> Result<(Uri, &str)> {
+    let host = url.find("://").map_or(0, |at| at + 3);
+    let end = url[host..].find('/').map_or(url.len(), |at| host + at);
+    let (server, path) = url.split_at(end);
+    if path.contains(char::is_control) {
+        bail!("the path has a control character");
+    }
+    Ok((server.parse()?, if path.is_empty() { "/" } else { path }))
 }
 
 /// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
@@ -11435,6 +11472,7 @@ async fn connect_upstream_websocket(
 /// is the name to ask for in TLS, when that is not the host to connect to.
 pub(crate) async fn open_upstream_websocket(
     url: &Uri,
+    path: &str,
     (handshake, unspaced): (&[HeaderRecord], &[usize]),
     came: &HeaderMap,
     upstream_insecure: bool,
@@ -11467,7 +11505,6 @@ pub(crate) async fn open_upstream_websocket(
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        let path = url.path_and_query().map_or("/", |path| path.as_str());
         let line = format!("GET {path} HTTP/1.1");
         let mut head = as_written::head(&line, handshake, unspaced, came);
         head.extend_from_slice(b"\r\n");
@@ -15234,7 +15271,7 @@ mod tests {
         let signed = format!("Bearer eyJhbGciOiJIUzI1NiJ9.{claims}.Zm9vYmFyYmF6cXV4");
         let unsigned = format!("Bearer eyJhbGciOiJub25lIn0.{claims}.");
         for (token, status) in [("", 401), (&*signed, 200), (&*unsigned, 200)] {
-            let mut record = captured_transaction("sniper");
+            let mut record = captured_transaction("example.com");
             record.status = Some(status);
             record.request.headers = vec![HeaderRecord {
                 name: "Authorization".to_string(),
