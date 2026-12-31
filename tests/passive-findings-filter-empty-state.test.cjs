@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { appSource, loadFunctions, toggleButton } = require("./frontend-test-helpers.cjs");
 
-const emptyMessage = "No findings yet: the passive scan looks at each captured request.";
+const emptyMessage = "No findings yet: the passive scan looks for them in captured requests.";
 const filteredMessage = "No findings match your filters.";
 const row = (id, title) => Object.freeze({
   id, record_id: `record-${id}`, severity: "info", category: "header", title,
@@ -33,7 +33,7 @@ function fixture(data = [row("alpha", "Alpha saved entry"), row("beta", "Beta sa
       toggle(name, enabled) { if (enabled) badgeClasses.add(name); else badgeClasses.delete(name); },
     } },
   };
-  const state = { activeSession: { id: "session-a" }, _findingsEntries: [] };
+  const state = { activeSession: { id: "session-a" }, _findingsEntries: [], _findingsRead: true };
   const forbidden = action => () => assert.fail(`Unexpected ${action}`);
   const clearTimeout = id => timers.delete(id);
   const c = loadFunctions([
@@ -205,13 +205,13 @@ for (const query of ["", "does-not-match"]) {
 }
 
 for (const pending of [false, true]) {
-  test(`session reset uses the genuinely empty message with ${pending ? "pending" : "applied"} unmatched search`, () => {
+  test(`session reset says nothing of findings that are not read with ${pending ? "pending" : "applied"} unmatched search`, () => {
     const f = fixture();
     f.input("does-not-match");
     if (!pending) { f.flush(); f.assertMessage(filteredMessage); }
     f.state.activeSession = { id: "session-b" };
     f.c.resetFindingsUiState();
-    f.assertMessage(emptyMessage);
+    f.assertMessage("");
     assert.deepEqual(f.ids(), []);
     assert.equal(f.c.findingsData.length, 0);
     assert.equal(f.els.findingsFilterSearch.value, "does-not-match");
@@ -219,7 +219,7 @@ for (const pending of [false, true]) {
     assert.equal(f.els.findingsBadge.textContent, "");
     assert.equal(f.badgeClasses.has("hidden"), false, "it keeps its room until the count is read");
     f.flush();
-    f.assertMessage(emptyMessage);
+    f.assertMessage("");
     assert.deepEqual(f.ids(), []);
   });
 }

@@ -39,7 +39,7 @@ function fixture(findings) {
     currentSessionId: () => f.session,
     displayHost: (host) => host, findingCategoryName: (name) => name, formatCappedCount: (count) => String(count), retainedEntriesCap: () => null,
     updateFindingsLimitNote() {}, refreshHistoryFindings() { f.marked = c.findingsData.map((it) => it.id); }, updateCategoryFilter() {},
-    renderFindingsVirtual() {}, writeRows() {}, updateFindingsSelection() {},
+    renderFindingsVirtual() {}, writeRows(_body, rows) { f.says = rows.replace(/<[^>]*>/g, ""); }, updateFindingsSelection() {},
     clearFindingDetail() { c.selectedFindingId = null; },
     loadFindingDetail(id) { f.read.push(id); },
     openReplayStripMenu: (_event, items) => { f.menu = items; },
@@ -239,6 +239,23 @@ test("the hidden ones are in the same list until the last is shown again", async
   await f.c.hideFindings(["b"], false);
   assert.deepEqual([f.rows(), f.els.findingsHiddenPill.shown], ["a,b,c", false]);
   assert.equal(f.els.findingsDetailHide.textContent, "Hide");
+});
+
+// "No findings yet" stood there while ⋯ had "Hidden (1)…", and for a moment at
+// each change of the session.
+test("a list without a finding says why, and nothing before it was read", async () => {
+  const f = fixture([finding("a"), finding("b")]);
+  f.c.renderFindings();
+  assert.equal(f.says, "");
+  await f.c.loadFindings();
+  await f.c.hideFindings(["a", "b"]);
+  assert.equal(f.says, "2 findings are hidden.");
+  [f.hidden, f.shown] = [[f.hidden[0]], []];
+  await f.c.loadFindings();
+  assert.equal(f.says, "1 finding is hidden.");
+  f.hidden = [];
+  await f.c.loadFindings();
+  assert.match(f.says, /^No findings yet: /);
 });
 
 test("Undo goes to the session it was hidden in, and leaves the list on screen alone", async () => {

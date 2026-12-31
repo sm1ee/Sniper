@@ -41,7 +41,7 @@ function fixture(data) {
     findingsFilterSearch: { value: "" }, findingsFilterSeverity: { value: "" },
     findingsInScopeOnly: toggleButton(),
   };
-  const state = { _findingsEntries: [] };
+  const state = { _findingsEntries: [], _findingsRead: true };
   let clearCount = 0;
   const c = loadFunctions([
     "renderFindings", "updateCategoryFilter", "ensureFindingsCategoryOption", "getFilteredFindings",
@@ -180,7 +180,7 @@ for (const transition of ["cleared findings", "changed session"]) {
     assert.equal(f.els.findingsFilterSearch.value, "saved");
     assert.equal(f.els.findingsFilterSeverity.value, "info");
     assert.equal(f.els.findingsInScopeOnly.checked, true);
-    assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
+    assert.doesNotMatch(f.els.findingsBody.innerHTML, /No findings/);
 
     f.render([row("new-header", "header")]);
     assert.deepEqual(f.ids(), []);

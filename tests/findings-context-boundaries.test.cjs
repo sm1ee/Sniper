@@ -200,7 +200,7 @@ function assertCleared(f) {
   assert.equal(f.c.lastFindingsBadgePollAt, 0);
   assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined);
   assert.equal(f.selectedRow.classes.has("selected"), false);
-  assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
+  assert.equal(f.els.findingsBody.innerHTML.replace(/<[^>]*>/g, ""), "", "the findings of this session are not read yet");
   assert.equal(f.els.findingsDetailContent.classes.has("hidden"), true);
   for (const name of ["findingsDetailTitle", "findingsDetailDesc",
     "findingsBadge"]) assert.equal(f.els[name].textContent, "", name);

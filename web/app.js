@@ -984,7 +984,8 @@ const state = {
   matchReplaceDraftVersion: 0,
   matchReplaceSaveToken: 0,
   matchReplaceEditorSessionId: null,
-  targetSiteMap: [],
+  // Null until the one of this session is read.
+  targetSiteMap: null,
   oastCallbacks: [],
   oastSort: { key: "received_at", direction: "desc" },
   selectedOastId: null,
@@ -6730,7 +6731,7 @@ function resetSessionScopedUiState() {
   state.selectedMatchReplaceRuleId = null;
   state.matchReplaceDirty = false;
   state.matchReplaceEditorSessionId = null;
-  state.targetSiteMap = [];
+  state.targetSiteMap = null;
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.reset();
   resetOastUiState();
   state.proxySettingsFilled = null;
@@ -13883,6 +13884,7 @@ async function loadFindings() {
       );
       // Nothing to look for, so nothing to look with.
       els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !(state._hiddenFindings || findings).length);
+      state._findingsRead = true;
       renderFindings();
       if (badgeAccepted) updateFindingsBadge();
       void refreshOpenFinding().catch(() => {});
@@ -14138,7 +14140,7 @@ function resetFindingsUiState() {
   state._findingsEntries = [];
   state._hiddenFindings = null;
   state._findingsHiddenCount = 0;
-  state._findingsCountKnown = false;
+  state._findingsCountKnown = state._findingsRead = false;
   state._findingsOpenGroups?.clear();
   clearFindingDetail();
   renderFindings();
@@ -14721,10 +14723,13 @@ function renderFindings() {
   }
 
   if (!state._findingsEntries.length) {
+    const away = state._findingsHiddenCount;
     const message = listed.length ? "No findings match your filters."
+      : !state._findingsRead ? ""
+      : away ? (away === 1 ? "1 finding is hidden." : `${away.toLocaleString()} findings are hidden.`)
       : els.scannerQuickToggle && !els.scannerQuickToggle.classList.contains("active")
         ? 'Passive scan is off <button class="secondary-action" type="button" data-scan-on>Turn on</button>'
-        : "No findings yet: the passive scan looks at each captured request.";
+        : "No findings yet: the passive scan looks for them in captured requests.";
     writeRows(els.findingsBody, `<tr class="empty-row"><td colspan="6">${message}</td></tr>`);
     return;
   }
@@ -16562,6 +16567,9 @@ function bindFindingsEvents() {
               await requireOkResponse(response, "Could not clear the findings.");
               if (sessionId !== currentSessionId()) return;
               resetFindingsUiState();
+              // None is left, which needs no read.
+              state._findingsRead = true;
+              renderFindings();
             } catch (error) {
               console.error(error);
               showToast(error?.message || "Could not clear the findings.", "error");
@@ -19375,7 +19383,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
           <td colspan="7">${escapeHtml(
             state.websocketListError
               ? `WebSocket history filter error: ${state.websocketListError}`
-              : (state.websocketPaging?.loading
+              : (state.websocketPaging?.loading || !state.websocketPaging?.querySignature
                 ? "Loading WebSocket connections…"
                 : (state.websocketSessions.length || websocketFilterIsActive()
               ? (websocketFilterIsActive() && state.websocketPaging?.hasMore
@@ -22539,7 +22547,7 @@ function renderTarget() {
           `;
         })
         .join("")
-    : "<p class=\"empty-copy\">No hosts yet: one appears here once a request to it is captured.</p>";
+    : state.targetSiteMap ? "<p class=\"empty-copy\">No hosts yet: one appears here once a request to it is captured.</p>" : "";
   // The site map is read again every 1.2 seconds, and most reads change
   // nothing that is drawn. Writing the same tree again made every node new.
   // A tree drawn for another session, or for none, is replaced even when its

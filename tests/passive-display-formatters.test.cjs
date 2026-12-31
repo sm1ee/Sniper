@@ -218,6 +218,11 @@ test("drawing the WebSocket list again leaves the space just typed in its search
   c.websocketFilterIsActive = () => false;
   c.renderWebsocketSessionTable([]);
   assert.equal(els.wsHideClosed.hidden, true);
+  // A session that was just opened has not read its list.
+  assert.match(els.websocketTableBody.innerHTML, /Loading WebSocket connections…/);
+  state.websocketPaging = { loading: false, querySignature: "read" };
+  c.renderWebsocketSessionTable([]);
+  assert.match(els.websocketTableBody.innerHTML, /No WebSocket connections yet/);
 });
 
 for (const duration_ms of [null, 0, 1250]) {
