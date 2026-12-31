@@ -1,5 +1,5 @@
-// Scope and the Auto scan list keep a host without its port. Where one was
-// typed, the field says so.
+// Scope and the Auto scan list keep a host without its port and its path. Where
+// one was typed, the field says so.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -20,10 +20,22 @@ test("the note shows for a port that was typed, and for nothing else", () => {
     "a.example.com, b.example.com:81", "[::1]:8080", "//example.com:80", "https://user:pw@example.com:8443/"]) {
     assert.equal(shown(text), true, text);
   }
-  for (const text of ["", "127.0.0.1", "*.example.com", "https://example.com/a:1", "::1", "fe80::1", "[::1]",
-    "https://user:123@example.com/", "https://example.com/?to=b.example.com:81"]) {
+  for (const text of ["", "127.0.0.1", "*.example.com", "::1", "fe80::1", "[::1]",
+    "https://user:123@example.com/", "https://example.com/", "example.com/*", "/admin", "192.0.2.0/24", "[2001:db8::]/32"]) {
     assert.equal(shown(text), false, text);
   }
+});
+
+test("a path that was typed is said as a port is", () => {
+  const { showPortNote } = loadFunctions(["showPortNote"]);
+  const said = (value) => { const target = field(value); showPortNote({ target }); return !target.note.hidden && target.note.textContent; };
+  const [port, way, both] = ["port", "path", "port and path"].map((what) => `Every ${what} of the host is covered.`);
+  for (const [text, note] of [
+    ["https://example.com/admin", way], ["example.com/api/*", way], ["a.example.com\n*.example.com/shop", way], ["example.com/?id=7", way],
+    ["https://example.com/a:1", way], ["https://example.com/?to=b.example.com:81", way], ["http://192.0.2.1/24", way],
+    ["127.0.0.1:18080", port], ["https://example.com:8443/", port],
+    ["https://example.com:8443/admin", both], ["a.example.com:81, b.example.com/x", both],
+  ]) assert.equal(said(text), note, text);
 });
 
 test("the note stays beside the entry that was kept, until the field is edited", () => {

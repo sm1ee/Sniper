@@ -24335,13 +24335,20 @@ function renderTargetScopeBlock() {
 }
 
 /** Scope, Connect elsewhere and the Auto scan list keep a host alone, so the
- * field says what an entry with a port covers. A save puts the kept host in the
- * field, which is no input: the note stays beside it until the next edit. */
+ * field says what an entry with a port or a path covers. A save puts the kept
+ * host in the field, which is no input: the note stays beside it until the next
+ * edit. */
 function showPortNote({ target }) {
   const note = target.closest?.("label")?.querySelector("[data-port-note]");
   if (!note) return;
-  const port = /(?:^|[\s,])(?:(?:[\w+.-]+:)?\/\/)?(?:[^\s,/?#@]*@)?(?:\[[^\]\s]*\]|[^\s,:/?#@[\]]+):\d+(?=$|[\s,/?#])/;
-  note.hidden = !port.test(target.value);
+  const entry = /(?:^|[\s,])((?:[\w+.-]+:)?\/\/)?(?:[^\s,/?#@]*@)?(\[[^\]\s]*\]|[^\s,:/?#@[\]]+)(:\d+)?(?=$|[\s,/?#])([^\s,]*)/g;
+  const given = [...target.value.matchAll(entry)];
+  // `/` and `/*` are the whole host, and 192.0.2.0/24 is refused as a network.
+  const isPath = ([, scheme, host, port, path]) => !/^(?:\/\*?)?$/.test(path)
+    && (scheme || port || !/^(?:\[|[\d.]+$)/.test(host) || !/^\/\d[\d.:]*$/.test(path));
+  const more = [given.some((it) => it[3]) && "port", given.some(isPath) && "path"].filter(Boolean);
+  note.hidden = !more.length;
+  if (more.length) note.textContent = `Every ${more.join(" and ")} of the host is covered.`;
 }
 document.addEventListener("input", showPortNote);
 

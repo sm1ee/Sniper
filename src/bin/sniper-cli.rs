@@ -4236,8 +4236,8 @@ struct TargetSetScopeArgs {
     #[arg(long)]
     clear: bool,
     /// A host in scope, such as *.example.com; repeat for more. Replaces the
-    /// list. A URL is cut down to its host. A port is left out: every port of
-    /// the host is covered.
+    /// list. A URL is cut down to its host: every port and path of it is
+    /// covered.
     #[arg(long = "pattern", action = ArgAction::Append)]
     patterns: Vec<String>,
     /// A file with a pattern on each line, in place of --pattern.
@@ -4247,8 +4247,7 @@ struct TargetSetScopeArgs {
     #[arg(long)]
     stdin: bool,
     /// A host to leave out of scope; repeat for more. Replaces the list. A
-    /// URL is cut down to its host. A port is left out: every port of the host
-    /// is covered.
+    /// URL is cut down to its host: every port and path of it is covered.
     #[arg(long = "exclude", action = ArgAction::Append)]
     excludes: Vec<String>,
     /// Clear all excluded scope patterns.
@@ -5759,21 +5758,27 @@ struct ScopeOutput {
 
 /// What `scope get-scope` and `scope set-scope` print: the two lists, whether
 /// the session blocks what is outside them, and the session they are of, so
-/// that the next command can name the same session. With a port in one of the
-/// entries `given`, it says what became of that.
+/// that the next command can name the same session. With a port or a path in one
+/// of the entries `given`, it says what became of that.
 fn scope_output(
     runtime: RuntimeSettingsSnapshot,
     session_id: Option<Uuid>,
     given: &[String],
 ) -> Result<Value> {
-    let hosts = sniper::runtime::hosts_given_with_a_port(given).join(", ");
+    let given = sniper::runtime::hosts_given_with_more(given);
+    let notes = ["port", "path"].into_iter().zip(given);
+    let notes = notes.filter(|(_, hosts)| !hosts.is_empty());
+    let notes = notes.map(|(what, hosts)| {
+        let hosts = hosts.join(", ");
+        format!("A pattern has no {what}: every {what} of {hosts} is covered.")
+    });
+    let note = notes.collect::<Vec<_>>().join(" ");
     json_value_with_session(
         &ScopeOutput {
             scope_patterns: runtime.scope_patterns,
             excluded_scope_patterns: runtime.excluded_scope_patterns,
             block_out_of_scope: runtime.block_out_of_scope,
-            note: (!hosts.is_empty())
-                .then(|| format!("A pattern has no port: every port of {hosts} is covered.")),
+            note: (!note.is_empty()).then_some(note),
         },
         session_id,
     )
@@ -31898,7 +31903,18 @@ mod tests {
         told["note"] =
             json!("A pattern has no port: every port of 127.0.0.1, a.example.com is covered.");
         assert_eq!(
-            super::scope_output(runtime, Some(session_id), &ports.map(String::from)).unwrap(),
+            super::scope_output(runtime.clone(), Some(session_id), &ports.map(String::from))
+                .unwrap(),
+            told
+        );
+        let paths = [
+            "https://a.example.com:8443/admin",
+            "b.example.com/x",
+            "c.example.com/",
+        ];
+        told["note"] = json!("A pattern has no port: every port of a.example.com is covered. A pattern has no path: every path of a.example.com, b.example.com is covered.");
+        assert_eq!(
+            super::scope_output(runtime, Some(session_id), &paths.map(String::from)).unwrap(),
             told
         );
     }

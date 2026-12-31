@@ -103,8 +103,8 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 `api.body` is what the call sends. A dry run does not read a file or stdin, so
 lines that come from one are named there, not shown. `--pattern` and
 `--exclude` each replace their list; a pattern that names no host is refused
-before anything is sent. A pattern has no port: this one covers every port of
-`127.0.0.1`, and `note` says so in the answer once you apply it.
+before anything is sent. A pattern has no port and no path: this one covers every port
+of `127.0.0.1`, and `note` says so in the answer once you apply it.
 
 Instead of `--api`, the CLI can take `SNIPER_API_ADDR=http://127.0.0.1:18927`,
 or `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, from which it finds the running

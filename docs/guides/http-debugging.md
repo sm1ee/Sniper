@@ -614,7 +614,8 @@ Scope matches hosts only:
 - `log-*.example.com` is a glob.
 - `api.example.com` is exact.
 - A port or path in a pattern is dropped: `127.0.0.1:18911/api/*` is stored as
-  `127.0.0.1`.
+  `127.0.0.1`, and covers every port and path of it. The field says so below, and
+  `set-scope` in `note`.
 - A name that is not ASCII is stored in the form a browser sends:
   `bücher.example.com` as `xn--bcher-kva.example.com`.
 - One entry can hold several hosts, with commas or spaces between them.

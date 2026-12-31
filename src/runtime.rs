@@ -759,17 +759,21 @@ fn usable_scope_host(part: &str) -> Option<String> {
     usable.then_some(host)
 }
 
-/// The hosts that were given with a port, which a list of hosts does not keep.
-pub fn hosts_given_with_a_port(entries: &[String]) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
+/// The hosts that were given with a port, and those with a path: a list of hosts
+/// keeps neither.
+pub fn hosts_given_with_more(entries: &[String]) -> [Vec<String>; 2] {
+    let mut given = [Vec::new(), Vec::new()];
     for part in entries.iter().flat_map(|entry| scope_entry_parts(entry)) {
-        let authority = part.split_once("//").map_or(&*part, |it| it.1);
-        let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+        let whole = part.split_once("//").map_or(&*part, |it| it.1);
+        let (authority, path) = whole.split_at(whole.find(['/', '?', '#']).unwrap_or(whole.len()));
         let has_port = host_without_port(authority) != authority && !authority.ends_with(']');
-        let host = normalize_scope_pattern(&part).filter(|it| has_port && !hosts.contains(it));
-        hosts.extend(host);
+        let has_path = !matches!(path, "" | "/" | "/*");
+        for (hosts, has) in given.iter_mut().zip([has_port, has_path]) {
+            let host = normalize_scope_pattern(&part);
+            hosts.extend(host.filter(|it| has && !hosts.contains(it)));
+        }
     }
-    hosts
+    given
 }
 
 /// The host a scope pattern comes down to, or `None` when it has none: a blank,
@@ -1250,11 +1254,25 @@ mod tests {
             (&of(&["*.example.com", "::1", "[::1]", "2001:db8::1"]), &[]),
         ] {
             assert_eq!(
-                super::hosts_given_with_a_port(entries),
+                super::hosts_given_with_more(entries)[0],
                 hosts,
                 "{entries:?}"
             );
         }
+        // Whoever typed a path got the whole host without a word.
+        let entries = [
+            "https://b.example.com:8443/x, c.example.com/",
+            "a.example.com/api/*",
+            "*.example.com/*",
+            "http://192.0.2.1/24",
+        ];
+        assert_eq!(
+            super::hosts_given_with_more(&of(&entries)),
+            [
+                &["b.example.com"][..],
+                &["b.example.com", "a.example.com", "192.0.2.1"],
+            ]
+        );
     }
 
     // A line with a user in it was dropped and the save answered ok: alone in
