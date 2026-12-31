@@ -1476,7 +1476,7 @@ async fn a_value_that_gets_no_sign_is_named() {
                  Content-Disposition: form-data; name=\"photo\"; filename=\"a.txt\"\r\n\
                  Content-Type: text/plain\r\n\r\nA shoe: red\r\n--x1--\r\n";
     let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<order xmlns=\"http://example.com/order\">\n  \
-               <title>Red shoe</title>\n  <text lang=\"en\">Ring twice</text>\n</order>";
+               <title>Red shoe</title>\n  <text lang=\"en\">Ring twice</order>";
     let graphql = |variables: Value| {
         let query = "query Shoes($first: Int, $name: String) { shoes(first: $first, name: $name, \
                      size: 42) { id } }";
@@ -1495,7 +1495,7 @@ async fn a_value_that_gets_no_sign_is_named() {
         (json, &graphql(json!({ "first": 3 })), "", "variables.first is not tried"),
         (json, r#"{"password":"x","qty":2}"#, "", "password is left out, as a wrong one can sign out or lock an account, and qty is not tried"),
         (FORM, parts, "", "title, photo are not tried"),
-        (xml_type, xml, "", "title, text are not tried"),
+        (xml_type, xml, "", "the XML body (it is not well-formed) is not tried"),
         // The text of an operation is no value, and neither is a text of no kind.
         (gql, "query Shoes { shoes(first: 3, name: \"Ada\") { id } }", "", ""),
         ("text/plain", "Dear shop: a shoe = red", "", ""),

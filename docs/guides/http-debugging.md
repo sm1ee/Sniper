@@ -1137,15 +1137,18 @@ Before you press **Check**:
 With a password, a PIN or a code, nothing goes out when the captured answer is a 4xx or is
 missing, and the check ends when the first answer is not the captured one.
 
-The values are those of the query, of a form and of JSON, and the IDs in the path: at most
-10 in all. Cookies and headers are not tried. Nor are these, which the dialog names, as in
-`Not tried: pin`:
+The values are those of the query, of a form, of JSON and of XML, and the IDs in the path: at
+most 10 in all. Those of XML have their path as a name: `order/item` is a text and `order/@id`
+an attribute, and in SOAP the path begins in the body. Cookies and headers are not tried. Nor
+are these, which the dialog names, as in `Not tried: pin`:
 
 - passwords, PINs, one-time codes, API keys and tokens, by their names;
 - in a sign-in, all but the name of the user;
 - in a request that can change data, a number of four to eight digits, unless its name
   says that it counts something;
-- numbers in JSON, and every value in XML and multipart forms.
+- numbers in JSON, and every value in multipart forms;
+- a header of SOAP, and an XML body with a DTD of its own, in another encoding than UTF-8, or
+  with an error.
 
 The request as it is goes out three times, or six where the page changes by itself, and up
 to seven times more after a reaction. For each value at most 18 requests go out in which
@@ -1162,7 +1165,7 @@ goes out as it is once more after each two of these.
 | `x/../1002` for an ID | Medium: the value is put in the address of another request |
 | A calculation in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | High: a template engine works it out |
 | `{"$eq":"bob"}` or `name[$eq]=bob` for the user, in a sign-in with a password | High: a database such as MongoDB reads an operator, so `$ne` signs in without the name |
-| `<`, `"`, `'` and `</script` | Medium: they come back in the page unescaped |
+| `<`, `"`, `'` and `</script` | Medium: they come back in the page unescaped. Not tried in XML |
 | `/etc/passwd`, `win.ini` or `/proc/version` in place of a path | High: the server opens files outside the folder that is meant |
 | An address at `example.com` in place of one that the answer leads to | Low, or Medium in a sign-in: a redirect to whatever site the value names |
 | A line break and a header behind it | Medium: the header comes back as one of the answer |

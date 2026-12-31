@@ -341,7 +341,7 @@ impl Accounts<'_> {
         // whatever name.
         if signs_in && all.is_empty() {
             let is_one = |it: &&Input| {
-                (matches!(it.part, Part::Form | Part::Json) || it.is_number())
+                (matches!(it.part, Part::Form | Part::Json | Part::Xml(_)) || it.is_number())
                     && it.part != Part::Path
                     && !names_the_user(&it.name)
                     && !chooses(&it.name)

@@ -63,6 +63,7 @@ mod addresses;
 mod moves;
 mod operators;
 mod reaches;
+mod xml;
 
 use accounts::{came_again, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
@@ -142,8 +143,9 @@ enum Part {
     Query,
     Form,
     Json,
-    /// A number of JSON, and a text of XML, of a form in parts or of GraphQL: it is read
-    /// for what signs in, and nothing is tried in it.
+    Xml(xml::Place),
+    /// A number of JSON, and a text of a form in parts or of GraphQL: it is read for what
+    /// signs in, and nothing is tried in it.
     Raw,
 }
 
@@ -164,7 +166,7 @@ impl Input {
 
     /// Those of its name: `imageUrl` has two.
     fn words(&self) -> impl Iterator<Item = String> {
-        words(self.name.rsplit('.').next().unwrap_or_default()).into_iter()
+        words(self.name.rsplit(['.', '/']).next().unwrap_or_default()).into_iter()
     }
 
     fn is_id(&self) -> bool {
@@ -189,6 +191,7 @@ impl Input {
                 let text = Value::from(text).to_string();
                 text[1..text.len() - 1].to_string()
             }
+            Part::Xml(place) => place.written(text),
             _ => percent_encode(text, |it| {
                 it.is_ascii_alphanumeric() || b"-._~".contains(&it)
             }),
@@ -220,14 +223,19 @@ impl Input {
     fn text<'a>(&self, request: &'a mut EditableRequest) -> &'a mut String {
         match self.part {
             Part::Path | Part::Query => &mut request.path,
-            Part::Form | Part::Json | Part::Raw => &mut request.body,
+            Part::Form | Part::Json | Part::Xml(_) | Part::Raw => &mut request.body,
         }
     }
 
     /// The requests where nothing reacts: three signs, a sum or a comment, two
     /// templates, a path and a page.
     fn usual(&self) -> usize {
-        6 + usize::from(self.is_id()) + usize::from(self.part != Part::Path)
+        6 + usize::from(self.is_id()) + usize::from(self.can_come_back())
+    }
+
+    /// Whether the rule that judges a page knows its values.
+    fn can_come_back(&self) -> bool {
+        !matches!(self.part, Part::Path | Part::Xml(_))
     }
 }
 
@@ -299,7 +307,17 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // Into a `Value`: that parse ends at 128 levels, and `strings` calls itself
     // for each of them.
     let is_json = is_text && from_str::<Value>(body).is_ok();
-    if !is_text {
+    let is_other = !request.has_form_body() && !request.has_json_body();
+    let xml = (is_other && body.len() <= LONGEST_BODY).then(|| xml::read(request));
+    let (mut paths, mut asks_for, mut no_xml) = (HashMap::new(), String::new(), None);
+    let xml = xml.flatten().and_then(|it| {
+        it.map_err(|why| no_xml = Some(format!("the XML body ({why})")))
+            .ok()
+    });
+    if let Some(xml) = xml {
+        found.extend(xml.found);
+        (paths, asks_for) = (xml.shown, xml.asks_for);
+    } else if !is_text {
     } else if request.has_form_body() {
         pairs(body, 0, Part::Form, &mut found);
     } else if request.has_json_body() && is_json {
@@ -314,12 +332,19 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let writes = !matches!(&*request.method, "GET" | "HEAD");
     let is_a_user = |it: &Input| {
         let name = it.name.to_ascii_lowercase();
+        // In XML there is always more around it.
+        let name = match it.part {
+            Part::Xml(_) => name.rsplit('.').next().unwrap_or_default(),
+            _ => &name,
+        };
         // `login_username` too.
-        matches!(&*name, "u" | "user") || name.ends_with("username")
+        matches!(name, "u" | "user") || name.ends_with("username")
     };
     let has_user = found.iter().any(is_a_user);
+    // What the document asks for says as much as the address.
+    let whole = format!("{path}/{asks_for}");
     let accounts = Accounts {
-        path,
+        path: &whole,
         writes,
         has_user,
         is_graphql,
@@ -327,7 +352,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     };
     let is_left_out = |it: &Input| {
         let is_of_a_code =
-            is_a_code_or_key(&it.name) || is_about_a_code(path) && can_be_a_code(&it.name);
+            is_a_code_or_key(&it.name) || is_about_a_code(&whole) && can_be_a_code(&it.name);
         // As the report writes it: in JSON `key` and `code` are names of much else.
         let is_typed = matches!(it.part, Part::Query | Part::Form);
         !accounts.held(it, accounts::DEEP).is_empty()
@@ -339,7 +364,7 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // on is none. `{"method":"auth.login"}` is one at any address.
     let says_so =
         |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
-    let signs_in = (signs_in_on(path) || found.iter().any(says_so))
+    let signs_in = (signs_in_on(path) || signs_in_on(&asks_for) || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
     let secrets = accounts.secrets(&request.headers, &found, signs_in);
     found.retain(|it| {
@@ -350,24 +375,33 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     });
     let is_known = |it: &Input| it.part != Part::Raw || is_left_out(it);
     let (mut found, mut raw): (Vec<_>, Vec<_>) = found.into_iter().partition(is_known);
+    // By where it stands in the body.
+    let path_of = |it: &Input| match it.part {
+        Part::Path | Part::Query => None,
+        _ => paths.get(&it.at.start),
+    };
     let mut seen = HashSet::new();
-    let mut is_new = |it: &Input| seen.insert(it.name.clone());
+    let mut is_new = |it: &Input| seen.insert(path_of(it).unwrap_or(&it.name).clone());
     found.retain(&mut is_new);
     // What stands in an element or in a part of a form: `encoding="UTF-8"` does not.
     let is_a_value = |it: &Input| is_json || body[..it.at.start].ends_with(['>', '\n']);
-    raw.retain(|it| is_a_value(it) && is_new(it));
+    raw.retain(|it| no_xml.is_none() && is_a_value(it) && is_new(it));
     let (found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
         !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
     });
     let shown = |it: Input| Input {
-        name: it.name.chars().take(LONGEST_NAME).collect(),
+        name: match path_of(&it) {
+            Some(path) => path.clone(),
+            None => it.name.chars().take(LONGEST_NAME).collect(),
+        },
         ..it
     };
+    let raw = raw.into_iter().map(|it| shown(it).name);
     Values {
         is_guarded: writes || has_user || !secrets.is_empty(),
         inputs: found.into_iter().map(shown).collect(),
         left_out: left_out.into_iter().map(|it| shown(it).name).collect(),
-        as_they_are: raw.into_iter().map(|it| shown(it).name).collect(),
+        as_they_are: raw.chain(no_xml).collect(),
         secrets,
         signs_in,
     }
@@ -1858,10 +1892,9 @@ impl Run {
                 return Ok(Some(judged));
             }
         }
-        match input.part {
-            // The rule that judges a page knows no value of a path.
-            Part::Path => Ok(None),
-            _ => self.page(asked).await,
+        match input.can_come_back() {
+            true => self.page(asked).await,
+            false => Ok(None),
         }
     }
 

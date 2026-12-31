@@ -1,0 +1,404 @@
+use serde_json::json;
+
+use super::{
+    super::tests::{answered, listed, page, post, run, status, ACCOUNTS},
+    *,
+};
+use crate::access::tests::App;
+
+const SOAP: &str = "xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"";
+
+fn request(kind: &str, body: &str) -> EditableRequest {
+    let header = |name: &str, value: &str| crate::model::HeaderRecord {
+        name: name.into(),
+        value: value.into(),
+    };
+    EditableRequest {
+        scheme: "http".into(),
+        host: "example.com".into(),
+        method: "POST".into(),
+        path: "/api".into(),
+        headers: vec![header("Content-Type", kind), header("Content-Length", "0")],
+        body: body.into(),
+        body_encoding: BodyEncoding::Utf8,
+        preview_truncated: false,
+    }
+}
+
+fn values_of(request: &EditableRequest) -> Values {
+    inputs(request, false, &HashSet::new())
+}
+
+/// The names that are tried, and those that are not.
+fn names(kind: &str, body: &str) -> (Vec<String>, Vec<String>) {
+    let Values {
+        inputs,
+        mut left_out,
+        as_they_are,
+        ..
+    } = values_of(&request(kind, body));
+    left_out.extend(as_they_are);
+    (inputs.into_iter().map(|it| it.name).collect(), left_out)
+}
+
+#[test]
+fn the_values_of_a_body_of_xml_are_named_by_their_path() {
+    let soap = |inner: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><s:Envelope {SOAP}><s:Header><a:Action xmlns:a=\"urn:a\">urn:GetPrice</a:Action></s:Header>\
+             <s:Body xmlns:w=\"http://example.com/w\">{inner}</s:Body></s:Envelope>"
+        )
+    };
+    let deep = |by: usize| format!("<a>{}<z>1</z>{}</a>", "<b>".repeat(by), "</b>".repeat(by));
+    let long = "<ReservationRequest><GuestInformationOfTheBooking><HomeAddress><FirstName>Ada\
+                </FirstName><LastName>Li</LastName></HomeAddress></GuestInformationOfTheBooking></ReservationRequest>";
+    let cases = [
+        (
+            "<?xml version=\"1.0\"?>\n<!-- one -->\n<order id=\"7\" note='x'>\n  <item sku=\"a1\">Red &amp; <b>big</b> shoe</item>\n  <qty>2</qty><by/><for></for>\n</order>\n".to_string(),
+            "order/@id order/@note order/item/@sku order/item order/item/b order/qty order/for",
+            "",
+        ),
+        // Those of a list have one name, as in JSON.
+        ("<o><i><q>1</q></i><i><q>2</q></i></o>".to_string(), "o/i/q", ""),
+        // A prefix is one of the client, and what names one is no value.
+        (
+            "<n:order xmlns:n=\"http://example.com/a\" xmlns=\"http://example.com/b\" n:kind=\"x\"><n:q>1</n:q></n:order>".to_string(),
+            "order/q",
+            "",
+        ),
+        (soap("<w:GetPrice><w:Item>shoe</w:Item></w:GetPrice>"), "GetPrice/Item", "Header/Action"),
+        (soap("<w:Item>shoe</w:Item>"), "Item", "Header/Action"),
+        // What says which value it is, in each of these ways.
+        (
+            "<p><param name=\"q\">shoe</param><param name=\"page\" value=\"2\"/><f id=\"9\">a</f></p>".to_string(),
+            "p/param/@name p/param[q] p/param/@value[page] p/f/@id p/f",
+            "",
+        ),
+        (
+            "<r><member><name>q</name><value><string>shoe</string></value></member></r>".to_string(),
+            "r/member/name r/member/value[q]/string",
+            "",
+        ),
+        (deep(100), "", ""),
+        (deep(200), "", "the XML body (it is nested too deep)"),
+        (
+            long.to_string(),
+            "…nRequest/GuestInformationOfTheBooking/HomeAddress/FirstName …onRequest/GuestInformationOfTheBooking/HomeAddress/LastName",
+            "",
+        ),
+        // Of these nobody can tell what stands where.
+        ("<a><b>1</a></b>".to_string(), "", "the XML body (it is not well-formed)"),
+        ("<a>1</a><a>2</a>".to_string(), "", "the XML body (it is not well-formed)"),
+        ("<a b=c>1</a>".to_string(), "", "the XML body (it is not well-formed)"),
+        ("<a>&more;</a>".to_string(), "", "the XML body (it is not well-formed)"),
+        ("<a>1</a> and more".to_string(), "", "the XML body (it is not well-formed)"),
+        (
+            "<!DOCTYPE a [<!ENTITY more \"x\">]><a>1</a>".to_string(),
+            "",
+            "the XML body (it has a DTD of its own)",
+        ),
+        ("<!DOCTYPE a SYSTEM \"a.dtd\"><a>1</a>".to_string(), "a", ""),
+    ];
+    for (body, tried, not) in cases {
+        let (inputs, left_out) = names("application/xml", &body);
+        let inputs = inputs.join(" ");
+        if body != deep(100) {
+            assert_eq!(inputs, tried, "{body}");
+        } else {
+            assert!(inputs.ends_with("/b/b/z"), "{inputs}");
+        }
+        assert_eq!(left_out.join(" "), not, "{body}");
+    }
+    // By its type or by how it begins, and nothing else that looks a little like it.
+    let body = "<a><b>1</b></a>";
+    for (kind, is_one) in [
+        ("text/xml; charset=utf-8", true),
+        ("application/soap+xml", true),
+        ("text/plain", false),
+        ("text/html", false),
+    ] {
+        let tried = names(kind, body).0;
+        assert_eq!(
+            tried,
+            ["a/b"].map(String::from)[..usize::from(is_one)],
+            "{kind}"
+        );
+        let tried = names(kind, &format!("<?xml version=\"1.0\"?>{body}")).0;
+        assert_eq!(tried, ["a/b"], "{kind}");
+    }
+}
+
+#[test]
+fn a_body_in_another_encoding_is_left_out_where_its_letters_are() {
+    let of = |encoding: &str, text: &str| {
+        format!("\u{feff}<?xml version='1.0' encoding='{encoding}'?><a><b>{text}</b></a>")
+    };
+    for (kind, encoding, text, is_read) in [
+        ("text/xml", "UTF-8", "schön", true),
+        ("text/xml; charset=UTF-8", "utf-8", "schön", true),
+        ("text/xml", "ISO-8859-1", "schön", false),
+        ("text/xml; charset=euc-kr", "utf-8", "schön", false),
+        ("text/xml", "ISO-8859-1", "nice", false),
+        ("text/xml", "utf-16", "nice", false),
+    ] {
+        let (tried, left_out) = names(kind, &of(encoding, text));
+        assert_eq!(!tried.is_empty(), is_read, "{kind} {encoding} {text}");
+        assert_eq!(left_out.is_empty(), is_read, "{kind} {encoding} {text}");
+        // Without the mark of UTF-8 in front, one of ASCII is the same in each.
+        let body = of(encoding, text).replace('\u{feff}', "");
+        let is_read = is_read || text == "nice";
+        assert_eq!(
+            !names(kind, &body).0.is_empty(),
+            is_read,
+            "{kind} {encoding} {text}"
+        );
+    }
+    let mut utf_16 = request("text/xml", "PGEvPg==");
+    utf_16.body_encoding = BodyEncoding::Base64;
+    let values = values_of(&utf_16);
+    assert_eq!(values.as_they_are, ["the XML body (it is not in UTF-8)"]);
+}
+
+/// The texts of a document as a parser reads them, whatever they are written in.
+fn read_again(body: &str) -> Vec<String> {
+    let (elements, all) = pieces(body).unwrap();
+    let mut texts = vec![String::new(); elements.len()];
+    let mut attributes = Vec::new();
+    for it in all {
+        let text = &body[it.at.clone()];
+        let text = match it.place {
+            Place::Cdata => text.to_string(),
+            _ => entity_decode(text),
+        };
+        match it.attribute {
+            Some(_) => attributes.push(text),
+            None => texts[it.element] += &text,
+        }
+    }
+    texts.retain(|it| !it.is_empty());
+    [attributes, texts].concat()
+}
+
+#[test]
+fn a_value_goes_in_as_xml_asks_and_the_rest_stays() {
+    const TEXT: &str = "'\"\\ é <b>&amp; ]]>\r\n\u{560a}";
+    let body = "<?xml version=\"1.0\"?>\n<a one=\"1 &lt; 2\" two='x'>\n  <b> Red &#38; blue </b>\
+                <c><![CDATA[a<b>&amp;]]></c><d></d>\n</a>";
+    let request = request("text/xml", body);
+    let sent = AtOnceRequest {
+        request: request.clone(),
+        target: None,
+        source_transaction_id: None,
+        http_version: None,
+        unspaced: Vec::new(),
+    };
+    let found = values_of(&request).inputs;
+    let was: Vec<_> = found.iter().map(|it| &*it.value).collect();
+    assert_eq!(was, ["1 < 2", "x", "Red & blue", "a<b>&amp;", ""]);
+    for (at, input) in found.iter().enumerate() {
+        let mut expected: Vec<String> = was.iter().map(|it| it.to_string()).collect();
+        let is = |text: &str| (!text.is_empty()).then(|| text.to_string());
+        for (asks, is_now) in [
+            (
+                input.put(&sent, "x/", TEXT),
+                format!("x/{}{TEXT}", input.value),
+            ),
+            (input.only(&sent, TEXT), TEXT.to_string()),
+        ] {
+            let asks = asks.request;
+            expected[at] = is_now;
+            let all: Vec<_> = expected.iter().filter_map(|it| is(it)).collect();
+            assert_eq!(read_again(&asks.body), all, "{}", asks.body);
+            assert_eq!(asks.headers[1].value, asks.body.len().to_string());
+            // Byte for byte but for the one value, and a quote as it is where it can.
+            assert!(asks.body.starts_with(&body[..input.at.start]));
+            assert!(asks.body.ends_with(&body[input.at.end..]));
+            let is_raw = asks.body.contains("'\"\\ ");
+            assert_eq!(is_raw, input.part != Part::Xml(Place::Attribute));
+        }
+    }
+}
+
+/// A shop that gets the texts of a document, in the order of its elements.
+async fn shop(app_of: fn(&[String]) -> Response) -> App {
+    let answer = move |body: String| async move {
+        match pieces(&body) {
+            Ok(_) => app_of(&read_again(&body)),
+            Err(why) => status(400, why),
+        }
+    };
+    App::with(axum::Router::new().fallback(answer)).await
+}
+
+#[tokio::test]
+async fn a_value_of_xml_that_the_server_stumbles_over_is_told() {
+    fn sql(text: &str) -> Response {
+        match text.replace("''", "").contains('\'') {
+            true => status(500, "SQLSTATE[42000]"),
+            false => page("Nothing found".to_string()),
+        }
+    }
+    let soap = format!(
+        "<s:Envelope {SOAP}><s:Header><Id>7</Id></s:Header><s:Body><Find><q>shoe</q></Find></s:Body></s:Envelope>"
+    );
+    let cases: [(&str, fn(&[String]) -> Response, &str, Severity); 6] = [
+        (
+            "<find><q>shoe</q><page>2</page></find>",
+            |its| sql(&its[0]),
+            "find/q reacts to a quote",
+            Severity::Medium,
+        ),
+        (
+            "<find><q><![CDATA[shoe]]></q></find>",
+            |its| sql(&its[0]),
+            "find/q reacts to a quote",
+            Severity::Medium,
+        ),
+        (
+            "<find q='shoe'><page>2</page></find>",
+            |its| sql(&its[0]),
+            "find/@q reacts to a quote",
+            Severity::Medium,
+        ),
+        (
+            &soap,
+            |its| sql(&its[2]),
+            "Find/q reacts to a quote",
+            Severity::Medium,
+        ),
+        (
+            "<find><q>shoe</q><page>2</page></find>",
+            |its| match its[0]
+                .split_once("{{")
+                .and_then(|(_, it)| it.split_once("}}"))
+            {
+                Some((sum, _)) => {
+                    let (one, two) = sum.split_once('*').unwrap();
+                    let [one, two] = [one, two].map(|it| it.parse::<u64>().unwrap());
+                    page(format!("Hello {}", one * two))
+                }
+                None => page("Hello".to_string()),
+            },
+            "find/q is run as a template",
+            Severity::High,
+        ),
+        (
+            "<print><template>mail/invoice.html</template></print>",
+            |its| {
+                let mut at = Vec::new();
+                for part in format!("srv/{}", its[0]).split('/') {
+                    match part {
+                        ".." => drop(at.pop()),
+                        "" | "." => {}
+                        part => at.push(part.to_string()),
+                    }
+                }
+                match &*at.join("/") {
+                    "srv/mail/invoice.html" => page("Invoice".to_string()),
+                    "proc/version" => status(
+                        200,
+                        "Linux version 6.8.0-45-generic (build@example) (gcc 13)",
+                    ),
+                    "etc/passwd" => status(200, ACCOUNTS),
+                    _ => status(404, "nothing"),
+                }
+            },
+            "print/template opens /proc/version",
+            Severity::High,
+        ),
+    ];
+    for (body, app_of, title, severity) in cases {
+        let app = shop(app_of).await;
+        let id = post(&app, "POST", "text/xml", body).await;
+        let id = answered(&app, id).await;
+        let preview = run(&app, id, json!({ "preview": true })).await.unwrap();
+        let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+        assert!(answer["sent"].as_u64() <= preview["planned"].as_u64());
+        let found = listed(&app).await;
+        let titles: Vec<_> = found.iter().map(|it| (&*it.title, &it.severity)).collect();
+        assert_eq!(titles, [(title, &severity)], "{body}: {answer}");
+        // Nothing went out that is no XML.
+        for (row, _) in app.sent().await {
+            let body = &row.request.body_preview;
+            assert!(pieces(body).is_ok(), "{body}");
+        }
+    }
+}
+
+// The names of a sign-in and of a code, wherever they stand in a document.
+#[test]
+fn what_signs_in_is_left_out_of_xml_too() {
+    let soap = |header: &str, inner: &str| {
+        format!(
+            "<s:Envelope {SOAP}><s:Header>{header}</s:Header><s:Body>{inner}</s:Body></s:Envelope>"
+        )
+    };
+    let security = "<w:Security xmlns:w=\"urn:w\"><w:UsernameToken><w:Username>bob</w:Username>\
+                    <w:Password Type=\"urn:text\">good1</w:Password></w:UsernameToken></w:Security>";
+    let cases = [
+        (
+            soap(security, "<GetPrice><Item>shoe</Item></GetPrice>"),
+            "GetPrice/Item",
+            "good1",
+        ),
+        // Whoever signs in may be tried, as in a form, and nothing else of it.
+        (
+            soap("", "<LoginRequest><Email>bob@example.com</Email><Word>sunshine</Word><Lang>en</Lang></LoginRequest>"),
+            "LoginRequest/Email",
+            "sunshine",
+        ),
+        (
+            "<order><item>shoe</item><payment><cvv>123</cvv></payment></order>".to_string(),
+            "order/item",
+            "123",
+        ),
+        (
+            "<form><field name=\"pin\">4711</field><field id=\"password\">good1</field><field name=\"q\">shoe</field></form>".to_string(),
+            "form/field/@name form/field/@id form/field[q]",
+            "4711 good1",
+        ),
+        (
+            "<p><param key='otp' value='483920'/><q>shoe</q></p>".to_string(),
+            "p/param/@key p/q",
+            "483920",
+        ),
+        (
+            "<m><member><name>password</name><value><string>good1</string></value></member><q>shoe</q></m>".to_string(),
+            "m/member/name m/q",
+            "good1",
+        ),
+        // In a text of its own, and as JSON.
+        (
+            "<m><data><![CDATA[<login><password>good1</password></login>]]></data><q>shoe</q></m>".to_string(),
+            "m/q",
+            "good1",
+        ),
+        ("<m><data>{\"pin\": \"4711\"}</data><q>shoe</q></m>".to_string(), "m/q", "4711"),
+        // And in one that is left out.
+        ("<m><password>good1</password><q>&more;</q></m>".to_string(), "", "good1"),
+    ];
+    for (body, tried, secrets) in cases {
+        let values = values_of(&request("text/xml", &body));
+        let names: Vec<_> = values.inputs.iter().map(|it| &*it.name).collect();
+        assert_eq!(names.join(" "), tried, "{body}");
+        let its: Vec<_> = values.secrets.iter().map(|it| &*it.value).collect();
+        for secret in secrets.split(' ') {
+            assert!(its.contains(&secret), "{body}: {its:?}");
+        }
+    }
+    // By what a code is asked for at any address, too.
+    let body = "<VerifyRequest><code>AB12</code><lang>en</lang></VerifyRequest>";
+    assert_eq!(names("text/xml", body).0, ["VerifyRequest/lang"]);
+}
+
+// A report has the body as it was sent.
+#[test]
+fn a_password_of_xml_is_hidden_however_it_is_written() {
+    let body = "<login><user>bob</user><password>a&amp;b&#x21;c</password></login>";
+    let secrets = values_of(&request("text/xml", body)).secrets;
+    let shown = text_without(body, &secrets);
+    assert_eq!(
+        shown,
+        "<login><user>bob</user><password>[hidden]</password></login>"
+    );
+}
