@@ -185,10 +185,15 @@ fn not_tried(without: &[String]) -> String {
 
 /// Whether an answer is the one that the person got, but for a time or a random value.
 /// Another number can be the code of a refusal as well as a new ID.
-fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
-    let found = compare(was.into(), now.into());
-    let mut changes = in_body(&found);
-    found.stopped.is_none() && changes.all(|it| it.noise)
+async fn is_like(was: &Row, now: &Row) -> bool {
+    let (was, now) = (Arc::clone(was), Arc::clone(now));
+    let look = move || {
+        let found = compare((&*was).into(), (&*now).into());
+        let mut changes = in_body(&found);
+        found.stopped.is_none() && changes.all(|it| it.noise)
+    };
+    // A long body takes a while to compare.
+    tokio::task::spawn_blocking(look).await.unwrap_or(false)
 }
 
 /// Whether there is no more in it than that it was done.
@@ -202,7 +207,48 @@ fn says_little(answer: &Value) -> bool {
 }
 
 impl Run {
+    /// What HTTP has of the same write signed out, as nobody sends it for that: a row
+    /// with the answer that the person got, or else one that shows that it is theirs.
+    async fn signed_out(&self, write: &Write) -> Option<(Row, bool)> {
+        /// Of a write that a page sends all day.
+        const MOST_READ: usize = 20;
+        let (was, store) = (&write.was, &self.sender.session.store);
+        let is_again = |it: &TransactionRecord| {
+            let is_one = (&it.method, &it.scheme, &it.host, &it.path)
+                == (&was.method, &was.scheme, &was.host, &was.path)
+                && it.request.body_size == was.request.body_size
+                && !may_sign_in(&it.request.headers);
+            is_one.then_some(it.id)
+        };
+        let ids: Vec<_> = store.ids().await.into_iter().rev().map(Some).collect();
+        let ids = store.read_without_bodies(&ids, is_again).await;
+        let mut kept = None;
+        for id in ids.into_iter().flatten().take(MOST_READ) {
+            let row = store.get(id).await.map(Arc::new);
+            let body = was.request.body_bytes();
+            let Some(row) = row.filter(|it| it.request.body_bytes() == body) else {
+                continue;
+            };
+            let (is_kept, verdict, _) = is_kept_from(&row, [was, was]).await;
+            let is_same = row.status == was.status && is_like(was, &row).await;
+            if is_same || verdict == Verdict::Same {
+                return Some((row, true));
+            }
+            // It can be refused for a header that it lacks.
+            let has = |own: &HeaderRecord| row.request.header_value(&own.name) == Some(&own.value);
+            if is_kept && write.own.iter().all(has) {
+                kept.get_or_insert((row, false));
+            }
+        }
+        kept
+    }
+
     pub(super) async fn look_at_write(&mut self, write: &Write) -> Result<Said, Ended> {
+        let nobody = self.signed_out(write).await;
+        if let Some((row, true)) = &nobody {
+            let says = format!("The answer is the same signed out (#{}).", row.sequence);
+            return Ok(Said::new(Came::NotFound, says).by(row));
+        }
         let asks = self.plan.request.request.clone();
         let (method, count) = (&asks.method, self.plan.origins.len());
         let origins = self.plan.origins.clone();
@@ -309,10 +355,7 @@ impl Run {
             let says = format!("{gets}, but the answer to the {method} is empty.");
             return Ok(Said::new(Came::NotFound, says).by(&row));
         }
-        let (was, its) = (Arc::clone(&write.was), Arc::clone(&row));
-        // A long body takes a while to compare.
-        let is_same = tokio::task::spawn_blocking(move || is_like(&was, &its)).await;
-        if !is_same.unwrap_or(false) {
+        if !is_like(&write.was, &row).await {
             let number = self.plan.number;
             return unclear(format!(
                 "{gets}, but its answer is not like that of #{number}."
@@ -322,6 +365,10 @@ impl Run {
             let needs = write.needs.join(", ");
             return unclear(format!("{gets}. Such a page has to know {needs}."));
         }
+
+        let Some((nobody, _)) = nobody else {
+            return unclear(format!("{gets}. HTTP has no answer to this {method} signed out, so whether this one is the person's own is not known."));
+        };
 
         let is_little = serde_json::from_str(&now).is_ok_and(|it| says_little(&it));
         let severity = match from.whose {
@@ -335,7 +382,8 @@ impl Run {
             ""
         };
         let says = format!(
-            "{page} can read the answer to this {method} with the person's cookies: {got}.{open}{little}{without} It was not sent signed out, as it can change data."
+            "{page} can read the answer to this {method} with the person's cookies: {got}.{open}{little}{without} Signed out its answer is another one (#{}).",
+            nobody.sequence
         );
         let title = format!("{page} can read the answer to this {method}");
         let mut said = Said::new(Came::Found, says.clone()).by(&row);

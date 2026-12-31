@@ -72,6 +72,8 @@ struct Sent {
     was: &'static str,
 }
 
+const SIGN_IN: &str = r#"{"error":"sign in"}"#;
+
 fn typed(method: &'static str, kind: &'static str, body: &'static str) -> Sent {
     Sent {
         method,
@@ -163,6 +165,13 @@ impl Site {
         id
     }
 
+    /// The same without the cookie, and what came back.
+    async fn captured_signed_out(&self, sent: &Sent, was: &'static str) -> Uuid {
+        let mut nobody = answered(sent.clone(), was);
+        nobody.headers.retain(|it| it.0 != "cookie");
+        self.captured(&nobody, HOST, &[]).await
+    }
+
     async fn asked(&self, id: Uuid, ask_only: bool, preview: bool) -> Result<Value, String> {
         let asked = TryOtherSite {
             session_id: self.app.session.id(),
@@ -210,7 +219,7 @@ fn case(name: &'static str, sent: Sent, shop: Shop) -> Case {
 /// Each row is a server, and a way to be wrong about it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
-    const SENT: &str = " It was not sent signed out, as it can change data.";
+    const SENT: &str = " Signed out its answer is another one (#2).";
     const NOT: &str = "OPTIONS allows none of 6 origins of another site, so a browser does not send the PATCH from there. It did not go out.";
     let closed: Shop = |it| match it.asks() {
         true => StatusCode::NO_CONTENT.into_response(),
@@ -471,6 +480,7 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
     for case in table {
         let site = Site::with(case.shop).await;
         let id = site.captured(&case.sent, HOST, case.set.as_slice()).await;
+        site.captured_signed_out(&case.sent, SIGN_IN).await;
         let shown = site.asked(id, case.ask_only, true).await.unwrap();
         assert!(
             site.seen.lock().unwrap().is_empty(),
@@ -572,8 +582,8 @@ async fn a_cookie_that_stays_behind_is_told_before() {
         Value::Null
     );
     let answer = site.asked(id, false, false).await.unwrap();
-    let went = " It went without the cookie project. ";
-    assert!(answer["says"].as_str().unwrap().contains(went), "{answer}");
+    let went = " It went without the cookie project.";
+    assert!(answer["says"].as_str().unwrap().ends_with(went), "{answer}");
     assert_eq!(site.seen.lock().unwrap()[1].header("cookie"), ADA);
     // From a subdomain they all go along.
     let id = site.captured(&sent, HOST, &[LAX, project]).await;
@@ -681,10 +691,50 @@ async fn an_answer_that_is_another_one_is_not_the_persons() {
         let site = Site::with(shop).await;
         let sent = answered(sends_json("POST"), was);
         let id = site.captured(&sent, HOST, &[NONE]).await;
+        site.captured_signed_out(&sent, SIGN_IN).await;
         let answer = site.asked(id, false, false).await.unwrap();
         assert_eq!(answer["came"], came, "{was}: {answer}");
         let says = "with credentials, but its answer is not like that of #1.";
         let says_so = answer["says"].as_str().unwrap().ends_with(says);
         assert_eq!(says_so, came == "unclear", "{answer}");
+    }
+}
+
+/// A search for everybody can let any site in. The write does not go out signed out, so
+/// only what HTTP has tells.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_everybody_gets_is_no_finding() {
+    let public = r#"{"hits":[{"id":1,"title":"Blue shoe"}],"total":1}"#;
+    let sent = answered(also(sends_json("POST"), "X-Client", "web"), public);
+    let mut bare = sent.clone();
+    bare.headers.retain(|it| it.0 != "X-Client");
+    let mut other = sent.clone();
+    other.body = r#"{"name":"bob"}"#;
+    let not_known = "It allows http://{random}.example.net with credentials. HTTP has no answer to this POST signed out, so whether this one is the person's own is not known.";
+    let same = "The answer is the same signed out (#2).";
+    for (nobody, came, says, count) in [
+        (None, "unclear", not_known, 2),
+        (Some((&sent, public)), "not_found", same, 0),
+        // What is refused can be the lack of the header.
+        (Some((&bare, SIGN_IN)), "unclear", not_known, 2),
+        (Some((&bare, public)), "not_found", same, 0),
+        (Some((&other, public)), "unclear", not_known, 2),
+        (Some((&other, SIGN_IN)), "unclear", not_known, 2),
+        (Some((&sent, SIGN_IN)), "found", "", 2),
+    ] {
+        let site =
+            Site::with(|it| it.allows(200, r#"{"hits":[{"id":1,"title":"Blue shoe"}],"total":1}"#));
+        let site = site.await;
+        let id = site.captured(&sent, HOST, &[NONE]).await;
+        if let Some((nobody, was)) = nobody {
+            site.captured_signed_out(nobody, was).await;
+        }
+        let answer = site.asked(id, false, false).await.unwrap();
+        assert_eq!(answer["came"], came, "{answer}");
+        assert_eq!(answer["sent"], count, "{answer}");
+        assert_eq!(site.seen.lock().unwrap().len(), count);
+        let told = answer["says"].as_str().unwrap();
+        assert!(came == "found" || matches(told, says), "{answer}");
+        assert_eq!(answer["finding"].is_string(), came == "found");
     }
 }

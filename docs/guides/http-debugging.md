@@ -1043,10 +1043,13 @@ out from.
 - The write keeps all that it has, as without what names the thing it could change more
   than that one. A cookie that a browser holds back stays behind, and the dialog names it
   before the start, as `goes` of `--dry-run` does.
-- It is a finding when the answer to the write allows that origin too, and is the one that
-  you got, but for a time or a random value: **Medium**, or **Low** for a subdomain, a page over http, or an answer with
-  only a true or false in it. It is not sent signed out, and there is no **Retest**, as
-  either would send it once more.
+- It is a finding when the answer to the write allows that origin too, is the one that you
+  got, but for a time or a random value, and HTTP has another answer to the same write
+  signed out: **Medium**, or **Low** for a subdomain, a page over http, or an answer with
+  only a true or false in it. There is no **Retest**, as that would send it once more.
+- The check does not send the write signed out. Where HTTP has no such row the result is
+  unclear, as everybody may get that answer. Where HTTP has it and the answer is the same,
+  nothing goes out.
 - A token in the address, the body or a header, such as `X-CSRF-Token`, goes along too. The
   result is unclear then, and names it, as such a page has to know it.
 
