@@ -2545,6 +2545,8 @@ function bindEvents() {
       if (target.file) target.place = null;
       paneCtx.querySelector?.("#paneCopyFile")?.classList.toggle("hidden", !target.file);
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
+      const adds = target.isStep || (target.place && els.responseViewCM?.contains?.(event.target));
+      paneCtx.querySelector?.("#paneAddFinding")?.classList.toggle("hidden", !adds);
       // A value of one result, for a column of all of them.
       paneCtx.querySelector?.("#paneShowValue")?.classList.toggle("hidden", !(target.place?.selected.trim()
         && menuEdit.key === "fuzzerDetailRes" && _fuzzerDetailViewModes.response !== "hex"));
@@ -2640,7 +2642,7 @@ function bindEvents() {
         if (rows !== sequenceSteps) row.click();
         paneMenuOpen(e, {
           ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody,
-          findings: rows === els.findingsBody && findingsOfRow(row.dataset.findingId),
+          findings: rows === els.findingsBody && findingsOfRow(row.dataset.findingId), isStep: rows === sequenceSteps,
         });
       });
     }
@@ -2668,6 +2670,7 @@ function bindEvents() {
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
       else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
       else if (action === "edit-finding") editFinding(target.findings[0]);
+      else if (action === "add-finding") addFindingTo(target.id, target.place);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "report-finding") copyFindingsReport(target);
       else if (action === "copy-file") copyTextToClipboard(target.file.text).then(() => showToast("File copied.", "success"), handleClipboardActionError);
@@ -14608,8 +14611,46 @@ function isAddedFinding(finding) {
   return String(finding.rule_id || "").startsWith("agent:") && ["agent", "you"].includes(finding.category);
 }
 
+// Add finding… for a row of HTTP. One that a Sequence sent behind another request
+// has all of them, and asks what shows it. `place` is where a menu was opened.
+async function addFindingTo(recordId, place = null) {
+  const sessionId = currentSessionId(), marked = markedInAnswer(recordId, place);
+  let steps = null;
+  try {
+    const response = await fetch(sessionQueryPath(`/api/findings/steps?record_id=${encodeURIComponent(recordId)}`, sessionId));
+    await requireOkResponse(response, "Could not read the steps before it.");
+    steps = await response.json();
+  } catch (error) {
+    return handleFindingActionError(error);
+  }
+  if (sessionId === currentSessionId()) askForFinding(recordId, { steps, marked });
+  return undefined;
+}
+
+// What is marked in the answer that HTTP shows, as Shows in src/recheck.rs takes
+// it, or null. The pane lays JSON out anew, and the server reads the body as it came.
+function markedInAnswer(recordId, place) {
+  const record = state.selectedRecord, { view } = getCMView("response") || {};
+  if (!view || record?.id !== recordId) return null;
+  const { main } = view.state.selection, text = view.state.doc.toString();
+  const marked = (place ? place.selected : text.slice(main.from, main.to)).trim();
+  if (!marked) return null;
+  if ((place ? place.from : main.from) < text.search(/\n\n/)) {
+    const header = record.response?.headers.find(({ name, value }) => `${name}: ${value}` === marked);
+    return header ? { text: marked, shows: { header: { name: header.name, value: header.value } } } : null;
+  }
+  const body = readableMessage(record.response)?.body_preview || "";
+  const compact = marked.replace(/("(?:\\.|[^"\\])*")|\s+/g, "$1");
+  const found = [marked, compact].find((it) => body.includes(it));
+  return found ? { text: found, shows: { text: found } } : null;
+}
+
+function requestsOf(count, sequence) {
+  return `${count} requests of ${sequence}`;
+}
+
 // Asks for a finding of the person's own, about one request, or for the changes
-// of `edited`. `filled` has what its fields begin with.
+// of `edited`. `filled` has what its fields begin with, and the steps before it.
 function askForFinding(recordId, filled = {}, edited = null) {
   const sessionId = currentSessionId();
   // The words of a rule stay, with a note beside them.
@@ -14623,10 +14664,12 @@ function askForFinding(recordId, filled = {}, edited = null) {
       <header class="modal-header"><h2>${name}</h2></header>
       <div class="modal-body">
         <p class="recon-help at-once-what"></p>
+        ${filled.steps ? `<p class="recon-help">${escapeHtml(requestsOf(filled.steps.requests, filled.steps.sequence))}</p>` : ""}
         <label class="settings-field${ofRule ? " hidden" : ""}"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
         <label class="settings-field"><span>Severity</span><select name="severity">
           ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
         </select></label>
+        ${filled.steps ? `<label class="settings-field"><span>Shown by</span><textarea name="shown" rows="2" spellcheck="false" placeholder="Text of the response, for Retest"></textarea></label>` : ""}
         <label class="settings-field"><span>Note</span><textarea name="note" rows="4"></textarea></label>
       </div>
       <footer class="modal-footer">
@@ -14636,7 +14679,7 @@ function askForFinding(recordId, filled = {}, edited = null) {
     </form>
   `;
   const form = backdrop.querySelector("form");
-  const { title, severity, note } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
+  const { title, severity, note, shown } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
   // A row that HTTP has not read has no name here.
   backdrop.querySelector(".at-once-what").textContent = ofRule ? edited.title + (alike > 1 ? `. 1 of ${alike}: ${edited.path}` : "") : item ? `${item.method} ${item.path.split("?")[0]}` : "";
   const ready = () => { add.disabled = !title.value.trim(); };
@@ -14644,6 +14687,7 @@ function askForFinding(recordId, filled = {}, edited = null) {
   if (filled.title) title.value = filled.title;
   if (filled.severity) severity.value = filled.severity;
   if (written) note.value = written;
+  if (shown && filled.marked) shown.value = filled.marked.text;
   const before = { title: title.value.trim(), severity: severity.value, note: note.value.trim() };
   const save = async () => {
     if (!title.value.trim()) return title.focus();
@@ -14656,11 +14700,14 @@ function askForFinding(recordId, filled = {}, edited = null) {
           if (Object.keys(changes).length) await saveFindingEdit(edited.id, changes, sessionId);
           return close();
         }
+        const shows = shown?.value === filled.marked?.text ? filled.marked?.shows : { text: shown?.value };
         const response = await fetch("/api/findings", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             session_id: sessionId, record_id: recordId, title: title.value.trim(), severity: severity.value, detail: note.value.trim(),
+            // It is what the detail marks and the report shows, too.
+            ...(shown?.value.trim() && { shows: [shows], evidence: shown.value }),
           }),
         });
         await requireOkResponse(response, "Could not add the finding.");
@@ -15017,26 +15064,30 @@ function showFindingText(finding, record, compared = null) {
 }
 
 // What came of sending a finding again, in the server's words. Only a finding
-// that was written with a control has it, and only that one has Retest.
+// that was written with a control, or for a step of a Sequence, has it, and only one
+// that says what shows it has Retest.
 // `compared` has the records of the control and of the attack while their
 // responses are on screen.
 function showFindingCheck(finding, record, compared = null) {
-  const check = finding?.check;
+  const steps = finding?.steps, check = steps || finding?.check;
   state._findingCheck = check ? { finding, record, compared } : null;
   state._findingShown = finding ? { finding, record } : null;
   if (!els.findingsDetailCheck) return;
   els.findingsDetailCheck.hidden = !check;
   // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
   els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length && !findingNote(finding);
-  els.findingsDetailRetest.hidden = !check;
+  const canCheck = Boolean(steps ? steps.shows?.length : check);
+  els.findingsDetailRetest.hidden = !canCheck;
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;
-  line.textContent = last
-    ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)].filter(Boolean).join(" · ")
-    : "Not checked";
+  line.textContent = [
+    ...(last ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)] : [canCheck && "Not checked"]),
+    steps && requestsOf(steps.before.length + 1, steps.sequence),
+  ].filter(Boolean).join(" · ");
   // Retest sends the control too, and only the request of the finding is on screen.
-  line.title = compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
-  line.setAttribute("aria-pressed", String(Boolean(compared)));
+  line.title = steps ? "Open the sequence" : compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
+  if (steps) line.removeAttribute("aria-pressed");
+  else line.setAttribute("aria-pressed", String(Boolean(compared)));
   showFindingSending();
   const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
   [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
@@ -15052,6 +15103,7 @@ async function compareFindingCheck() {
   const shown = state._findingCheck;
   if (!shown) return;
   const { finding, record } = shown;
+  if (finding.steps) return openAgentScreen("sequence", finding.steps.sequence_id);
   if (shown.compared) {
     showFindingDetail(finding, record);
     return;
@@ -15098,6 +15150,8 @@ function retestFinding() {
   const { finding, record } = state._findingCheck || {};
   if (!record) return undefined;
   const sessionId = currentSessionId();
+  // The server knows the steps as they are now, and says what to ask.
+  if (finding.steps) return sendFindingAgain(finding, sessionId);
   // What the server sends three times, by the same list.
   if (["GET", "HEAD", "OPTIONS", "TRACE"].includes(record.method)) return sendFindingAgain(finding, sessionId);
   showConfirmDialog(
@@ -15110,7 +15164,8 @@ function retestFinding() {
 
 // The requests go out whatever the person looks at meanwhile. So a second press
 // waits for the answer, and a refusal, which is kept nowhere, is always said.
-async function sendFindingAgain({ id, title }, sessionId, once = "") {
+async function sendFindingAgain(finding, sessionId, once = "") {
+  const { id, title } = finding;
   const sending = state._findingsSending ||= new Set();
   if (sending.has(id)) return;
   sending.add(id);
@@ -15121,8 +15176,19 @@ async function sendFindingAgain({ id, title }, sessionId, once = "") {
       .finally(() => sending.delete(id));
     await requireOkResponse(response, "Could not send the request again.");
     const last = await response.json();
-    if (isOpen()) takeFindingCheck({ ...state._findingCheck.finding.check, last });
+    if (isOpen()) takeFindingCheck(last);
   } catch (error) {
+    // How `Plan::refuses` in src/recheck.rs ends.
+    const [says, ...asks] = error.message.split("Confirm that it goes out once more.");
+    if (finding.steps && !once && asks.length && isOpen()) {
+      showFindingSending();
+      showConfirmDialog(
+        `${says}\nEach goes out once.`,
+        () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(finding, sessionId, "?once=true")),
+        { title: "Retest", confirmLabel: "Send", confirmClass: "primary-action" },
+      );
+      return;
+    }
     const isOnScreen = isOpen() && state.activeTool === "proxy" && state.activeProxyTab === "findings";
     if (sessionId === currentSessionId()) {
       handleFindingActionError(isOnScreen ? error : new Error(`${title}: ${error.message}`));
@@ -15139,10 +15205,10 @@ function showFindingSending() {
   for (const name of ["is-working", "is-working-shown"]) button.classList.toggle(name, isSending);
 }
 
-function takeFindingCheck(check) {
-  const { finding, record, compared } = state._findingCheck;
+function takeFindingCheck(last) {
+  const { finding, record, compared } = state._findingCheck, kind = finding.steps ? "steps" : "check";
   // The two responses on screen are of the send before.
-  (compared ? showFindingDetail : showFindingCheck)({ ...finding, check }, record);
+  (compared ? showFindingDetail : showFindingCheck)({ ...finding, [kind]: { ...finding[kind], last } }, record);
 }
 
 // The agent, sniper-cli and another window check and edit a finding too, also the
@@ -15157,7 +15223,8 @@ async function refreshOpenFinding() {
   if (state._findingShown !== shown) return;
   // Found anew, it is about another request.
   if (newer.record_id !== finding.record_id) return loadFindingDetail(finding.id);
-  const isChecked = newer.check?.last?.at !== finding.check?.last?.at, compared = state._findingCheck?.compared;
+  const checkedAt = (it) => (it.steps || it.check)?.last?.at;
+  const isChecked = checkedAt(newer) !== checkedAt(finding), compared = state._findingCheck?.compared;
   const said = (it) => JSON.stringify([it.title, it.severity, it.detail, it.note, it.original]);
   // The two responses on screen are of the send before.
   if (isChecked && compared) showFindingDetail(newer, record);
@@ -40622,7 +40689,7 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
     } else if (action === "guess-parameters") {
       SniperInputs.guess({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "add-finding") {
-      askForFinding(targetId);
+      addFindingTo(targetId);
     } else if (action === "save-sign-in") {
       const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
       globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);

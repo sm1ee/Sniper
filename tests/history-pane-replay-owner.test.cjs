@@ -157,6 +157,15 @@ for(const [surface,key] of [['fuzzerResultsBody','transactionId'],['findingsBody
   f.requests[0].resolve({ok:true,json:async()=>record});await tick();
   assert.equal(successful(f),true);
 });
+// The other rows have it in the menu of their request, or are a finding.
+for(const [surface,offered] of [['sequenceRunResultsBody',true],['fuzzerResultsBody',false],['findingsBody',false]])test(`Add finding… is ${offered?'':'not '}in the menu of ${surface}`,()=>{
+  const f=fixture(false,surface),item=element(),asked=[];item.classList.toggle=(name,on)=>on?item.classList.add(name):item.classList.remove(name);
+  f.pane.querySelector=what=>what==='#paneAddFinding'?item:null;f.c.addFindingTo=(...what)=>asked.push(what);
+  const dataset={transactionId:record.id,recordId:record.id};
+  f.els[surface].dispatch('contextmenu',{clientX:10,clientY:10,target:{closest:()=>({dataset,click(){}})}});
+  assert.equal(item.classList.contains('hidden'),!offered);
+  f.click('add-finding');assert.equal(asked[0][0],record.id);
+});
 // The list can change under an open menu, when another window shows a finding again.
 for(const [hidden,label] of [[[],'Show again'],[null,'Hide']])test(`the finding's "${label}" does what it said when it was opened`,()=>{
   const f=fixture(false,'findingsBody'),asked=[],item=element();
