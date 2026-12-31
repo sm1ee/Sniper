@@ -25,7 +25,7 @@ use self::lists::List;
 use super::{
     around::RULE,
     cache::{asks_for_a_fresh_one, shows_a_cache},
-    ended_early,
+    ended_early, has_random_name,
     inputs::{
         a_second, can_lock, has_to_come_again, is_secret, measure, secrets_in, to_send_again,
         warns, without, Answer, Asker, Ended, Secret, IT_ANSWERS, MOVES,
@@ -644,6 +644,16 @@ fn made_up(name: &str) -> String {
     let begins = name.chars().take(2);
     let made_up = begins.chain(rest).take(name.len().max(6));
     made_up.chain(on.chars()).collect()
+}
+
+/// Whether this is one of the two that stand around the guesses in a request, or
+/// that of the address.
+pub(super) fn is_made_up(name: &str) -> bool {
+    let rest = ["aa", "zz"].iter().find_map(|it| name.strip_prefix(it));
+    let is_around = rest.is_some_and(|it| {
+        it.len() + 2 >= SHORTEST_NAME && it.bytes().all(|it| it.is_ascii_hexdigit())
+    });
+    is_around || has_random_name(name)
 }
 
 // ── The run ──

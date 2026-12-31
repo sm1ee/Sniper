@@ -1262,7 +1262,9 @@ in [Check inputs](#checking-the-values-of-a-request).
 
 A name counts when it does the same five times and a made-up one, in a request of its own,
 does nothing.
-Its line opens the request in HTTP history:
+Its line opens the request in HTTP history, and **Check inputs** beside a name of the
+query goes on with that request. In a terminal: `sniper-cli findings check-inputs
+--request` with the `number` of the name. The result can be:
 
 - `include_deleted changes the answer`, or `debug=1 changes the answer`.
 - `lang comes back in the page`: its value stands there, so look at how it is escaped.

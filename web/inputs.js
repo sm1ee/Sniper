@@ -107,7 +107,15 @@
           else app.openRow(request);
         });
         node.title = finding ? "Open in Findings" : "Open in HTTP";
-        return node;
+        // A name that was found is one more value to check, and its row has it.
+        if (kind !== NAMES || place !== "query" || came === "unclear" || !request) return node;
+        const next = button("secondary-action is-sentence", "Check inputs", () => {
+          close();
+          open(app, request);
+        }), both = element("div", "at-once-answers");
+        next.setAttribute("aria-label", `Check inputs of the request with ${name}`);
+        both.append(node, next);
+        return both;
       }));
       values.hidden = !told.length;
       if (result.finding) {

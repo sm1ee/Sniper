@@ -27,7 +27,7 @@ use uuid::Uuid;
 use super::{
     around::RULE,
     ended_early, has_random_name, is_conditional, named, number_of, other_site,
-    params::without_sent,
+    params::{is_made_up, without_sent},
     plan::only_reads,
     random_name, session_load_error, token,
     verdict::{in_body, is_time_spent, visible, SIGNED_OUT},
@@ -43,6 +43,7 @@ use crate::{
     event_log::count_of,
     model::{
         percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
+        PARAMS_NOTE,
     },
     recheck::{self, FindingCheck, Shows},
     response_changes::{compare, is_random, members, text, Change, Stopped},
@@ -859,6 +860,10 @@ impl CheckInputs {
             dtd,
             unnamed,
         } = inputs(&request.request, is_graphql, &fields);
+        // The names that Guess parameters put beside its guess do nothing.
+        if captured.notes.iter().any(|it| it == PARAMS_NOTE) {
+            inputs.retain(|it| !is_made_up(&it.name));
+        }
         if inputs.is_empty() {
             let why = [
                 (

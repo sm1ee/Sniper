@@ -5,7 +5,10 @@ use rand::{prelude::SliceRandom, rngs::StdRng, Rng, SeedableRng};
 use serde_json::json;
 
 use super::{
-    super::tests::{App, Stops, ADA},
+    super::{
+        inputs::CheckInputs,
+        tests::{App, Stops, ADA},
+    },
     *,
 };
 use crate::{model::MessageRecord, runtime::RuntimeSettingsUpdate};
@@ -460,6 +463,31 @@ async fn a_name_that_does_something_is_told_with_what_it_does() {
 
 // Go and Rails write the names of an address in their own order. Each name before
 // `id` was told as one that changes the page.
+#[tokio::test]
+async fn a_name_that_was_found_can_go_on_to_check_inputs_by_itself() {
+    let app = serve(|it| {
+        let shown = it.has("debug").map(|it| format!("<pre>{it}</pre>"));
+        page(&format!("{SHOES}{}", shown.unwrap_or_default()))
+    })
+    .await;
+    let id = app.walk("/shoes?id=7", &[("cookie", ADA)]).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["values"][0]["name"], "debug", "{answer}");
+    let asked = json!({
+        "session_id": app.session.id(), "request": answer["values"][0]["request"],
+    });
+    let asked: CheckInputs = serde_json::from_value(asked).unwrap();
+    let plan = asked.plan(&app.session, &app.state).await.unwrap();
+    // The names beside it are there for comparison, and no app has them.
+    assert_eq!(plan.names(), ["id", "debug"]);
+
+    let names = LIST.lines().filter(|it| is_made_up(it));
+    assert_eq!(names.collect::<Vec<_>>(), [""; 0]);
+    for name in ["aardvark", "aa", "zzz", "zz-top", "aa12", "debug"] {
+        assert!(!is_made_up(name), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_page_that_sorts_the_names_of_its_address_shows_none() {
     let app = serve(|it| {
