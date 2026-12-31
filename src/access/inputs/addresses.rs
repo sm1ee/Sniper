@@ -262,7 +262,17 @@ impl Run {
                 Some(ONCE) | None if ended.is_err() => Some(NOT_SURE),
                 why => why,
             };
+            let row = self
+                .asker
+                .sender
+                .session
+                .store
+                .shared(of.request.unwrap_or_default());
             let judged = match why {
+                Some(ONCE) => match row.await {
+                    Some(row) => Judged::Once(ONCE.to_string(), row),
+                    None => Judged::Unclear(ONCE.to_string()),
+                },
                 Some(why) => Judged::Unclear(why.to_string()),
                 None => match self.shows(of, it).await {
                     Some(found) => found,

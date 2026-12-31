@@ -1139,11 +1139,14 @@ missing, and the check ends when the first answer is not the captured one.
 
 The values are those of the query, of a form, of JSON and of XML, and the IDs in the path: at
 most 10 in all. Those of XML have their path as a name: `order/item` is a text and `order/@id`
-an attribute, and in SOAP the path begins in the body. Cookies and headers are not tried. Nor
-are these, which the dialog names, as in `Not tried: pin`:
+an attribute, and in SOAP the path begins in the body. A value behind a `<key>`, as in a
+plist, has its place in the path, `dict/string[2]`, as the key can be a secret. Cookies and
+headers are not tried. Nor are these, which the dialog names, as in `Not tried: pin`:
 
 - passwords, PINs, one-time codes, API keys and tokens, by their names;
 - in a sign-in, all but the name of the user;
+- `arg0`, `arg1` and the like of an operation in XML such as `signOn` or `checkPassword`. For
+  another operation the dialog says that nothing names them, as one can be a password;
 - in a request that can change data, a number of four to eight digits, unless its name
   says that it counts something;
 - numbers in JSON, and every value in multipart forms;
