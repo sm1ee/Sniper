@@ -54,7 +54,10 @@ pub(super) struct Xml {
     pub others: Vec<(usize, String)>,
     /// The path that each is shown by, by where it stands.
     pub shown: HashMap<usize, String>,
-    /// The name of its element, and in SOAP of the one in the body: `LoginRequest`.
+    /// Those of `arg0` and `arg1`, by where they stand: nobody gave them a name.
+    pub unnamed: HashSet<usize>,
+    /// The name of its element, and in SOAP of the one in the body: `LoginRequest`. That of
+    /// the operation, where there is one with such values.
     pub asks_for: String,
     /// None where it says something of its own. Then nobody knows what an entity is, and
     /// its values are read for what a report has to hide alone.
@@ -231,6 +234,19 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     for (at, Element { name, within }) in elements.iter().enumerate() {
         alike.entry((*within, name)).or_default().push(at);
     }
+    // Whether all that an element has in it is called by the same word and a number.
+    let mut counts: HashMap<usize, Option<(&str, u64)>> = HashMap::new();
+    for Element { name, within } in &elements {
+        let word = name.trim_end_matches(|it: char| it.is_ascii_digit());
+        let its = name[word.len()..].parse().ok().map(|it| (word, it));
+        let of = within.map(|of| counts.entry(of).or_insert(its));
+        if let Some(last) = of {
+            let goes_on = last
+                .zip(its)
+                .filter(|(last, its)| last.0 == its.0 && last.1 <= its.1);
+            *last = goes_on.and(its);
+        }
+    }
     // A key can be that of a licence. So it is not shown, and which one it is of many is.
     let shown_as = |at: usize, label: Option<&Label>, is_keyed: bool| {
         let Element { name, within } = elements[at];
@@ -247,6 +263,7 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         found: Vec::new(),
         others: Vec::new(),
         shown: HashMap::new(),
+        unnamed: HashSet::new(),
         asks_for: asks_for.map_or("", |it| it.name).to_string(),
         dtd: Some(dtd).filter(|it| !it.is_own),
     };
@@ -306,6 +323,14 @@ fn values(body: &str) -> Result<Xml, &'static str> {
             part = Part::Raw;
             shown.drain(..shown.len() - 1);
             said.clear();
+        }
+        let of = elements[it.element].within;
+        let is_counted = of.is_some_and(|of| counts[&of].is_some());
+        if is_counted && attribute.is_none() && label.is_none() && !is_beside {
+            if xml.unnamed.is_empty() {
+                xml.asks_for = of.map_or("", |of| elements[of].name).to_string();
+            }
+            xml.unnamed.insert(it.at.start);
         }
         let shown: Vec<_> = shown.join("/").chars().collect();
         let shown = match shown.len() > LONGEST_NAME {

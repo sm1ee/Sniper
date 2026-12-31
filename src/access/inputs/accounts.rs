@@ -343,11 +343,12 @@ impl Accounts<'_> {
         // whatever name.
         if signs_in && all.is_empty() {
             let is_one = |it: &&Input| {
+                let alone = own_name(it, self.is_xml);
                 (matches!(it.part, Part::Form | Part::Json | Part::Xml(_)) || it.is_number())
                     && it.part != Part::Path
                     && !names_the_user(&it.name)
-                    && !chooses(&it.name)
-                    && !is_secret(&it.name, &it.value)
+                    && !chooses(alone)
+                    && !is_secret(alone, &it.value)
                     && !matches!(&*it.value, "" | "0" | "1" | "true" | "false")
             };
             let mut ones: Vec<_> = found.iter().filter(is_one).collect();

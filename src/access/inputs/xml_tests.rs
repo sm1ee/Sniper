@@ -580,6 +580,83 @@ fn a_key_is_shown_in_no_name() {
     assert_eq!(names, ["order/pin/@key", "order/pin/text"]);
 }
 
+// JAX-WS calls them so where nobody said otherwise, and Axis `in0`. What they are the
+// operation alone can say.
+#[test]
+fn values_that_nobody_named_are_left_out_or_told() {
+    let soap = |inner: &str| format!("<s:Envelope {SOAP}><s:Body>{inner}</s:Body></s:Envelope>");
+    let of = |operation: &str, stem: &str| {
+        soap(&format!(
+            "<n:{operation} xmlns:n=\"urn:x\"><{stem}0>bob</{stem}0><{stem}1>sunshine</{stem}1></n:{operation}>"
+        ))
+    };
+    for body in [
+        of("authenticateUser", "arg"),
+        of("checkPassword", "arg"),
+        of("changePassword", "arg"),
+        of("verifyOtp", "arg"),
+        of("getAccessToken", "in"),
+        of("signOn", "in"),
+        of("doAuth", "String_"),
+        of("doLogin", "arg"),
+        "<Request><Login><arg0>bob</arg0><arg1>sunshine</arg1></Login></Request>".into(),
+        "<Request><doLogin><arg0>bob</arg0><arg1>sunshine</arg1></doLogin></Request>".into(),
+    ] {
+        let (tried, hidden) = tried_and_hidden("text/xml", &body);
+        assert_eq!((&*tried, hidden), ("", vec!["sunshine".into()]), "{body}");
+    }
+    // Where it does not, the person is told.
+    for (body, tried, unnamed) in [
+        (
+            of("validateUser", "arg"),
+            "validateUser/arg0 validateUser/arg1",
+            2,
+        ),
+        // One without a value is not sent.
+        (
+            soap("<find><arg1>shoe</arg1><arg3>red</arg3></find>"),
+            "find/arg1 find/arg3",
+            2,
+        ),
+        (
+            soap("<find><q1>shoe</q1><lang>en</lang></find>"),
+            "find/q1 find/lang",
+            0,
+        ),
+        (
+            soap("<find><arg0 name=\"q\">shoe</arg0></find>"),
+            "find/arg0/@name find/arg0[q]",
+            0,
+        ),
+        (
+            soap("<authorizePayment><shop>shoe</shop></authorizePayment>"),
+            "authorizePayment/shop",
+            0,
+        ),
+    ] {
+        let values = values_of(&request("text/xml", &body));
+        let names: Vec<_> = values.inputs.iter().map(|it| &*it.name).collect();
+        assert_eq!(names.join(" "), tried, "{body}");
+        assert_eq!(values.unnamed, names[..unnamed], "{body}");
+    }
+}
+
+#[tokio::test]
+async fn what_nobody_named_is_said_before_anything_goes_out() {
+    let app = shop(|_| page("Hello".to_string())).await;
+    let body = "<check><arg0>bob</arg0><arg1>sunshine</arg1></check>";
+    let id = post(&app, "POST", "text/xml", body).await;
+    let preview = run(&app, id, json!({ "preview": true })).await.unwrap();
+    let says = "Nothing says what check/arg0, check/arg1 are. If one is a password, it goes out \
+                wrong too, and an account can lock.";
+    assert_eq!(
+        (&preview["can_lock"], &preview["tries"][0]),
+        (&json!(true), &json!(says))
+    );
+    let why = run(&app, id, json!({})).await.unwrap_err();
+    assert!(format!("{why:?}").contains(says), "{why:?}");
+}
+
 // The names are longer than the ones that a report had before the values were tried.
 #[test]
 fn a_password_is_hidden_wherever_its_element_stands() {

@@ -279,6 +279,8 @@ struct Values {
     is_guarded: bool,
     /// Where a DTD goes in a body of XML.
     dtd: Option<xml::Dtd>,
+    /// Those of `inputs` that nobody can tell from a password.
+    unnamed: Vec<String>,
 }
 
 fn is_a_file(part: &str) -> bool {
@@ -323,13 +325,14 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         it.map_err(|why| no_xml = Some(format!("the XML body ({why})")))
             .ok()
     });
-    let (is_xml, mut others) = (xml.is_some(), Vec::new());
+    let (is_xml, mut others, mut unnamed) = (xml.is_some(), Vec::new(), HashSet::new());
     if let Some(xml) = xml {
         let first = found.len();
         others = xml.others;
         others.iter_mut().for_each(|(at, _)| *at += first);
         found.extend(xml.found);
         (paths, asks_for, dtd) = (xml.shown, xml.asks_for, xml.dtd);
+        unnamed = xml.unnamed;
         no_xml = dtd
             .is_none()
             .then(|| "the XML body (it has a DTD of its own)".to_string());
@@ -395,7 +398,17 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // on is none. `{"method":"auth.login"}` is one at any address.
     let says_so =
         |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
-    let signs_in = (signs_in_on(path) || signs_in_on(&asks_for) || found.iter().any(says_so))
+    // `signOn`, `authenticateUser` and `checkPassword` are all that says what `arg1` is.
+    let says_it_all = || {
+        let words = words(&asks_for);
+        signs_in_on(&words.join("-"))
+            || words.iter().any(|it| signs_in_on(it))
+            || is_secret(&asks_for, "")
+            || is_a_code_or_key(&asks_for)
+            || is_about_a_code(&asks_for)
+    };
+    let by_its_name = signs_in_on(&asks_for) || !unnamed.is_empty() && says_it_all();
+    let signs_in = (signs_in_on(path) || by_its_name || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
     let mut secrets = accounts.secrets(&request.headers, &found, signs_in);
     if is_xml {
@@ -453,7 +466,13 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         ..it
     };
     let raw = raw.into_iter().map(|it| shown(it).name);
+    let is_unnamed = |it: &&Input| it.stands_in_the_body() && unnamed.contains(&it.at.start);
+    let unnamed = found
+        .iter()
+        .filter(is_unnamed)
+        .map(|it| shown(it.clone()).name);
     Values {
+        unnamed: unnamed.collect(),
         is_guarded: writes || has_user || !secrets.is_empty(),
         inputs: found.into_iter().map(shown).collect(),
         left_out: left_out.into_iter().map(|it| shown(it).name).collect(),
@@ -752,6 +771,7 @@ pub(crate) struct Plan {
     operators: bool,
     /// What is tried in a DTD, where the body is XML.
     entities: Option<Entities>,
+    unnamed: Vec<String>,
     /// How many values are more than one check takes.
     left_out: usize,
     /// The captured answer was one to somebody signed out.
@@ -834,6 +854,7 @@ impl CheckInputs {
             signs_in,
             is_guarded,
             dtd,
+            unnamed,
         } = inputs(&request.request, is_graphql, &fields);
         if inputs.is_empty() {
             let why = [
@@ -865,6 +886,7 @@ impl CheckInputs {
             sign_in,
             reaches: inputs.iter().map(|it| it.reaches(&captured)).collect(),
             entities: dtd.map(|it| Entities::of(it, &inputs, &captured)),
+            unnamed,
             inputs,
             not_tried,
             secrets,
@@ -916,6 +938,23 @@ impl Plan {
     /// What the person has to know of the password in it: at the end the request as it is
     /// goes out so often, and once more for a value that is refused in another way.
     pub(crate) fn warns(&self) -> Option<String> {
+        let unnamed = (!self.unnamed.is_empty()).then(|| {
+            let are = if self.unnamed.len() == 1 {
+                "is. If it"
+            } else {
+                "are. If one"
+            };
+            format!(
+                "Nothing says what {} {are} is a password, it goes out wrong too, and an \
+                 account can lock.",
+                listed(&self.unnamed)
+            )
+        });
+        let all = self.warns_of_secrets().into_iter().chain(unnamed);
+        Some(all.collect::<Vec<_>>().join(" ")).filter(|it| !it.is_empty())
+    }
+
+    fn warns_of_secrets(&self) -> Option<String> {
         let between = self.and_between(self.changed()) - self.changed();
         let as_it_is = AS_IT_IS + IF_IT_MOVES + between + TURNS - 1 + self.inputs.len();
         let as_it_is = as_it_is.min(self.sends());
@@ -2525,7 +2564,7 @@ async fn checked(
         answer["values"] = plan.names().into();
         answer["left_out"] = plan.left_out.into();
         answer["can_change"] = plan.can_change().into();
-        answer["can_lock"] = can_lock(&plan.secrets).into();
+        answer["can_lock"] = plan.warns().is_some().into();
         answer["usual"] = plan.usual().into();
         answer["planned"] = plan.sends().into();
         return Ok(answer);
