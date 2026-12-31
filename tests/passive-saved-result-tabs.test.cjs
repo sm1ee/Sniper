@@ -65,7 +65,7 @@ function fixture() {
     fetch() { return new Promise(resolve => pending.push(resolve)); },
     observeAnnotationRevision() {}, cancelHistoryDetailLoading() {}, recordProtocol: () => "HTTP/1.1", displayHost: host => host,
     normalizedHeaders: () => [], formatTimestamp: () => "-", formatSize: () => "0 B",
-    renderSummaryRows: () => "", renderHeaderList: () => "",
+    renderSummaryRows: () => "", renderHeaderList: () => "", renderInspectorValues() {},
   });
   const declaration = appSource.match(/^const viewTabs = .+;$/m)?.[0];
   assert.ok(declaration);

@@ -1133,7 +1133,7 @@ for (const id of `
   responseViewCM responseRenderView replayResponseRenderView requestSearchInput responseSearchInput
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
   responseInspectorResizer summaryList inspectorRailButton
-  requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
+  requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent querySection formSection cookiesSection
   notesPanel notesCard loggerTab displaySettingsModal
   openDisplaySettingsButton closeDisplaySettingsButton
   resetDisplaySettingsButton displaySizeHint displaySettingsLoadStatus retryDisplaySettingsButton
@@ -18076,6 +18076,7 @@ function renderDetail(record, { again = false } = {}) {
 
   draw(els.summaryList, renderSummaryRows(attributes));
 
+  renderInspectorValues(record, draw);
   els.requestHeaderCount.textContent = String(requestHeaders.length);
   els.responseHeaderCount.textContent = String(responseHeaders.length);
   draw(els.requestHeadersBody, renderHeaderList(requestHeaders));
@@ -18100,6 +18101,7 @@ function renderEmptyDetail(errorMessage = "") {
   els.responseHeaderCount.textContent = "0";
   // With no error the panes are blank: see .is-empty.
   els.summaryList.innerHTML = renderSummaryRows([{ label: "Status", value: errorMessage }]);
+  renderInspectorValues();
   els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage)}</p>`;
   els.responseHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage)}</p>`;
   els.notesPanel.classList.add("hidden");
@@ -18116,6 +18118,7 @@ function renderLoadingDetail(message = "Loading the request…") {
   els.summaryList.innerHTML = renderSummaryRows([
     { label: "Status", value: message },
   ]);
+  renderInspectorValues();
   els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(message)}</p>`;
   els.responseHeadersBody.innerHTML = "<p class=\"empty-copy\">Loading response details.</p>";
   els.notesPanel.classList.add("hidden");
@@ -36677,10 +36680,84 @@ function renderHeaderList(headers) {
         <div class="header-row">
           <span>${escapeHtml(header.name)}</span>
           <strong>${escapeHtml(header.value)}</strong>
+          ${headerSaid(header)}
         </div>
       `,
     )
     .join("");
+}
+
+function headerSaid({ name, value }) {
+  // What stands after the scheme of Authorization, or the value of a cookie that is set.
+  const said = readableBase64(String(value).match(/^set-cookie$/i.test(name) ? /=([^;]*)/ : /^[\w-]+ +(\S+)$/)?.[1] ?? value);
+  return said ? `<p class="header-said"><b>Decoded</b> ${escapeHtml(said)}</p>` : "";
+}
+
+// What a value says that surely is Base64: JSON, or eight signs or more of plain
+// text. Null for all else, as most values of eight letters can be decoded.
+function readableBase64(value) {
+  const text = String(value ?? "").trim();
+  if (text.length > 64 * 1024) return null;
+  const decode = (part) => {
+    if (!/^[\w+/-]+={0,2}$/.test(part)) return null;
+    const base64 = part.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
+    try {
+      const bytes = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, "="));
+      // An encoder leaves no bits over, and somebody's word does.
+      if (btoa(bytes).replace(/=+$/, "") !== base64) return null;
+      return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes, (byte) => byte.charCodeAt(0)));
+    } catch {
+      return null;
+    }
+  };
+  const isJson = (said) => {
+    try {
+      return /^\s*[[{]/.test(said ?? "") && Object.keys(JSON.parse(said)).length > 0;
+    } catch {
+      return false;
+    }
+  };
+  const said = decode(text);
+  if (isJson(said)) return said;
+  // `encyclopedia` and `anthemPilot` can be decoded to signs that can be printed.
+  const isWords = !text.replace(/[A-Z]?[a-z]{2,}|[A-Z]{2,}|\d+|[-_/]/g, "");
+  if (said !== null && !isWords && [...said].length >= 8 && !/[^\P{C}\t\r\n]/u.test(said)) return said;
+  // What an app signs has the JSON between its dots, such as a JWT.
+  return text.split(".").map(decode).filter(isJson).join("\n") || null;
+}
+
+// `name=value` pairs, as the query, a form and Cookie write them.
+function nameValuePairs(text, separator = "&") {
+  const read = (part) => {
+    const plain = separator === "&" ? part.replace(/\+/g, " ") : part.trim();
+    try {
+      return decodeURIComponent(plain);
+    } catch {
+      return plain;
+    }
+  };
+  return String(text || "").split(separator).filter((pair) => pair.trim()).map((pair) => {
+    const [name, ...value] = pair.split("=");
+    return { name: read(name), value: read(value.join("=")) };
+  });
+}
+
+// Each list is there only for a request that has such values.
+function renderInspectorValues({ path, request = {} } = {}, draw = (element, markup) => { element.innerHTML = markup; }) {
+  const headers = normalizedHeaders(request.headers);
+  const all = (name) => headers.filter((header) => header.name.toLowerCase() === name).map(({ value }) => value);
+  const isForm = request.body_encoding !== "base64" && /^\s*application\/x-www-form-urlencoded\b/i.test(all("content-type")[0]);
+  const lists = [
+    [els.querySection, nameValuePairs(/\?([^#]*)/.exec(path)?.[1])],
+    [els.formSection, isForm ? nameValuePairs(request.body_preview) : []],
+    [els.cookiesSection, all("cookie").flatMap((value) => nameValuePairs(value, ";"))],
+  ];
+  for (const [section, pairs] of lists) {
+    if (!section) continue;
+    section.classList.toggle("hidden", !pairs.length);
+    section.querySelector(".section-count").textContent = String(pairs.length);
+    draw(section.querySelector(".section-body"), pairs.length ? renderHeaderList(pairs) : "");
+  }
 }
 
 function renderSummaryRows(rows) {

@@ -442,6 +442,11 @@ The result has `method`, `scheme`, `host`, `path`, `status`, `duration_ms`, and
 `request` and `response` objects. Each holds `headers`, `body_preview`,
 `body_size`, `body_encoding`, `content_type` and `preview_truncated`.
 
+In the UI, **Inspector** at the right edge lists the values of the query, a form and the
+cookies, and the headers. Below a value that is Base64 of JSON or of plain text, a JWT
+among them, it says what the value has in it. A value that is only perhaps Base64 has no
+such text.
+
 A gzip body with several members is decoded as a whole. A response that is
 damaged or ends early is decoded as far as it goes, and a note says so. Over
 16 MiB of text a response keeps its encoded bytes; while it is open, or if it

@@ -5056,6 +5056,23 @@ body.pane-resizing-y {
   border-bottom: none;
 }
 
+/* What a value says that is Base64, below it. */
+.header-said {
+  grid-column: -2 / -1;
+  max-height: 200px;
+  margin: -6px 0 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: var(--font-xs);
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.header-said b { display: block; color: var(--text-dim); font-family: var(--sans); font-weight: 600; }
+
 /* Render replaces a response pane's editor rather than sitting inside it: the
    history shell's grid keeps the editor full width only while it is the only child. */
 .render-view {

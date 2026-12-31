@@ -155,7 +155,7 @@ test("HTTP inspector renders zero duration and a missing response without invali
   ].map(key => [key, node()]));
   let notesHidden = null;
   els.notesPanel = { classList: { toggle(name, on) { assert.equal(name, "hidden"); notesHidden = on; } } };
-  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "recordProtocol"], {
+  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "renderInspectorValues", "nameValuePairs", "headerSaid", "readableBase64", "recordProtocol"], {
     els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, renderViewTabs() {}, renderMessagePanes() {},
   });
   const record = Object.freeze({

@@ -50,7 +50,7 @@ function fixture() {
     "selectHistoryTransaction", "loadTransactionDetail", "canReuseSelectedHistoryRecord", "historyRecordSummarySignature",
     "currentSessionId", "transactionPath", "sessionQueryPath", "getHistoryItem", "rebuildHistoryItemIndex", "updateHistorySelection",
     "cancelHistoryDetailLoading", "scheduleHistoryDetailLoading", "renderDetail", "renderEmptyDetail", "renderLoadingDetail",
-    "shownResponseView", "responseRenders", "renderMessagePanes", "renderViewTabs", "getHistoryPacketViewer", "createPacketViewerController", "normalizedHeaders", "renderSummaryRows", "renderHeaderList", "recordProtocol",
+    "shownResponseView", "responseRenders", "renderMessagePanes", "renderViewTabs", "getHistoryPacketViewer", "createPacketViewerController", "normalizedHeaders", "renderSummaryRows", "renderHeaderList", "renderInspectorValues", "nameValuePairs", "headerSaid", "readableBase64", "recordProtocol",
     "displayHost", "extractHostPort", "defaultSummaryPortForScheme", "formatTimestamp", "formatSize", "escapeHtml", "buildMessagePresentation", "buildRawRequest",
     "buildRawRequestHead", "buildRawResponse", "buildRawResponseHead", "renderBody", "safeDecodeBase64", "mergeHeaders", "headerNameEquals",
     "clearHttpHistorySelectionPreview", "clearHttpHistoryLoadedRowsForPendingQuery", "adjustHistoryPagingAfterLocalRemoval",
