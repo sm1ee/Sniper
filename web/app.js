@@ -1109,7 +1109,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
-  interceptTab tcpTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  interceptTab tcpTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear leftCheck leftCheckBack leftCheckDrop historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -2111,6 +2111,11 @@ function bindEvents() {
   els.historySinceClear.addEventListener("click", () => {
     if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
     setHistorySince("");
+  });
+  els.leftCheckBack?.addEventListener("click", backToCheck);
+  els.leftCheckDrop?.addEventListener("click", () => {
+    dropLeftCheck();
+    goOnHere(els.leftCheck);
   });
   els.closeFilterModalButton.addEventListener("click", closeFilterModal);
   els.filterModal.addEventListener("click", (event) => {
@@ -3943,7 +3948,10 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   syncHttpCapturePill();
   const previousActiveSessionId = currentSessionId();
   state.activeSession = state.settings.active_session;
-  if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
+  if (previousActiveSessionId !== currentSessionId()) {
+    resetFindingsUiState();
+    dropLeftCheck();
+  }
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
   if (typeof accessController !== "undefined") accessController?.syncSession();
@@ -4286,7 +4294,10 @@ async function loadSessions({ preserveWorkspaceOwner = false, isCurrent = () => 
   state.sessions = sessions;
   state.activeSession = nextActiveSession;
   state.viewedSessionId = nextActiveSession?.id || null;
-  if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
+  if (previousActiveSessionId !== currentSessionId()) {
+    resetFindingsUiState();
+    dropLeftCheck();
+  }
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
   if (typeof accessController !== "undefined") accessController?.syncSession();
@@ -13535,19 +13546,57 @@ function openOneUseDialog(backdrop, apply, onClose) {
   const returnFocus = document.activeElement;
   document.body.appendChild(backdrop);
   let closed = false;
+  // It goes out of view like the other windows.
+  const hide = () => {
+    backdrop.classList.add("hidden");
+    if (activeConfirmDialog !== dialog) return;
+    activeConfirmDialog = null;
+    restoreModalFocus(returnFocus);
+  };
   const close = () => {
     if (closed) return;
     closed = true;
     onClose?.();
-    // It goes out of view like the other windows, and then for good.
-    backdrop.classList.add("hidden");
+    hide();
     setTimeout(() => backdrop.remove(), MOTION.duration);
-    if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
-    restoreModalFocus(returnFocus);
   };
-  activeConfirmDialog = { modal: backdrop, close, apply };
+  const dialog = activeConfirmDialog = { modal: backdrop, close, hide, apply };
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
   return close;
+}
+
+// The window with the result of a check that a press in it led away from. It stays in
+// the page, out of view and as it was. Only the last one does.
+let leftCheck = null;
+
+function dropLeftCheck() {
+  if (!leftCheck) return;
+  leftCheck.dialog.close();
+  leftCheck = null;
+  els.leftCheck.classList.add("hidden");
+}
+
+// `go` leads to a request or a finding, and the way back stands beside the tabs there.
+function leaveCheck(go) {
+  const dialog = activeConfirmDialog, body = dialog.modal.querySelector(".modal-body");
+  const left = { dialog, body, top: body.scrollTop, focus: document.activeElement };
+  dropLeftCheck();
+  dialog.hide();
+  go();
+  leftCheck = left;
+  els.leftCheckBack.textContent = `Back to ${dialog.modal.querySelector("h2").textContent}`;
+  els.leftCheck.classList.remove("hidden");
+}
+
+function backToCheck() {
+  const { dialog, body, top, focus } = leftCheck;
+  leftCheck = null;
+  els.leftCheck.classList.add("hidden");
+  compareLoadGeneration += 1;
+  activeConfirmDialog = dialog;
+  dialog.modal.classList.remove("hidden");
+  body.scrollTop = top;
+  (dialog.modal.contains(focus) ? focus : dialog.modal).focus({ preventScroll: true });
 }
 
 // A picture to measure, and to draw smaller or as another kind. One of more
@@ -16853,7 +16902,7 @@ function bindFindingsEvents() {
   bindFindingsColumnResizers();
   onClickWithProgress(els.findingsDetailRetest, retestFinding);
   els.findingsDetailOtherSite?.addEventListener("click", () => {
-    SniperOtherSite.open({ ...replayDialogHost(), openFinding }, els.findingsDetailJump.dataset.recordId);
+    SniperOtherSite.open(replayDialogHost(), els.findingsDetailJump.dataset.recordId);
   });
   els.findingsDetailEdit?.addEventListener("click", () => editFinding(selectedFindingId));
   els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
@@ -29754,7 +29803,7 @@ function showReplaySendMenu(event) {
   showChoiceMenu(els.replaySendMenuButton, [{ rows: [
     { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
     ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
-    ...(SniperCheckToken.fits(sent) ? [{ label: "Check token…", pick: () => SniperCheckToken.open({ ...replayDialogHost(), openFinding }, sent.id) }] : []),
+    ...(SniperCheckToken.fits(sent) ? [{ label: "Check token…", pick: () => SniperCheckToken.open(replayDialogHost(), sent.id) }] : []),
   ] }]);
 }
 
@@ -29783,8 +29832,13 @@ function replayDialogHost() {
     request: (path, options) => fetch(path, options),
     sessionId: currentSessionId,
     newId: generateUuid,
-    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
-    openRow: jumpToTransaction,
+    openDialog(backdrop, onClose) {
+      // A check that starts takes the place of the result that was left.
+      backdrop.addEventListener("submit", dropLeftCheck);
+      return openOneUseDialog(backdrop, undefined, onClose);
+    },
+    openRow: (id) => leaveCheck(() => jumpToTransaction(id)),
+    openFinding: (id) => leaveCheck(() => openFinding(id)),
     askForFinding,
   };
 }
@@ -40731,13 +40785,13 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
     } else if (action === "try-around") {
       SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
     } else if (action === "try-other-site") {
-      SniperOtherSite.open({ ...replayDialogHost(), openFinding }, targetId);
+      SniperOtherSite.open(replayDialogHost(), targetId);
     } else if (action === "check-token") {
-      SniperCheckToken.open({ ...replayDialogHost(), openFinding }, targetId);
+      SniperCheckToken.open(replayDialogHost(), targetId);
     } else if (action === "check-inputs") {
-      SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
+      SniperInputs.open(replayDialogHost(), targetId);
     } else if (action === "guess-parameters") {
-      SniperInputs.guess({ ...replayDialogHost(), openFinding }, targetId);
+      SniperInputs.guess(replayDialogHost(), targetId);
     } else if (action === "add-finding") {
       addFindingTo(targetId);
     } else if (action === "add-to-scope") {
@@ -40845,7 +40899,7 @@ function showWebsocketConnectionMenu(event, id) {
     }],
     ["Show in HTTP", withRow(jumpToTransaction)],
     ...(SniperOtherSite.fits({ method: "GET", status: connection.status }) ? [
-      ["Try as another site…", withRow((row) => SniperOtherSite.open({ ...replayDialogHost(), openFinding }, row))],
+      ["Try as another site…", withRow((row) => SniperOtherSite.open(replayDialogHost(), row))],
     ] : []),
     ["Copy URL", () => copyMenuTargetUrl(target)],
   ]);

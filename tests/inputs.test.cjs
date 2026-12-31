@@ -94,7 +94,7 @@ test("it counts first, sends once, and a line opens its finding", async () => {
   assert.deepEqual(it.lines(), ["GET /search: q, sort, page", result.says, "page: its answers do not agree"]);
   assert.deepEqual(it.buttons(), [result.values[0].says, "Check again", "Close"]);
   it.button(result.values[0].says).listeners.click();
-  assert.deepEqual([it.opened, it.closes], [[["finding", "f1"]], 1]);
+  assert.deepEqual([it.opened, it.closes], [[["finding", "f1"]], 0]);
 });
 
 test("after its end the same check starts again in the same window", async () => {
@@ -166,7 +166,7 @@ test("an unclear value that showed something once leads to its row", async () =>
     assert.equal(it.lines().includes("page: its answers do not agree"), values.length > 1);
     assert.equal(it.button(line).title, "Open in HTTP");
     it.button(line).listeners.click();
-    assert.deepEqual([it.opened, it.closes], [[["row", "r9"]], 1]);
+    assert.deepEqual([it.opened, it.closes], [[["row", "r9"]], 0]);
   }
 });
 

@@ -854,6 +854,10 @@ colleague gets the same nearly everywhere.
 A session keeps its last 20 checks, or fewer with over 5,000 endpoints in all. The
 requests of this check and of those below are in HTTP history.
 
+A press on a line in the result of a check below, or of **Send at once**, opens its request.
+**Back to Check inputs**, or whichever it was, then stands beside the tabs of Capture and
+shows the result again as it was, until another check starts or you switch sessions.
+
 With `sniper-cli`, or ask the [agent](../integrations/agent-panel.md#what-it-may-send):
 
 ```bash

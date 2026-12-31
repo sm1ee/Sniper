@@ -116,10 +116,7 @@
         ...(result?.more ? [element("li", "", `${result.more} more`)] : []));
       changes.hidden = !told.length;
       rows.replaceChildren(...sent.map((row, index) => {
-        const node = button("secondary-action", labels[index], () => {
-          close();
-          app.openRow(row.request);
-        });
+        const node = button("secondary-action", labels[index], () => app.openRow(row.request));
         node.disabled = !row.request;
         node.title = row.why || "Open in HTTP";
         return node;

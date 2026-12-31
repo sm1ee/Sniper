@@ -3514,6 +3514,28 @@ a.secondary-action {
   align-self: center;
 }
 
+/* At the end of the tabs of Capture, over those there is no room for. */
+#leftCheck {
+  position: sticky;
+  z-index: 1;
+  right: 0;
+  flex: none;
+  align-self: center;
+  margin-left: auto;
+  font-family: inherit;
+}
+
+.sub-tabs:has(> #leftCheck:not(.hidden)) {
+  -webkit-mask: none;
+  mask: none;
+}
+
+#leftCheckBack {
+  width: auto;
+  height: auto;
+  font: inherit;
+}
+
 .filter-summary {
   min-width: 0;
   min-height: var(--control-h);

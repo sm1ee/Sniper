@@ -106,7 +106,7 @@ test("one request goes out as often as the number says, and each kind of answer 
   assert.equal(it.button("2 × no answer").disabled, true);
   assert.equal(it.button("2 × no answer").title, "It hung up");
   it.button("18 × 200").listeners.click();
-  assert.deepEqual([it.opened, it.closes], [["r1"], 1]);
+  assert.deepEqual([it.opened, it.closes], [["r1"], 0]);
 });
 
 const wallet = { request: "r9", number: 9, path: "/wallet" }, me = { request: "r8", number: 8, path: "/me", owner: "ada" };
@@ -245,7 +245,7 @@ test("each tab of a group goes once, and Stop leaves the window with what came b
   assert.equal(it.says().textContent, "3 sent at the same moment over HTTP/1.1. It was stopped before 1 was answered.");
   assert.equal(it.says()["aria-busy"], "false");
   it.button("2 × 200").listeners.click();
-  assert.deepEqual([it.opened, it.closes], [["r1"], 1]);
+  assert.deepEqual([it.opened, it.closes], [["r1"], 0]);
 });
 
 test("a page that goes away ends the send", async () => {

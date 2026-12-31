@@ -101,6 +101,8 @@ function loadFunctions(names, globals = {}) {
   if (!names.includes("goOnWhereLed")) context.goOnWhereLed ??= () => {};
   if (!names.includes("leaveCaret")) context.leaveCaret ??= () => {};
   if (!names.includes("letGoOfKeys")) context.letGoOfKeys ??= () => {};
+  // No result of a check was left in a fixture that says nothing of it.
+  if (!names.includes("dropLeftCheck")) context.dropLeftCheck ??= () => {};
   if (!names.includes("letGoOfReplayKeys")) context.letGoOfReplayKeys ??= () => {};
   // A quit and an update ask about the same edits.
   if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
