@@ -17920,6 +17920,8 @@ function moveFrameSelection(offset) {
 // a word is looked for in one response after the other without the mouse.
 function keepsArrows(event) {
   const { target } = event;
+  // What the agent said scrolls by them.
+  if (target?.closest?.("#agentLog")) return true;
   if (target?.type !== "search" && target?.id !== "findingsFilterSearch") return isEditableTarget(target);
   // In a composition they choose among its words.
   return Boolean(event.isComposing) || event.keyCode === 229;

@@ -387,6 +387,9 @@ test("Left and Right go to the answers of the marked row, with the marked cell i
   assert.deepEqual(await press("ArrowLeft"), ["r102", true], "the owner's");
   assert.deepEqual(await press("ArrowLeft"), ["r102", false]);
   const field = Object.assign(new HTMLElement(), { tagName: "SELECT" });
+  // The answers of the agent scroll by them.
+  const log = Object.assign(new HTMLElement(), { tagName: "DIV", closest: (selector) => selector === "#agentLog" });
+  for (const key of ["ArrowRight", "ArrowUp"]) assert.deepEqual(await press(key, { target: log }), ["r102", false]);
   for (const key of ["ArrowRight", "ArrowDown"]) assert.deepEqual(await press(key, { target: field }), ["r102", false]);
 });
 
