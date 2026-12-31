@@ -14702,7 +14702,7 @@ mod tests {
         let (_, detail, ..) = card.await;
         let says = "lang: also as a path, up to /etc/passwd or win.ini\n\
                     url: also with an address at the OAST server oast.example.com, and 10 \
-                    seconds for its callbacks\nAt most 60 requests, one after the other";
+                    seconds for its callbacks\nAt most 64 requests, one after the other";
         assert!(detail.ends_with(says), "{detail}");
 
         let scope = crate::runtime::RuntimeSettingsUpdate {
