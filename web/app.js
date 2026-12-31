@@ -213,10 +213,11 @@ const WEBSOCKET_SORT_KEYS = new Set(Object.keys(WS_COLUMN_RULES));
 const FINDINGS_COL_RULES = {
   severity: { default: 88, min: 60, max: 150 },
   category: { default: 118, min: 60, max: 180 },
-  title:    { default: 190, min: 100, max: 600 },
+  // The least it has: the room that is over is its.
+  title:    { default: 180, min: 100, max: 600 },
   host:     { default: 180, min: 80, max: 500 },
-  // Together they fit the centre between two open side panels.
-  path:     { default: 120, min: 80, max: 700 },
+  // Below 1000 px the styles leave some out, and narrow this one.
+  path:     { default: 200, min: 80, max: 700 },
   time:     { default: 140, min: 80, max: 260 },
 };
 let findingsColWidths = Object.fromEntries(

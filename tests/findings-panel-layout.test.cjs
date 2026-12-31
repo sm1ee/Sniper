@@ -148,3 +148,23 @@ test("a long URL in a toolbar kicker cannot push the card's buttons out of view"
   // Squeezed by a long URL, Drop and Forward used to stack.
   assert.match(css, /#interceptRequestActions,\s*#responseInterceptActions \{[^}]*flex: none;/);
 });
+
+test("what the other columns leave is the Title's, which tells one finding from another", () => {
+  const wide = css.slice(css.indexOf("/* Findings column widths */"), css.indexOf("/* The title says what the category does"));
+  assert.match(wide, /\.findings-table \.findings-col-title \{ width: auto; \}/);
+  // It has no width of its own to drag.
+  assert.match(wide, /\.findings-table \.findings-col-title \.findings-col-resize \{ display: none; \}/);
+  const app = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
+  const rules = app.match(/const FINDINGS_COL_RULES = \{([^]*?)\n\};/)[1];
+  const widths = Object.fromEntries([...rules.matchAll(/(\w+):\s+\{ default: (\d+)/g)].map(([, key, width]) => [key, Number(width)]));
+  // 860 px is what two open side panels leave of a window of 1440. The category
+  // gives its room to the title there.
+  const narrow = css.match(/@container workspace \(max-width: 1000px\) \{\s*\.findings-table \{ width: 100%; \}([^]*?)\n\}/)[1];
+  assert.match(narrow, /\.findings-table \.findings-col-category \{ display: none; \}/);
+  const { severity, host, path: address, time } = widths, least = Number(narrow.match(/\.findings-col-path \{ width: min\(var\(--fc-path\), (\d+)px\); \}/)[1]);
+  assert.ok(860 - severity - host - least - time >= 300, "the title has room for some 50 letters there");
+  // An address does not pay for it where there is room for both.
+  assert.ok(address >= 200, "the path has room for a query");
+  const others = Object.values(widths).reduce((sum, width) => sum + width) - widths.title;
+  assert.ok(1000 - others >= 270, "nor does the title for the category");
+});

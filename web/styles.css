@@ -7982,9 +7982,8 @@ button.utility-button.replay-tab-add {
 .findings-table {
   --fc-severity: 88px;
   --fc-category: 96px;
-  --fc-title: 190px;
   --fc-host: 180px;
-  --fc-path: 120px;
+  --fc-path: 200px;
   --fc-time: 140px;
   table-layout: fixed;
   width: max(100%, var(--findings-table-width, 800px));
@@ -7998,18 +7997,23 @@ button.utility-button.replay-tab-add {
 .findings-col-severity { width: var(--fc-severity); }
 .findings-col-category { width: var(--fc-category); }
 .findings-table td.findings-col-category { color: var(--text-soft); }
-.findings-col-title { width: var(--fc-title); }
+.findings-table .findings-col-title { width: auto; }
+.findings-table .findings-col-title .findings-col-resize { display: none; }
 .findings-col-host { width: var(--fc-host); }
 .findings-col-path { width: var(--fc-path); }
 .findings-col-time { width: var(--fc-time); }
 
-/* The title says what the category does. */
-@container workspace (max-width: 800px) {
+/* The title says what the category does, and needs its room beside an open
+   side panel. */
+@container workspace (max-width: 1000px) {
   .findings-table { width: 100%; }
-  .findings-table :is(.findings-col-category, .findings-col-time) { display: none; }
-  .findings-table .findings-col-title { width: auto; }
-  .findings-table .findings-col-host { width: min(var(--fc-host), 24cqi); }
+  .findings-table .findings-col-category { display: none; }
+  .findings-table .findings-col-path { width: min(var(--fc-path), 130px); }
   .findings-table .findings-col-path .findings-col-resize { display: none; }
+}
+@container workspace (max-width: 800px) {
+  .findings-table .findings-col-time { display: none; }
+  .findings-table .findings-col-host { width: min(var(--fc-host), 24cqi); }
 }
 
 .findings-col-resize,
