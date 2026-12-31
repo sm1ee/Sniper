@@ -1,7 +1,6 @@
 use std::sync::Mutex;
 
 use axum::{body::Bytes, http::Method};
-use serde_json::json;
 
 use super::{
     super::{
@@ -617,31 +616,75 @@ async fn nothing_goes_out_that_no_other_site_can_send() {
     assert!(site.seen.lock().unwrap().is_empty());
 }
 
-#[test]
-fn an_answer_is_like_another_one_by_its_names_and_kinds() {
-    for (was, now, is) in [
+/// One request alone cannot tell the ID of a new thing from the code of a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_another_one_is_not_the_persons() {
+    let table: [(&'static str, Shop, &str); 9] = [
         (
-            json!({"id": 31, "at": "2026-01-02"}),
-            json!({"id": 32, "at": "2026-01-03"}),
-            true,
-        ),
-        (json!({"items": [1, 2]}), json!({"items": []}), true),
-        (json!({"ok": true}), json!({"ok": false}), false),
-        (json!({"id": 31}), json!({"id": null}), false),
-        (json!({"id": 31}), json!({"id": 31, "error": "no"}), false),
-        (json!({"code": 0}), json!({"code": 1001}), false),
-        (
-            json!({"message": "Saved"}),
-            json!({"message": "Not allowed"}),
-            false,
+            r#"{"id":31,"email":"ada@example.com","at":"2026-01-02T10:00:00Z"}"#,
+            |it| {
+                it.allows(
+                    200,
+                    r#"{"id":31,"email":"ada@example.com","at":"2026-01-02T10:05:07Z"}"#,
+                )
+            },
+            "found",
         ),
         (
-            json!({"data": {"saved": true}}),
-            json!({"data": {"saved": false}}),
-            false,
+            r#"{"name":"ada","request":"0f8fad5b-d9cb-469f-a165-70867728950e"}"#,
+            |it| {
+                it.allows(
+                    200,
+                    r#"{"name":"ada","request":"7c9e6679-7425-40de-944b-e07fc1f90ae7"}"#,
+                )
+            },
+            "found",
         ),
-        (json!([1]), json!({"0": 1}), false),
-    ] {
-        assert_eq!(is_like(&was, &now), is, "{was} {now}");
+        (
+            r#"{"code":20000,"trace":"a1b2"}"#,
+            |it| it.allows(200, r#"{"code":40301,"trace":"c3d4"}"#),
+            "unclear",
+        ),
+        (
+            r#"{"result":1,"items":[{"id":7}]}"#,
+            |it| it.allows(200, r#"{"result":-1,"items":[]}"#),
+            "unclear",
+        ),
+        // The session has ended.
+        (
+            r#"{"total":2,"orders":[{"id":7}]}"#,
+            |it| it.allows(200, r#"{"total":2,"orders":[]}"#),
+            "unclear",
+        ),
+        (
+            r#"{"resultCode":"0000","resultMsg":"M0001"}"#,
+            |it| it.allows(200, r#"{"resultCode":"E403","resultMsg":"M0403"}"#),
+            "unclear",
+        ),
+        (
+            r#"{"ok":true}"#,
+            |it| it.allows(200, r#"{"ok":false}"#),
+            "unclear",
+        ),
+        (
+            r#"{"message":"Saved"}"#,
+            |it| it.allows(200, r#"{"message":"Later"}"#),
+            "unclear",
+        ),
+        (
+            "<p>Saved</p>",
+            |it| it.allows(200, "<p>Sorry</p>"),
+            "unclear",
+        ),
+    ];
+    for (was, shop, came) in table {
+        let site = Site::with(shop).await;
+        let sent = answered(sends_json("POST"), was);
+        let id = site.captured(&sent, HOST, &[NONE]).await;
+        let answer = site.asked(id, false, false).await.unwrap();
+        assert_eq!(answer["came"], came, "{was}: {answer}");
+        let says = "with credentials, but its answer is not like that of #1.";
+        let says_so = answer["says"].as_str().unwrap().ends_with(says);
+        assert_eq!(says_so, came == "unclear", "{answer}");
     }
 }

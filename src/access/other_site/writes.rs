@@ -183,25 +183,12 @@ fn not_tried(without: &[String]) -> String {
     format!(" Whether it does the same {how} was not tried.")
 }
 
-/// Whether an answer says what the person's own said, as far as one alone can tell: the
-/// same names with values of the same kind. What was yes, nothing, or a word without a
-/// digit in it is that still, or it can be a refusal.
-fn is_like(was: &Value, now: &Value) -> bool {
-    match (was, now) {
-        (Value::Object(was), Value::Object(now)) => {
-            let is_there = |(name, was)| now.get(name).is_some_and(|now| is_like(was, now));
-            was.len() == now.len() && was.iter().all(is_there)
-        }
-        (Value::Array(_), Value::Array(_)) => true,
-        (Value::Number(was), Value::Number(now)) => {
-            (was.as_f64() == Some(0.0)) == (now.as_f64() == Some(0.0))
-        }
-        (Value::String(was), Value::String(now)) => {
-            let has_digit = |it: &str| it.bytes().any(|it| it.is_ascii_digit());
-            was == now || has_digit(was) && has_digit(now)
-        }
-        _ => was == now,
-    }
+/// Whether an answer is the one that the person got, but for a time or a random value.
+/// Another number can be the code of a refusal as well as a new ID.
+fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
+    let found = compare(was.into(), now.into());
+    let mut changes = in_body(&found);
+    found.stopped.is_none() && changes.all(|it| it.noise)
 }
 
 /// Whether there is no more in it than that it was done.
@@ -309,8 +296,7 @@ impl Run {
             false => format!(" It went without {without}."),
         };
         let unclear = |says: String| Ok(Said::new(Came::Unclear, says + &without).by(&row));
-        let [was, now] =
-            [&write.was, &row].map(|row| text(row.response.as_ref()).unwrap_or_default());
+        let now = text(row.response.as_ref()).unwrap_or_default();
         let is_error = graphql_error(&row).is_some() || looks_signed_out(&row) || denies(&now);
         if is_error || !matches!(row.status, Some(200..=299)) {
             let status = status(&row);
@@ -323,13 +309,10 @@ impl Run {
             let says = format!("{gets}, but the answer to the {method} is empty.");
             return Ok(Said::new(Came::NotFound, says).by(&row));
         }
-        let [was_json, now_json] = [&was, &now].map(|it| serde_json::from_str::<Value>(it).ok());
-        let is_same = match (&was_json, &now_json) {
-            _ if is_cut(&row) || is_cut(&write.was) => false,
-            (Some(was), Some(now)) => is_like(was, now),
-            _ => was == now,
-        };
-        if !is_same {
+        let (was, its) = (Arc::clone(&write.was), Arc::clone(&row));
+        // A long body takes a while to compare.
+        let is_same = tokio::task::spawn_blocking(move || is_like(&was, &its)).await;
+        if !is_same.unwrap_or(false) {
             let number = self.plan.number;
             return unclear(format!(
                 "{gets}, but its answer is not like that of #{number}."
@@ -340,7 +323,7 @@ impl Run {
             return unclear(format!("{gets}. Such a page has to know {needs}."));
         }
 
-        let is_little = now_json.is_some_and(|it| says_little(&it));
+        let is_little = serde_json::from_str(&now).is_ok_and(|it| says_little(&it));
         let severity = match from.whose {
             Whose::Subdomain | Whose::Http => Severity::Low,
             _ if is_little => Severity::Low,

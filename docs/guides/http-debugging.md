@@ -1043,8 +1043,8 @@ out from.
 - The write keeps all that it has, as without what names the thing it could change more
   than that one. A cookie that a browser holds back stays behind, and the dialog names it
   before the start, as `goes` of `--dry-run` does.
-- It is a finding when the answer to the write allows that origin too, and is like the one
-  that you got: **Medium**, or **Low** for a subdomain, a page over http, or an answer with
+- It is a finding when the answer to the write allows that origin too, and is the one that
+  you got, but for a time or a random value: **Medium**, or **Low** for a subdomain, a page over http, or an answer with
   only a true or false in it. It is not sent signed out, and there is no **Retest**, as
   either would send it once more.
 - A token in the address, the body or a header, such as `X-CSRF-Token`, goes along too. The
