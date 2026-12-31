@@ -930,6 +930,14 @@ impl ScannerStore {
             .collect()
     }
 
+    /// How many findings a rescan makes again without what was changed in them.
+    pub async fn edited_count(&self) -> usize {
+        let entries = self.entries.read().await;
+        let is_lost =
+            |it: &&ScannerFinding| it.edit.is_some() && !it.hidden && !it.outlives_rescan();
+        entries.iter().filter(is_lost).count()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<FindingSummary> {
         self.events.subscribe()
     }

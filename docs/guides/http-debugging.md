@@ -531,7 +531,7 @@ text gets no finding, and neither does a page that gives back what the request s
 **Hide**, or `Delete`, takes a finding that means nothing here out of the list, the
 count and the marks in HTTP; on a closed row, all of them. **Rescan** does not bring
 it back. **⋯ ▸ Hidden** lists the hidden ones, with **Show again**. **Clear
-findings** forgets them.
+findings** forgets them, and what you changed in a finding.
 
 **Edit…**, in the menu of a row and under **⋯** beside its detail, changes the severity
 of a finding and adds a note. The text of the rule stays above the note, with the

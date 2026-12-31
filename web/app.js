@@ -16532,6 +16532,7 @@ function bindFindingsEvents() {
       const consequence = (lost == null ? "This cannot be undone."
         : !lost ? "Rescan can find them again."
           : `Rescan does not bring ${lost < counts.count ? `back ${lost.toLocaleString()} of them` : "them back"}.`)
+        + (counts?.edited ? " Edits and notes are lost for good." : "")
         + (hidden ? ` Sniper also forgets the ${hidden === 1 ? "one" : hidden.toLocaleString()} you hid.` : "");
       showConfirmDialog(
         consequence,

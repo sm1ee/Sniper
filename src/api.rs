@@ -5536,6 +5536,9 @@ struct FindingsCountResponse {
     revision: u64,
     /// How many of them a rescan does not find again: Clear says so.
     beyond_rescan: usize,
+    /// And how many it finds again without what was changed in them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    edited: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hidden: Option<usize>,
 }
@@ -5650,6 +5653,7 @@ async fn count_findings(
         severe,
         revision,
         beyond_rescan,
+        edited: Some(session.scanner.edited_count().await).filter(|count| *count > 0),
         hidden: Some(session.scanner.hidden_count().await).filter(|count| *count > 0),
     })
     .into_response()
@@ -28416,14 +28420,22 @@ mod tests {
         assert_eq!(count["severe"], 0);
         let mut severe = finding("agent:codex", held);
         severe.severity = Severity::High;
-        session
-            .scanner
-            .replace_all(vec![finding("", held), severe])
-            .await;
+        // Rescan finds the first again as its rule has it.
+        let mut edited = finding("", held);
+        edited.edit = Some(crate::scanner::FindingEdit {
+            note: Some("Known to the team".into()),
+            ..Default::default()
+        });
+        severe.edit.clone_from(&edited.edit);
+        session.scanner.replace_all(vec![edited, severe]).await;
         let query = Query(super::SessionScopedQuery { session_id: None });
         let count: serde_json::Value =
             response_json(super::count_findings(State(state.clone()), query).await).await;
         assert_eq!(count["severe"], 1);
+        assert_eq!(
+            (&count["beyond_rescan"], &count["edited"]),
+            (&1.into(), &1.into())
+        );
 
         let _ = std::fs::remove_dir_all(path);
     }
