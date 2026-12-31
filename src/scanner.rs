@@ -33,6 +33,7 @@ mod debug_pages;
 mod failures;
 pub(crate) mod jwt_secrets;
 mod leaks;
+mod opened_entity;
 mod opened_socket;
 mod quoted;
 pub(crate) mod returned_input;
@@ -86,6 +87,8 @@ pub(crate) fn is_proved_by_inputs(finding: &ScannerFinding, record: &Transaction
         "/etc/passwd in response"
         | "win.ini in response"
         | source_code::SYSTEM_FILE
+        // The check has tried what that one says to try.
+        | opened_entity::TITLE
         | "Credentials in URL" => true,
         OPEN_REDIRECT => leads_to_made_up_site(record),
         _ => false,
@@ -1692,6 +1695,7 @@ fn scan(
     }
     if config.is_rule_enabled("error") {
         check_error_messages(record, words, &mut findings);
+        findings.extend(opened_entity::finding(record));
     }
     if config.is_rule_enabled("misconfig") {
         check_security_misconfig(record, &json, &mut findings);

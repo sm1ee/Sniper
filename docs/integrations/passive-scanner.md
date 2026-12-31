@@ -147,6 +147,10 @@ counts only when the request sent a sign that breaks a query or a template, such
 `'` or `{{`, or when the error stands before, after or at the end of the page: an
 article quotes these errors too. One in a comment of the page counts.
 
+A parser of XML that could not open the address of an entity or a DTD, and names the one that
+the request sent, is **Medium**: it read the `DOCTYPE`, so it may open others (XXE). The words
+of libxml2, Java and .NET count, and only with that very address.
+
 An error that an answer keeps as data is none of the server's: the line of a log, an
 issue, a job, a test, the run of somebody's program, a row of a table, or a message of
 the app in a language. An object that says itself that something failed counts, and so

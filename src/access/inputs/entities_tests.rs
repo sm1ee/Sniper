@@ -353,7 +353,8 @@ async fn nothing_is_written_of_a_parser_in_doubt() {
         assert_eq!(with_a_doctype(&app).await, sends, "{what}");
         // What came of the scan of these rows is no finding of a file either.
         let all = app.session.scanner.snapshot(None).await;
-        assert!(all.iter().all(|it| !it.title.contains("passwd")), "{what}");
+        let is_of_it = |title: &str| title.contains("passwd") || title.contains("external entity");
+        assert!(!all.iter().any(|it| is_of_it(&it.title)), "{what}: {all:?}");
     }
 }
 
