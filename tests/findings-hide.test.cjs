@@ -291,3 +291,46 @@ test("Add finding… sends what was written, once, and stays open when it was re
   }]);
   assert.deepEqual([f.told, f.closed], [["Finding added"], 1]);
 });
+
+test("Edit… sends what was changed alone, and reads the list and the detail again", async () => {
+  const saved = { id: "a", record_id: "r-a", rule_id: "", category: "header", severity: "medium", title: "Missing header", detail: "The rule says this.", note: "Ask Bob." };
+  const own = { ...saved, id: "b", rule_id: "agent:you", category: "you", title: "A guess", detail: "At first sight.", note: undefined };
+  const control = () => ({ value: "", focused: 0, focus() { this.focused += 1; }, addEventListener() {} });
+  const open = async (finding, change) => {
+    const f = { sent: [], told: [], read: [], loads: 0, closed: 0 };
+    const elements = { title: control(), severity: control(), note: control() }, about = {};
+    const button = { classList: { add() {}, remove() {} } }, form = { elements, querySelector: () => button, addEventListener() {} };
+    const backdrop = { querySelector: (what) => ({ form, ".at-once-what": about })[what] || { addEventListener() {} } };
+    const c = loadFunctions(["editFinding", "askForFinding", "isAddedFinding", "saveFindingEdit", "withButtonProgress", "requireOkResponse", "sessionQueryPath", "severityLabel"], {
+      BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, URLSearchParams, findingsLoadGeneration: 1, findingsLoadPromise: {}, selectedFindingId: finding.id,
+      SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 }, handleFindingActionError: (error) => { throw error; },
+      document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null,
+      openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
+      showToast: (message) => f.told.push(message),
+      async loadFindings() { assert.equal(c.findingsLoadPromise, null); f.loads += 1; },
+      loadFindingDetail: (id) => f.read.push(id),
+      async fetch(url, options) {
+        if (options) f.sent.push([url, JSON.parse(options.body)]);
+        return { ok: true, json: async () => finding };
+      },
+    });
+    await c.editFinding(finding.id);
+    f.shown = [elements.title.value, elements.severity.value, elements.note.value, about.textContent];
+    f.markup = backdrop.innerHTML;
+    f.focus = Object.keys(elements).find((name) => elements[name].focused);
+    change(elements);
+    await f.apply();
+    return f;
+  };
+  let f = await open(saved, (fields) => { fields.severity.value = "low"; });
+  assert.deepEqual([f.shown, f.focus], [["Missing header", "medium", "Ask Bob.", "Missing header"], "severity"]);
+  assert.match(f.markup, /<label class="settings-field hidden"><span>Title</, "a rule keeps its title");
+  assert.deepEqual(f.sent, [["/api/findings/edit", { session_id: "session-a", id: "a", severity: "low" }]]);
+  assert.deepEqual([f.loads, f.read, f.closed, f.told], [1, ["a"], 1, ["Finding changed"]]);
+  f = await open(own, (fields) => { fields.title.value = " Any order can be read "; fields.note.value = ""; });
+  assert.deepEqual([f.shown, f.focus], [["A guess", "medium", "At first sight.", ""], "title"]);
+  assert.doesNotMatch(f.markup, /settings-field hidden/);
+  assert.deepEqual(f.sent[0][1], { session_id: "session-a", id: "b", title: "Any order can be read", note: "" });
+  f = await open(saved, () => {});
+  assert.deepEqual([f.sent.length, f.closed], [0, 1]);
+});

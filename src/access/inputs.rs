@@ -2370,6 +2370,7 @@ impl Run {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         }
     }
 

@@ -312,6 +312,7 @@ sniper-cli --output compact findings check-inputs --request <request> --dry-run
 sniper-cli --output compact findings check-inputs --request <request> --yes
 sniper-cli --output compact findings guess-parameters --request <request> --dry-run
 sniper-cli --output compact findings guess-parameters --request <request> --yes
+sniper-cli findings edit --id <uuid> --severity low --note 'Only staff can reach this page.' --dry-run
 sniper-cli findings hide --id <uuid> --dry-run
 sniper-cli --output compact findings list --hidden
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run

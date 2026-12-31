@@ -40,7 +40,7 @@ use sniper::{
     runtime_state::{load_runtime_state, remove_runtime_state_if_matches, RuntimeStateSnapshot},
     scanner::{
         scanner_config_token, validate_custom_rule, validate_scanner_config, CustomRule,
-        FindingSummary, ScannerConfigSnapshot, ScannerFinding, Severity, BUILTIN_RULES,
+        FindingSummary, ReadFinding, ScannerConfigSnapshot, Severity, BUILTIN_RULES,
         MAX_SCANNER_FIELD_BYTES,
     },
     sequence::{SequenceDefinition, SequenceRunRecord, SequenceRunSummary},
@@ -133,6 +133,50 @@ struct FindingAddArgs {
     shows: Vec<Shows>,
     #[arg(long)]
     session_id: Option<Uuid>,
+}
+
+/// What a flag leaves out stays as it is.
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingEditArgs {
+    /// Its ID, from `findings list`
+    #[arg(long)]
+    id: Uuid,
+    /// The problem in one line. Only a finding that was added takes another one
+    #[arg(long)]
+    title: Option<String>,
+    /// How bad it is
+    #[arg(long, value_parser = SEVERITIES)]
+    severity: Option<String>,
+    /// A note beside what the rule says, or the detail of a finding that was
+    /// added. An empty one takes it away
+    #[arg(long)]
+    note: Option<String>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+impl FindingEditArgs {
+    fn check(&self) -> Result<()> {
+        if self.title.is_none() && self.severity.is_none() && self.note.is_none() {
+            bail!("provide at least one of --title, --severity, or --note");
+        }
+        Ok(())
+    }
+
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        let mut body = json!({ "session_id": session_id, "id": self.id });
+        let changes = [
+            ("title", &self.title),
+            ("severity", &self.severity),
+            ("note", &self.note),
+        ];
+        for (name, value) in changes {
+            if let Some(value) = value {
+                body[name] = json!(value);
+            }
+        }
+        body
+    }
 }
 
 const SEVERITIES: [&str; 5] = ["info", "low", "medium", "high", "critical"];
@@ -707,6 +751,9 @@ enum FindingsCommand {
     /// Send names in one GET or HEAD that nothing shows it takes, and list
     /// those that do something. With --dry-run, count the requests.
     GuessParameters(FindingGuessArgs),
+    /// Change the severity of a finding, its note or, where it was added, its
+    /// title. A rescan keeps that.
+    Edit(FindingEditArgs),
     /// Take a finding out of the list. A rescan does not bring it back.
     Hide(SessionItemIdArgs),
     /// Put a hidden finding back into the list.
@@ -6073,7 +6120,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Add => "findings.add", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Add => "findings.add", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Edit => "findings.edit", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -6146,6 +6193,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("session.group.list", "session group list", "List each session's group and who made the session: the agent that drove sniper-cli, or null for a session a person made.", Read, false, &[], vec![json!({})]);
         ("findings.list", "findings list", "List newest stored finding summaries without detail, evidence or captured bodies. Each issue is stored once: a missing header, CORS policy or cookie flag per host, an exposed endpoint or open redirect per endpoint, a leaked value per value, linked to the first request that showed it. Defaults to 100; limit-only, not cursor pagination. `hidden` lists those that were hidden instead. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20}), json!({"hidden":true})]);
         ("findings.get", "findings get --id <uuid>", "Read one stored finding, including potentially sensitive detail and evidence. Does not fetch its linked captured transaction or send traffic. Omitted session_id pins the active session.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("findings.edit", "findings edit --id <uuid> --severity <severity> --note <text>", "Change what a finding says: its severity, a note beside the text of its rule and, for a finding that a person or an agent added, its title and its detail, which is `note`. The list, the marks in HTTP and the report go by it, and a rescan keeps it. What is left out stays, an empty `note` takes the note away, and the severity that the finding had at first takes the change back. Answers with the finding, whose `original` says what it was. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","severity":"low","note":"Only staff can reach this page."})]);
         ("findings.hide", "findings hide --id <uuid>", "Take a finding that means nothing here out of the list, the counts and the marks in HTTP. The session keeps it, a rescan does not bring it back, and findings.unhide does. Clearing the findings forgets it. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.unhide", "findings unhide --id <uuid>", "Put a hidden finding back into the list. findings.list with hidden names them. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.count", "findings count", "Count findings currently retained in one session, and in `hidden` those that were hidden, if there are any. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
@@ -8551,6 +8599,14 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
                 .extend([json!("detail"), json!("evidence")]);
             finding["properties"]["detail"] = json!({"type":"string"});
             finding["properties"]["evidence"] = json!({"type":"string"});
+            finding["properties"]["note"] = json!({"type":"string","description":"What somebody noted beside the text of the rule."});
+            finding["properties"]["original"] = json!({
+                "type":"object",
+                "description":"What it said before findings.edit, only where that was something else. `note` is the detail of a finding that was added.",
+                "properties":{
+                    "title":{"type":"string"}, "severity":{"type":"string"}, "note":{"type":"string"}
+                }
+            });
             finding["properties"]["check"] = json!({
                 "type":"object",
                 "description":"How findings.retest looks at it again, and in `last` what came of it. Absent from a finding that cannot be checked."
@@ -9041,7 +9097,7 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     }
     if matches!(
         operation,
-        "findings.retest" | "findings.hide" | "findings.unhide"
+        "findings.retest" | "findings.hide" | "findings.unhide" | "findings.edit"
     ) {
         properties.insert(
             "id".into(),
@@ -9054,6 +9110,24 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 "Work in this session without switching it; omitted or null pins the active session.",
             ),
         );
+    }
+    if operation == "findings.edit" {
+        for (name, schema) in [
+            (
+                "title",
+                json!({"type":["string","null"],"description":"The problem in one line. Only a finding that was added takes another one."}),
+            ),
+            (
+                "severity",
+                json!({"type":["string","null"],"enum":["info","low","medium","high","critical",null]}),
+            ),
+            (
+                "note",
+                json!({"type":["string","null"],"description":"A note beside what the rule says, or the detail of a finding that was added. An empty text takes it away."}),
+            ),
+        ] {
+            properties.insert(name.into(), schema);
+        }
     }
     if operation == "findings.add" {
         for (name, schema) in [
@@ -9201,6 +9275,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "findings.list" => "session_id limit hidden",
         "event_log.list" => "session_id limit",
         "findings.get" | "findings.hide" | "findings.unhide" => "id session_id",
+        "findings.edit" => "id title severity note session_id",
         "findings.count" => "session_id",
         "findings.report" => "ids session_id",
         "findings.add" => "record title severity detail evidence control shows session_id",
@@ -9374,6 +9449,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::Retest(args) => json_preview(args),
             FindingsCommand::CheckInputs(args) => json_preview(args),
             FindingsCommand::GuessParameters(args) => json_preview(args),
+            FindingsCommand::Edit(args) => json_preview(args),
             FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => json_preview(args),
         },
         Command::EventLog {
@@ -9685,7 +9761,12 @@ fn command_api_preview(command: &Command) -> Result<Value> {
         Command::Access { command } => command.api_preview(),
         Command::Tcp { command } => command.api_preview(),
         Command::Agent { command } => command.api_preview(),
-        Command::Findings { command } => findings_api_preview(command),
+        Command::Findings { command } => {
+            if let FindingsCommand::Edit(args) = command {
+                args.check()?;
+            }
+            findings_api_preview(command)
+        }
         Command::EventLog {
             command: EventLogCommand::List(args),
         } => api_preview(
@@ -10346,6 +10427,13 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
         }
         FindingsCommand::GuessParameters(args) => {
             return api_preview("POST", GUESS_PARAMETERS, Some(args.body(args.session_id)))
+        }
+        FindingsCommand::Edit(args) => {
+            return api_preview(
+                "POST",
+                "/api/findings/edit",
+                Some(args.body(args.session_id)),
+            )
         }
         FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => {
             let hidden = matches!(command, FindingsCommand::Hide(_));
@@ -11265,6 +11353,19 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         "findings.get" => Command::Findings {
             command: FindingsCommand::Get(call_session_item(operation, input)?),
         },
+        "findings.edit" => {
+            let args = FindingEditArgs {
+                id: call_required(operation, input, "id")?,
+                title: call_optional(operation, input, "title")?,
+                severity: call_optional_enum_string(operation, input, "severity", &SEVERITIES)?,
+                note: call_optional(operation, input, "note")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            };
+            args.check()?;
+            Command::Findings {
+                command: FindingsCommand::Edit(args),
+            }
+        }
         "findings.hide" => Command::Findings {
             command: FindingsCommand::Hide(call_session_item(operation, input)?),
         },
@@ -19186,7 +19287,7 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
         FindingsCommand::Get(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = session_query_path(&format!("/api/findings/{}", args.id), Some(session_id));
-            let finding: ScannerFinding = api.get_json(&path).await?;
+            let finding: ReadFinding = api.get_json(&path).await?;
             print_session_read_json(&finding, session_id)
         }
         FindingsCommand::Count(args) => {
@@ -19247,6 +19348,13 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             let body = args.body(Some(session_id));
             let guessed: Value = api.post_json_long(GUESS_PARAMETERS, &body).await?;
             print_session_read_json(&guessed, session_id)
+        }
+        FindingsCommand::Edit(args) => {
+            args.check()?;
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let body = args.body(Some(session_id));
+            let edited: ReadFinding = api.post_json("/api/findings/edit", &body).await?;
+            print_session_read_json(&edited, session_id)
         }
         FindingsCommand::Hide(ref args) | FindingsCommand::Unhide(ref args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
@@ -28197,6 +28305,36 @@ mod tests {
             assert!(session_id_schema.get("format").is_none());
             assert_eq!(session_id_schema["type"], json!(["string", "null"]));
         }
+    }
+
+    #[test]
+    fn a_finding_is_edited_by_what_is_named_alone() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let by_flag = |flags: &[&str]| {
+            let argv = ["sniper-cli", "findings", "edit", "--id", id];
+            let command = Cli::try_parse_from(argv.iter().chain(flags));
+            dry_run_command(&command.unwrap().command)
+        };
+        let by_call = |input: Value| command_from_operation_input("findings.edit", &input);
+        let (flags, input) = (
+            ["--severity", "low", "--note", ""],
+            json!({ "id": id, "severity": "low", "note": "" }),
+        );
+        let body = json!({ "session_id": null, "id": id, "severity": "low", "note": "" });
+        for plan in [
+            by_flag(&flags),
+            dry_run_command(&by_call(input.clone()).unwrap()),
+        ] {
+            let api = &plan.unwrap()["api"];
+            assert_eq!(
+                (&api["path"], &api["body"]),
+                (&json!("/api/findings/edit"), &body)
+            );
+        }
+        let told = "provide at least one of --title, --severity, or --note";
+        assert_eq!(by_flag(&[]).unwrap_err().to_string(), told);
+        assert_eq!(by_call(json!({ "id": id })).unwrap_err().to_string(), told);
+        assert!(by_call(json!({ "id": id, "severity": "awful" })).is_err());
     }
 
     #[test]

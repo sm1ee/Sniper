@@ -528,6 +528,13 @@ count and the marks in HTTP; on a closed row, all of them. **Rescan** does not b
 it back. **⋯ ▸ Hidden** lists the hidden ones, with **Show again**. **Clear
 findings** forgets them.
 
+**Edit…**, in the menu of a row and under **⋯** beside its detail, changes the severity
+of a finding and adds a note. The text of the rule stays above the note, with the
+severity it gave. A finding that you or the agent added gets another title and text in
+the same way. The list, the marks in HTTP and the report go by the change, and
+**Rescan** keeps it. In a terminal: `sniper-cli findings edit --id <finding-uuid>
+--severity low --note "Only staff can reach this page." --yes`.
+
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
 shows it, and what the last retest said. Where the finding has a control request, the

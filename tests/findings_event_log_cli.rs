@@ -864,6 +864,7 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
     assert_eq!(
         others,
         [
+            "findings.edit",
             "findings.hide",
             "findings.unhide",
             "findings.report",
@@ -878,6 +879,7 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
     assert_eq!(report["side_effect"], "read");
     assert_eq!(report["output_schema"]["type"], "string");
     for name in [
+        "findings.edit",
         "findings.hide",
         "findings.unhide",
         "findings.add",

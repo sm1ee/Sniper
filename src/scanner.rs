@@ -362,6 +362,35 @@ pub struct ScannerFinding {
     /// leaves it out.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub digest: String,
+    /// What was changed of it by hand. The rest stays as it was found, since
+    /// that tells the same one when it is found again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<FindingEdit>,
+}
+
+/// What a person or an agent put in place of what a finding says.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FindingEdit {
+    /// Only one that was added has a title of somebody's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
+    /// Beside what a rule says. One that was added has it as its detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// A finding as it is read: as it is now, and as it was found where that is not
+/// the same.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReadFinding {
+    #[serde(flatten)]
+    pub finding: ScannerFinding,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<FindingEdit>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -400,6 +429,89 @@ impl ScannerFinding {
         [crate::templates::ACTIVE_RULE_PREFIX, AGENT_RULE_PREFIX]
             .iter()
             .any(|prefix| self.rule_id.starts_with(prefix))
+    }
+
+    /// Whether the person or an agent wrote it, and no rule or check of Sniper.
+    pub fn is_added(&self) -> bool {
+        self.rule_id.starts_with(AGENT_RULE_PREFIX)
+            && [AGENT_CATEGORY, YOU].contains(&&*self.category)
+    }
+
+    pub fn title_now(&self) -> &str {
+        let edited = self.edit.as_ref().and_then(|it| it.title.as_deref());
+        edited.unwrap_or(&self.title)
+    }
+
+    pub fn severity_now(&self) -> &Severity {
+        let edited = self.edit.as_ref().and_then(|it| it.severity.as_ref());
+        edited.unwrap_or(&self.severity)
+    }
+
+    /// What its detail says now, and the note beside that.
+    pub fn detail_now(&self) -> (&str, &str) {
+        let note = self.edit.as_ref().and_then(|it| it.note.as_deref());
+        match note {
+            Some(note) if self.is_added() => (note, ""),
+            _ => (&self.detail, note.unwrap_or_default()),
+        }
+    }
+
+    pub fn read(mut self) -> ReadFinding {
+        let Some(edit) = self.edit.clone() else {
+            return ReadFinding {
+                finding: self,
+                note: String::new(),
+                original: None,
+            };
+        };
+        let (detail, note) = self.detail_now();
+        let (detail, note) = (detail.to_string(), note.to_string());
+        let (title, severity) = (self.title_now().to_string(), self.severity_now().clone());
+        let title = std::mem::replace(&mut self.title, title);
+        let severity = std::mem::replace(&mut self.severity, severity);
+        let detail = std::mem::replace(&mut self.detail, detail);
+        self.edit = None;
+        let original = FindingEdit {
+            title: edit.title.map(|_| title),
+            severity: edit.severity.map(|_| severity),
+            note: edit.note.filter(|_| self.is_added()).map(|_| detail),
+        };
+        ReadFinding {
+            finding: self,
+            note,
+            original: Some(original).filter(|it| *it != FindingEdit::default()),
+        }
+    }
+
+    /// Its edit once `change` is made too. What is said as it was found is none.
+    pub(crate) fn edit_with(&self, change: FindingEdit) -> Result<Option<FindingEdit>, String> {
+        let mut edit = self.edit.clone().unwrap_or_default();
+        let trimmed = |text: Option<String>| text.map(|it| it.trim().to_string());
+        let (title, note) = (trimmed(change.title), trimmed(change.note));
+        if [&title, &note]
+            .into_iter()
+            .flatten()
+            .any(|text| text.len() > MAX_SCANNER_FIELD_BYTES)
+        {
+            return Err("A text is too long.".to_string());
+        }
+        if let Some(title) = title {
+            if !self.is_added() {
+                return Err("The title of a rule stays. Change the severity or the note.".into());
+            }
+            if title.is_empty() {
+                return Err("The title is empty.".to_string());
+            }
+            edit.title = Some(title).filter(|it| *it != self.title);
+        }
+        if let Some(severity) = change.severity {
+            edit.severity = Some(severity).filter(|it| *it != self.severity);
+        }
+        if let Some(note) = note {
+            let found = if self.is_added() { &*self.detail } else { "" };
+            edit.note = Some(note).filter(|it| it != found);
+        }
+        Ok(Some(edit).filter(|it| *it != FindingEdit::default()))
     }
 
     /// Whether a check of Sniper wrote it that sends what the passive scan can see.
@@ -455,9 +567,9 @@ impl ScannerFinding {
             record_id: self.record_id,
             found_at: self.found_at,
             rule_id: self.rule_id.clone(),
-            severity: self.severity.clone(),
+            severity: self.severity_now().clone(),
             category: self.category.clone(),
-            title: self.title.clone(),
+            title: self.title_now().to_string(),
             scheme: self.scheme.clone(),
             host: self.host.clone(),
             path: self.path.clone(),
@@ -644,6 +756,7 @@ impl ScannerStore {
         })?;
         let listed = entries.remove(index)?;
         (finding.id, finding.hidden) = (listed.id, listed.hidden);
+        finding.edit.clone_from(&listed.edit);
         finding.seen_also_at(&listed);
         let id = finding.id;
         seen.remove(&dedup_key);
@@ -685,6 +798,18 @@ impl ScannerStore {
             .collect();
         self.revision.store(next_revision(), Ordering::Relaxed);
         changed
+    }
+
+    /// Puts `edit` in the place of the one that a finding has. False when the
+    /// finding is gone.
+    pub async fn set_edit(&self, id: Uuid, edit: Option<FindingEdit>) -> bool {
+        let mut entries = self.entries.write().await;
+        let Some(finding) = entries.iter_mut().find(|it| it.id == id) else {
+            return false;
+        };
+        finding.edit = edit;
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        true
     }
 
     pub async fn get(&self, id: Uuid) -> Option<ScannerFinding> {
@@ -735,11 +860,11 @@ impl ScannerStore {
             worst
                 .entry(finding.record_id)
                 .and_modify(|severity| {
-                    if finding.severity > *severity {
-                        *severity = finding.severity.clone();
+                    if finding.severity_now() > severity {
+                        *severity = finding.severity_now().clone();
                     }
                 })
-                .or_insert_with(|| finding.severity.clone());
+                .or_insert_with(|| finding.severity_now().clone());
         }
         worst
     }
@@ -789,7 +914,8 @@ impl ScannerStore {
         entries
             .iter()
             .filter(|finding| {
-                !finding.hidden && matches!(finding.severity, Severity::Critical | Severity::High)
+                !finding.hidden
+                    && matches!(finding.severity_now(), Severity::Critical | Severity::High)
             })
             .count()
     }
@@ -1483,6 +1609,9 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
                 // An earlier version listed it for each host: what the person
                 // put away on one of them must not come back with another.
                 first.hidden |= finding.hidden;
+                if first.edit.is_none() {
+                    first.edit.clone_from(&finding.edit);
+                }
                 if lists_addresses(&finding) {
                     first.seen_also_at(&finding);
                 }
@@ -1897,6 +2026,7 @@ fn make_finding(
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
+        edit: None,
     }
 }
 
@@ -8700,6 +8830,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         }
     }
 

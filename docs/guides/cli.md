@@ -42,6 +42,7 @@ sniper-cli findings count
 sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings add --record <id or number> --title 'Any order can be read' --severity high --detail 'No owner check.' --yes
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings edit --id <finding-uuid> --severity low --note 'Only staff can reach this page.' --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
@@ -237,6 +238,10 @@ and what its results mean. Where an answer has `says`, that is the result in wor
 - [`access change --as-another-site`](http-debugging.md#as-another-site) has no `says` and
   writes no finding. `goes` of `--dry-run` says how the write goes and what stays behind,
   and `went` how it went. `verdict` is `sent`, and `why` and `changes` say what came of it.
+
+`findings edit` changes the `--severity` of a finding and its `--note`, and the `--title`
+of one that somebody added. What you leave out stays, and an empty note takes the note
+away. `findings get` has what it was in `original`.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.

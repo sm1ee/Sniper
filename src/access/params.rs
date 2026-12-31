@@ -1756,6 +1756,7 @@ impl Run {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let generation = session.scanner.clear_generation();
         let id = match session.scanner.listed_request(&finding).await {

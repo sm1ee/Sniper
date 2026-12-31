@@ -49,7 +49,7 @@ function fixture({ check, method } = {}) {
   // What the server says to a call, by the start of its path.
   f.answers = { "/api/transactions/": (url) => answered(url.split("/")[3].split("?")[0]) };
   const c = loadFunctions([
-    "showFindingCheck", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshFindingCheck", "takeFindingCheck", "showFindingSending",
+    "showFindingCheck", "findingNote", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshFindingCheck", "takeFindingCheck", "showFindingSending",
     "runFindingAction", "setFindingDetailActionsEnabled", "withButtonProgress", "requireOkResponse", "readApiErrorMessage",
     "formatStructuredApiErrorMessage", "handleFindingActionError", "updateFindingsCodePaneCM",
   ], {

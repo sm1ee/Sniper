@@ -224,7 +224,7 @@ impl SeverityCounts {
     pub fn count<'a>(findings: impl IntoIterator<Item = &'a ScannerFinding>) -> Self {
         let mut counts = Self::default();
         for finding in findings.into_iter().filter(|finding| !finding.hidden) {
-            *match finding.severity {
+            *match finding.severity_now() {
                 Severity::Critical => &mut counts.critical,
                 Severity::High => &mut counts.high,
                 Severity::Medium => &mut counts.medium,
@@ -13075,6 +13075,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
@@ -17754,6 +17755,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         }
     }
 

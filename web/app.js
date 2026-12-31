@@ -1115,7 +1115,7 @@ for (const id of `
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
   findingsDetailDesc findingsDetailJump findingsDetailOtherSite findingsDetailRetest findingsDetailCheck
-  findingsDetailHide findingsHiddenButton findingsHiddenPill
+  findingsDetailEdit findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
   findingsClearButton findingsRescanButton findingsSettingsButton findingsMoreButton findingsFilterSeverity
@@ -2546,6 +2546,8 @@ function bindEvents() {
       // A value of one result, for a column of all of them.
       paneCtx.querySelector?.("#paneShowValue")?.classList.toggle("hidden", !(target.place?.selected.trim()
         && menuEdit.key === "fuzzerDetailRes" && _fuzzerDetailViewModes.response !== "hex"));
+      // A closed row stands for several.
+      paneCtx.querySelector?.("#paneEditFinding")?.classList.toggle("hidden", target.findings?.length !== 1);
       const hideFinding = paneCtx.querySelector?.('[data-pane-action="hide-finding"]');
       // The list can change while the menu is open.
       target.hides = !state._hiddenFindings;
@@ -2663,6 +2665,7 @@ function bindEvents() {
       else if (action === "compare-set-base") useFuzzerComparisonBase(target.id);
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
       else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
+      else if (action === "edit-finding") editFinding(target.findings[0]);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "report-finding") copyFindingsReport(target);
       else if (action === "copy-file") copyTextToClipboard(target.file.text).then(() => showToast("File copied.", "success"), handleClipboardActionError);
@@ -14112,7 +14115,7 @@ function renderFindingDetailLoading() {
   state._findingCheck = null;
   setFindingDetailActionsEnabled(false);
   showFindingSending();
-  if (els.findingsDetailHide) els.findingsDetailHide.disabled = true;
+  for (const it of [els.findingsDetailEdit, els.findingsDetailHide]) if (it) it.disabled = true;
 }
 
 function resetFindingsUiState() {
@@ -14522,18 +14525,38 @@ function showHiddenFindings(on) {
   return loadFindings();
 }
 
-// Asks for a finding of the person's own, about one request. `filled` has what
-// its fields begin with.
-function askForFinding(recordId, filled = {}) {
+async function editFinding(id) {
   const sessionId = currentSessionId();
+  try {
+    const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(id)}`, sessionId));
+    await requireOkResponse(response, "Could not read the finding.");
+    const finding = await response.json();
+    if (sessionId === currentSessionId()) askForFinding(finding.record_id, finding, finding);
+  } catch (error) {
+    handleFindingActionError(error);
+  }
+}
+
+// Whether the person or an agent wrote it, as is_added in src/scanner.rs.
+function isAddedFinding(finding) {
+  return String(finding.rule_id || "").startsWith("agent:") && ["agent", "you"].includes(finding.category);
+}
+
+// Asks for a finding of the person's own, about one request, or for the changes
+// of `edited`. `filled` has what its fields begin with.
+function askForFinding(recordId, filled = {}, edited = null) {
+  const sessionId = currentSessionId();
+  // The words of a rule stay, with a note beside them.
+  const ofRule = Boolean(edited) && !isAddedFinding(edited), name = edited ? "Edit finding" : "Add finding";
+  const written = edited && !ofRule ? edited.detail : filled.note;
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `
-    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Add finding">
-      <header class="modal-header"><h2>Add finding</h2></header>
+    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="${name}">
+      <header class="modal-header"><h2>${name}</h2></header>
       <div class="modal-body">
         <p class="recon-help at-once-what"></p>
-        <label class="settings-field"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
+        <label class="settings-field${ofRule ? " hidden" : ""}"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
         <label class="settings-field"><span>Severity</span><select name="severity">
           ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
         </select></label>
@@ -14541,23 +14564,31 @@ function askForFinding(recordId, filled = {}) {
       </div>
       <footer class="modal-footer">
         <button class="secondary-action" data-close type="button">Cancel</button>
-        <button class="primary-action" type="submit">Add</button>
+        <button class="primary-action" type="submit">${edited ? "Save" : "Add"}</button>
       </footer>
     </form>
   `;
   const form = backdrop.querySelector("form");
   const { title, severity, note } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
   // A row that HTTP has not read has no name here.
-  backdrop.querySelector(".at-once-what").textContent = item ? `${item.method} ${item.path.split("?")[0]}` : "";
+  backdrop.querySelector(".at-once-what").textContent = ofRule ? edited.title : item ? `${item.method} ${item.path.split("?")[0]}` : "";
   const ready = () => { add.disabled = !title.value.trim(); };
   title.addEventListener("input", ready);
   if (filled.title) title.value = filled.title;
   if (filled.severity) severity.value = filled.severity;
-  if (filled.note) note.value = filled.note;
+  if (written) note.value = written;
+  const before = { title: title.value.trim(), severity: severity.value, note: note.value.trim() };
   const save = async () => {
     if (!title.value.trim()) return title.focus();
     return withButtonProgress(add, async () => {
       try {
+        if (edited) {
+          const now = { title: title.value.trim(), severity: severity.value, note: note.value.trim() };
+          // What somebody else changed meanwhile stays.
+          const changes = Object.fromEntries(Object.entries(now).filter(([field, value]) => value !== before[field]));
+          if (Object.keys(changes).length) await saveFindingEdit(edited.id, changes, sessionId);
+          return close();
+        }
         const response = await fetch("/api/findings", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -14577,7 +14608,23 @@ function askForFinding(recordId, filled = {}) {
   form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
   backdrop.querySelector("[data-close]").addEventListener("click", close);
   ready();
-  title.focus();
+  (ofRule ? severity : title).focus();
+}
+
+async function saveFindingEdit(id, changes, sessionId) {
+  const response = await fetch("/api/findings/edit", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, id, ...changes }),
+  });
+  await requireOkResponse(response, "Could not change the finding.");
+  showToast("Finding changed");
+  if (sessionId !== currentSessionId()) return;
+  // One that is under way was perhaps read before.
+  findingsLoadGeneration += 1;
+  findingsLoadPromise = null;
+  await loadFindings();
+  if (selectedFindingId === id) loadFindingDetail(id);
 }
 
 function toggleFindingsSort(key) {
@@ -14824,7 +14871,7 @@ function showFindingDetail(finding, record) {
   // A finding outlives its request, but the buttons need it.
   const cleared = state._clearedFindingId === finding.id;
   setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
-  if (els.findingsDetailHide) els.findingsDetailHide.disabled = false;
+  for (const it of [els.findingsDetailEdit, els.findingsDetailHide]) if (it) it.disabled = false;
   openFindingDetailPane();
 
   // Header info
@@ -14909,7 +14956,7 @@ function showFindingCheck(finding, record, compared = null) {
   if (!els.findingsDetailCheck) return;
   els.findingsDetailCheck.hidden = !check;
   // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
-  els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length;
+  els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length && !findingNote(finding);
   els.findingsDetailRetest.hidden = !check;
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;
@@ -15056,6 +15103,12 @@ function updateFindingsCodePaneCM(key, container, text, evidence, finding, searc
   };
 }
 
+// What somebody wrote beside the text of a rule, and the severity it had.
+function findingNote(finding) {
+  const was = finding?.original?.severity;
+  return [finding?.note && `Note: ${finding.note}`, was && `Severity was ${severityLabel(was)} at first.`].filter(Boolean).join("\n");
+}
+
 function renderFindingDescription(finding) {
   if (!els.findingsDetailDesc) return;
   // A known-vulnerability finding lists its advisories, and a template its
@@ -15069,7 +15122,8 @@ function renderFindingDescription(finding) {
     ? `<span class="findings-desc-text">${escapeHtml(detail)}</span>`
     : `<details class="findings-desc-more"><summary class="findings-desc-summary">${escapeHtml(detail.slice(0, lineBreak))}</summary><div class="findings-desc-rest">${escapeHtml(detail.slice(lineBreak + 1))}</div></details>`;
   // A person may add a finding without a note.
-  els.findingsDetailDesc.innerHTML = detail ? text : "";
+  const note = findingNote(finding);
+  els.findingsDetailDesc.innerHTML = (detail ? text : "") + (note ? `<div class="findings-desc-note">${escapeHtml(note)}</div>` : "");
 }
 
 function normalizeFindingLocation(location) {
@@ -16645,6 +16699,7 @@ function bindFindingsEvents() {
   els.findingsDetailOtherSite?.addEventListener("click", () => {
     SniperOtherSite.open({ ...replayDialogHost(), openFinding }, els.findingsDetailJump.dataset.recordId);
   });
+  els.findingsDetailEdit?.addEventListener("click", () => editFinding(selectedFindingId));
   els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
   els.findingsHiddenButton?.addEventListener("click", () => showHiddenFindings(true));
   els.findingsHiddenPill?.addEventListener("click", () => showHiddenFindings(false));

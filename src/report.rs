@@ -93,7 +93,7 @@ async fn markdown(
 ) -> String {
     // Zeros stand for what is hidden until the end. The first `head` bytes are
     // headers.
-    let mut titles = vec![finding.title.clone()];
+    let mut titles = vec![finding.title.clone(), finding.title_now().to_string()];
     let hide = async |text: String, head: usize, titles: &[String]| {
         let text = text.replace('\0', " ");
         let unseen = state.unseen_in(session, &text).await;
@@ -107,14 +107,16 @@ async fn markdown(
         }
         None => Vec::new(),
     };
-    let title: Vec<_> = finding.title.split_whitespace().collect();
+    let title: Vec<_> = finding.title_now().split_whitespace().collect();
     let mut title = hide(title.join(" "), 0, &titles).await;
-    let mut detail = hide(finding.detail.clone(), 0, &titles).await;
+    let (says, note) = finding.detail_now();
+    let mut detail = hide(says.to_string(), 0, &titles).await;
+    let mut note = hide(note.to_string(), 0, &titles).await;
     let path = hide(inputs::without(&finding.path, &secrets), 0, &titles).await;
     let host = host_without_default_port(&finding.host, &finding.scheme);
     let mut place_of_it = format!(
         "Severity: {:?} · Host: {host} · Path: {}\n",
-        finding.severity,
+        finding.severity_now(),
         code(&cut_line(&path, 0)),
     );
     if !finding.also_at.is_empty() {
@@ -264,8 +266,18 @@ async fn markdown(
     for value in long_first(hidden) {
         title = title.replace(&value, "\0");
         detail = detail.replace(&value, "\0");
+        note = note.replace(&value, "\0");
     }
-    let [summary, impact, fix] = parts(&detail);
+    let [mut summary, mut impact, mut fix] = parts(&detail);
+    // Somebody wrote it as an agent writes a detail, or not.
+    for (part, more) in [&mut summary, &mut impact, &mut fix]
+        .into_iter()
+        .zip(parts(&note))
+    {
+        if !more.trim().is_empty() {
+            *part = format!("{}\n\n{more}", part.trim_end());
+        }
+    }
     let mut head = format!("# {}\n\n{place_of_it}", without_tags(&title));
     head += &section("Summary", &summary);
     head += &steps;
@@ -746,6 +758,7 @@ mod tests {
             check: None,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
             hidden: false,
         };
         finding(&mut found);

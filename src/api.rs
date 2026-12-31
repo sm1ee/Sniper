@@ -665,6 +665,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/findings/:id", get(get_finding))
         .route("/api/findings/report", get(crate::report::report))
         .route("/api/findings/hide", post(hide_findings))
+        .route("/api/findings/edit", post(edit_finding))
         .route("/api/findings/clear", post(clear_findings))
         .route("/api/findings/rescan", post(rescan_findings))
         .route(
@@ -5663,12 +5664,12 @@ async fn get_finding(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match finding_of(&state, &session, id).await {
-        Some(finding) => Json(finding).into_response(),
+        Some(finding) => Json(finding.read()).into_response(),
         None => there_is_no("finding", id),
     }
 }
 
-/// A finding with the detail that it has today.
+/// A finding with the detail that its rule has today.
 pub(crate) async fn finding_of(
     state: &AppState,
     session: &SessionContext,
@@ -5768,6 +5769,7 @@ async fn add_finding(
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
+        edit: None,
     };
     let generation = session.scanner.clear_generation();
     let Some(id) = session.list_finding(finding, generation).await else {
@@ -5816,6 +5818,52 @@ async fn hide_findings(
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     Json(serde_json::json!({ "ids": changed })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EditFindingPayload {
+    session_id: Uuid,
+    id: Uuid,
+    /// What it leaves out stays.
+    #[serde(flatten)]
+    change: crate::scanner::FindingEdit,
+}
+
+/// Changes what a finding says, for the list, the marks in HTTP and the report.
+async fn edit_finding(
+    State(state): State<Arc<AppState>>,
+    allowed: Allowed,
+    Json(payload): Json<EditFindingPayload>,
+) -> Response {
+    let session =
+        ok_or_return!(resolve_session_for_optional_id(&state, Some(payload.session_id)).await);
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, false).await);
+    let _mutation_guard = session.mutation_guard().await;
+    let scanner = &session.scanner;
+    let Some(finding) = scanner.get(payload.id).await else {
+        return there_is_no("finding", payload.id);
+    };
+    if let Err(why) = is_as_allowed(&allowed, || serde_json::json!(finding.edit)) {
+        return (StatusCode::CONFLICT, why).into_response();
+    }
+    let edit = match finding.edit_with(payload.change) {
+        Ok(edit) => edit,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    if edit != finding.edit {
+        scanner.set_edit(finding.id, edit).await;
+        if let Err(error) = session.persist_state_only().await {
+            tracing::warn!(%error, session_id = %session.id(), "failed to persist an edited finding");
+            scanner.set_edit(finding.id, finding.edit).await;
+            session.schedule_state_persist();
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    match finding_of(&state, &session, payload.id).await {
+        Some(finding) => Json(finding.read()).into_response(),
+        None => there_is_no("finding", payload.id),
+    }
 }
 
 async fn clear_findings(
@@ -5984,13 +6032,14 @@ async fn rescan_findings(
         .snapshot(Some(state.config.max_entries))
         .await;
     // Rows captured during the rescan were scanned as they arrived. One that is
-    // hidden comes before the same one found again, and so stays hidden.
+    // hidden or edited comes before the same one found again, and so stays that.
     let mut findings: Vec<_> = previous
         .iter()
         .filter(|finding| {
             (finding.found_at >= started_at && !scanned.contains(&finding.record_id))
                 || finding.outlives_rescan()
                 || finding.hidden
+                || finding.edit.is_some()
                 || (not_looked_for.iter()).any(|prefix| finding.rule_id.starts_with(prefix))
         })
         .cloned()
@@ -12085,6 +12134,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let tagged = record(1, Some("green"));
         let low = record(2, None);
@@ -20097,6 +20147,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         session.scanner.push(finding.clone()).await;
         let baseline: crate::scanner::ScannerConfigSnapshot = response_json(
@@ -27946,6 +27997,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let inactive_finding = ScannerFinding {
             id: Uuid::new_v4(),
@@ -27965,6 +28017,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         active.scanner.replace_all(vec![active_finding]).await;
         inactive
@@ -28343,6 +28396,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         session
             .scanner
@@ -28705,6 +28759,163 @@ mod tests {
         assert!(hidden().await.is_empty());
         rescan().await;
         assert!(listed().await.iter().any(|it| it == version));
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // Somebody's own words must outlive what finds the same again, and the
+    // rule's must stay to be read.
+    #[tokio::test]
+    async fn an_edited_finding_stays_edited_and_says_what_it_was() {
+        let (state, path) = test_state("findings-edited");
+        let session = state.session().await;
+        let id = session.id();
+        let page = || {
+            let mut headers = HeaderMap::new();
+            headers.insert("server", "nginx/1.25.3".parse().unwrap());
+            headers.insert("content-type", "text/html".parse().unwrap());
+            let none = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096);
+            let page = MessageRecord::from_headers_and_body(&headers, b"<html></html>", 4096);
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                "/".into(),
+                Some(200),
+                1,
+                none,
+                Some(page),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let call = |method: reqwest::Method, path: &str, body: serde_json::Value| {
+            let (state, path) = (state.clone(), path.to_string());
+            async move {
+                let (status, text) = api_route_json(state, method, &path, body).await;
+                let answer = serde_json::from_str(&text).unwrap_or(serde_json::json!(text));
+                (status.as_u16(), answer)
+            }
+        };
+        let get = |path: &str| call(reqwest::Method::GET, path, serde_json::json!({}));
+        let post = |path: &str, body| call(reqwest::Method::POST, path, body);
+        let edit = |finding: &str, mut change: serde_json::Value| {
+            (change["session_id"], change["id"]) = (serde_json::json!(id), finding.into());
+            post("/api/findings/edit", change)
+        };
+        let read = |finding: &str| {
+            let path = format!("/api/findings/{finding}");
+            async move { get(&path).await.1 }
+        };
+        let rescan = || post("/api/findings/rescan", serde_json::json!({}));
+
+        let shown = page();
+        session.store.insert(shown.clone()).await;
+        assert_eq!(rescan().await.0, 200);
+        let title = "Server version disclosure";
+        let all = session.scanner.list(None).await;
+        let of_rule = all.iter().find(|it| it.title == title).unwrap().clone();
+        let its = of_rule.id.to_string();
+        let was = read(&its).await;
+        assert!(was.get("note").is_none() && was.get("original").is_none());
+
+        // Of a rule: its severity and a note beside its text.
+        let change = serde_json::json!({ "severity": "critical", "note": " Leads to CVE-0000.\n" });
+        let (status, told) = edit(&its, change).await;
+        assert_eq!(status, 200, "{told}");
+        assert_eq!(told, read(&its).await);
+        assert_eq!(
+            (&told["title"], &told["detail"]),
+            (&was["title"], &was["detail"])
+        );
+        assert_eq!(told["note"], "Leads to CVE-0000.");
+        assert_eq!(told["severity"], "critical");
+        assert_eq!(
+            told["original"],
+            serde_json::json!({ "severity": was["severity"] })
+        );
+        let change = serde_json::json!({ "severity": "info", "title": "Mine" });
+        let (status, told) = edit(&its, change).await;
+        assert_eq!(status, 400, "{told}");
+
+        // Whatever counts, lists or marks goes by the new one.
+        let listed = |all: Vec<crate::scanner::FindingSummary>| {
+            all.into_iter().find(|it| it.id == of_rule.id).unwrap()
+        };
+        let is_critical = |it: crate::scanner::FindingSummary| {
+            assert_eq!((it.severity, &*it.title), (Severity::Critical, title));
+        };
+        is_critical(listed(session.scanner.list(None).await));
+        assert_eq!(get("/api/findings/count").await.1["severe"], 1);
+        assert_eq!(session.overview().await.findings.critical, 1);
+        let worst = session.scanner.worst_severity_by_record().await;
+        assert_eq!(worst[&shown.id], Severity::Critical);
+        let report = |finding: &str| {
+            let path = format!("/api/findings/report?ids={finding}");
+            async move { get(&path).await.1.as_str().unwrap().to_string() }
+        };
+        let told = report(&its).await;
+        assert!(told.contains("Severity: Critical"), "{told}");
+        for text in [was["detail"].as_str().unwrap(), "Leads to CVE-0000."] {
+            assert!(told.contains(text), "{told}");
+        }
+
+        // After a rescan, a start, and when another request shows the same.
+        assert_eq!(rescan().await.0, 200);
+        is_critical(listed(session.scanner.list(None).await));
+        let loaded = state.sessions.load_context(id).unwrap();
+        is_critical(listed(loaded.scanner.list(None).await));
+        session.store.delete_all().await.unwrap();
+        let newer = page();
+        session.store.insert(newer.clone()).await;
+        let mut again = session.scanner.get(of_rule.id).await.unwrap();
+        (again.id, again.record_id, again.edit) = (Uuid::new_v4(), newer.id, None);
+        let generation = session.scanner.clear_generation();
+        assert!(session.list_finding(again, generation).await.is_some());
+        is_critical(listed(session.scanner.list(None).await));
+
+        // Back as the rule has it, with nothing left of the edit.
+        let change = serde_json::json!({ "severity": was["severity"], "note": "" });
+        let (_, told) = edit(&its, change).await;
+        assert!(
+            told.get("note").is_none() && told.get("original").is_none(),
+            "{told}"
+        );
+        assert_eq!(session.scanner.get(of_rule.id).await.unwrap().edit, None);
+
+        // One that the person added: its title too, and its note is its detail.
+        let body = serde_json::json!({
+            "session_id": id, "record_id": newer.id, "title": "A guess", "severity": "low", "detail": "At first sight.",
+        });
+        let own = post("/api/findings", body.clone()).await.1["id"].clone();
+        let own = own.as_str().unwrap();
+        let change =
+            serde_json::json!({ "title": "Any order can be read", "note": "By its number." });
+        assert_eq!(edit(own, change).await.0, 200);
+        let told = read(own).await;
+        assert_eq!(told["title"], "Any order can be read");
+        assert_eq!(
+            (&told["detail"], &told["severity"]),
+            (&"By its number.".into(), &"low".into())
+        );
+        assert!(told.get("note").is_none());
+        let original = serde_json::json!({ "title": "A guess", "note": "At first sight." });
+        assert_eq!(told["original"], original);
+        let told = report(own).await;
+        assert!(told.starts_with("# Any order can be read\n"), "{told}");
+        assert!(
+            told.contains("By its number.") && !told.contains("At first sight."),
+            "{told}"
+        );
+        // An agent that writes the same one again gets no second one.
+        assert_eq!(post("/api/findings", body).await.0, 409);
+        assert_eq!(edit(own, serde_json::json!({ "title": " " })).await.0, 400);
+        let long = "x".repeat(crate::scanner::MAX_SCANNER_FIELD_BYTES + 1);
+        assert_eq!(edit(own, serde_json::json!({ "note": long })).await.0, 400);
+        let gone = Uuid::new_v4().to_string();
+        assert_eq!(edit(&gone, serde_json::json!({ "note": "x" })).await.0, 404);
 
         let _ = std::fs::remove_dir_all(path);
     }
@@ -29073,6 +29284,7 @@ mod tests {
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
+            edit: None,
         };
         let mut legacy_cache = stale.clone();
         legacy_cache.id = Uuid::new_v4();
@@ -29233,6 +29445,7 @@ mod tests {
                     hidden: false,
                     also_at: Vec::new(),
                     digest: String::new(),
+                    edit: None,
                 })
                 .await;
         }
@@ -29319,6 +29532,7 @@ mod tests {
                 hidden: false,
                 also_at: Vec::new(),
                 digest: String::new(),
+                edit: None,
             };
             session.scanner.push(finding).await;
         }
