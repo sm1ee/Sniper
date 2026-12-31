@@ -320,6 +320,16 @@ for (const [name, total, deep] of [["", 300, false], [", far down a long list", 
   });
 }
 
+test("the marked connection is kept by session too", async () => {
+  const f = fixture({ total: 3 });
+  await f.c.loadTransactions();
+  Object.assign(f.state, { selectedWebsocketId: "w2", websocketPaging: { limit: 1000 } });
+  f.c.keepPlace();
+  f.state.selectedWebsocketId = null;
+  await f.c.loadTransactionsWhereLeft();
+  assert.deepEqual({ ...f.state._websocketLeft }, { id: "w2", limit: 1000 });
+});
+
 test("a session that was left at the top of its list goes on with the newest", async () => {
   const f = fixture({ total: 300 });
   await f.c.loadTransactionsWhereLeft();

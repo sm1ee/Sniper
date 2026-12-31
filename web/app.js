@@ -6589,8 +6589,8 @@ function keepUnsavedEdits() {
   }
 }
 
-// The request and the finding that were read in each session, and which rows of
-// HTTP were in view, for when the session is back on screen.
+// The request, the finding and the connection that were read in each session, and
+// which rows of HTTP were in view, for when the session is back on screen.
 const sessionPlaces = new Map();
 
 function keepPlace() {
@@ -6602,12 +6602,14 @@ function keepPlace() {
     state._historyScrollAnchor = null;
   }
   if (selectedFindingId) place.finding = selectedFindingId;
+  if (state.selectedWebsocketId) place.websocket = { id: state.selectedWebsocketId, limit: state.websocketPaging.limit };
   sessionPlaces.set(currentSessionId(), place);
 }
 
 function loadTransactionsWhereLeft() {
-  const { request, anchor, held, finding } = sessionPlaces.get(currentSessionId()) || {};
+  const { request, anchor, held, finding, websocket } = sessionPlaces.get(currentSessionId()) || {};
   state._findingLeft = finding;
+  state._websocketLeft = websocket;
   if (!request) return loadTransactions(false);
   state.selectedId = request;
   state._historyScrollAnchor = anchor;
@@ -8556,6 +8558,11 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
   const queryState = createWebsocketQueryState();
   const querySignature = websocketQuerySignature(queryState);
   const append = Boolean(options.append);
+  const left = append ? null : state._websocketLeft;
+  if (left && !state.selectedWebsocketId) {
+    state.selectedWebsocketId = left.id;
+    preserveSelection = true;
+  }
   const previousQuerySignature = state.websocketPaging?.querySignature || "";
   const queryChanged = !append
     && Boolean(previousQuerySignature)
@@ -8565,7 +8572,7 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
     : 0;
   const requestedLimit = append
     ? WEBSOCKET_PAGE_SIZE
-    : normalizeWebsocketLoadLimit(options.limit ?? (queryChanged ? WEBSOCKET_PAGE_SIZE : state.websocketPaging?.limit));
+    : normalizeWebsocketLoadLimit(options.limit ?? left?.limit ?? (queryChanged ? WEBSOCKET_PAGE_SIZE : state.websocketPaging?.limit));
   const requestedAfterId = append && websocketCursorPagingEnabled(queryState)
     ? (options.afterId || websocketAppendAfterId())
     : null;
@@ -8675,6 +8682,11 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
     state.websocketListError = "";
     state.websocketHistoryDirty = false;
     await syncVisibleWebsocketSelection(preserveSelection);
+    // Out of view the list has no height to scroll in.
+    if (left && left === state._websocketLeft && isWebsocketHistoryVisible()) {
+      state._websocketLeft = null;
+      scrollSelectedWebsocketRowIntoView();
+    }
   } catch (error) {
     if (
       generation === _websocketLoadGeneration

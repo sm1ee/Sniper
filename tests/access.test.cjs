@@ -390,6 +390,31 @@ test("Left and Right go to the answers of the marked row, with the marked cell i
   for (const key of ["ArrowRight", "ArrowDown"]) assert.deepEqual(await press(key, { target: field }), ["r102", false]);
 });
 
+test("a session that is back on screen shows the check and the answer that were read there", async () => {
+  const f = fixture({ checks: [{ ...summary(), rows: ROWS }, { ...summary({ id: "c2" }), rows: ROWS }] });
+  await f.controller.openCheck("c1");
+  f.get("accessViews").children[1].send("click");
+  f.get("accessRows").children[1].children[4].send("click");
+  const place = () => [f.get("accessChecks").children.find((option) => option.selected).value, f.table().length, f.controller.marked(), f.get("accessDetail").hidden];
+  assert.deepEqual(place(), ["c1", 2, "r204", false]);
+  const show = async (session) => {
+    f.app.session = session;
+    f.controller.syncSession();
+    await settle();
+  };
+  await show("s2");
+  assert.deepEqual([f.controller.marked(), f.get("accessDetail").hidden], [undefined, true]);
+  await show("s1");
+  assert.deepEqual(place(), ["c1", 2, "r204", false]);
+  assert.equal(Node.inView.dataset.column, "signed_out");
+  // One that starts meanwhile is asked for by its name.
+  await show("s2");
+  f.app.session = "s1";
+  await f.controller.openCheck("c2");
+  assert.equal(f.get("accessChecks").children.find((option) => option.selected).value, "c2");
+  assert.equal(f.controller.marked(), undefined);
+});
+
 test("with nobody signed in asked, all is shown from the start", async () => {
   const rows = [row(4, "/news", { signed_out: answer("same", 300) })];
   const f = fixture({ checks: [{ ...summary({ accounts: [], stand_out: 0, ended: [] }), rows }] });
@@ -533,11 +558,10 @@ test("the page has what the script draws in", () => {
   assert.match(read("../src/bin/sniper-cli/actions.rs"), /\("access", "Access"\)/);
   const css = read("../web/styles.css");
   // Narrow, four columns fit the 520 px that two open panels leave of a window
-  // of 1100: "Signed out", the last one, was out of sight.
-  for (const [rest, width] of [[232, 116], [192, 82]]) {
-    assert.ok(css.includes(`.scan-shell .access-table { min-width: calc(${rest}px + var(--columns, 3) * ${width}px); }`), `${width}`);
-    assert.ok(css.includes(`.access-table th:nth-child(n + 3) { width: ${width}px; }`), `${width}`);
-  }
+  // of 1100, and six the 768 px of one of 1000 with the session list: "Signed out",
+  // the last one, was out of sight.
+  assert.ok(css.includes(".scan-shell .access-table { min-width: calc(192px + var(--columns, 3) * 82px); }"));
+  assert.ok(css.includes(".access-table th:nth-child(n + 3) { width: clamp(82px, calc((100cqi - 232px) / var(--columns, 3)), 116px); }"));
   // What was captured is written as text.
   assert.doesNotMatch(script, /innerHTML|insertAdjacentHTML/);
 });

@@ -112,6 +112,8 @@
     let asked = null;
     // Who was asked last, by session: mostly the next request is for the same.
     const ticked = new Map();
+    // The check that was read last and the cell marked in it, by session.
+    const places = new Map();
 
     async function call(path, body) {
       const response = await app.request(path, body && {
@@ -409,7 +411,8 @@
         const now = JSON.stringify(list);
         const same = now === seen && !open?.running && (!asked || asked === open?.id);
         const begun = !asked && list[0]?.running && checks && !checks.some((check) => check.id === list[0].id);
-        const id = begun ? list[0].id : asked || open?.id;
+        const place = !open && places.get(its);
+        const id = begun ? list[0].id : asked || open?.id || place?.id;
         const wanted = !same && (list.find((check) => check.id === id) || list[0]);
         const next = wanted && await call(`/api/access/checks/${wanted.id}?${query}`);
         if (mine !== loads || its !== session) return;
@@ -419,10 +422,12 @@
           // endpoint has nothing to stand out from: its answers are what was asked.
           all = next ? next.endpoints === 1 || (!next.accounts.length && !next.through_cache) : null;
           sort = { key: "", direction: "asc" };
+          if (place && next?.id === place.id) ({ all, sort, selected } = place);
         }
         if (!same) {
           [checks, seen, open] = [list, now, next || null];
           draw();
+          if (place && selected) select(selected.request, selected.column);
           compare();
         }
       } catch (error) {
@@ -501,6 +506,7 @@
 
     function syncSession() {
       if (session === app.sessionId()) return;
+      if (open) places.set(session, { id: open.id, all, sort, selected });
       session = app.sessionId();
       if (asked) close();
       ++loads;
