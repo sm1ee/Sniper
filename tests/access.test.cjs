@@ -46,7 +46,7 @@ class Node {
     return event;
   }
   focus() { Node.focused = this; }
-  scrollIntoView() {}
+  scrollIntoView() { Node.inView = this; }
   get parentElement() { return this.parent; }
   get style() { return { setProperty: (name, value) => { this.attributes[name] = value; } }; }
 }
@@ -69,6 +69,10 @@ const ROWS = [
 const controllers = [];
 test.afterEach(() => controllers.splice(0).forEach((controller) => controller.setVisible(false)));
 
+// The keys as the app reads them.
+class HTMLElement {}
+const { tableArrowStep } = loadFunctions(["tableArrowStep", "isEditableTarget"], { HTMLElement, getActiveModalAction: () => null });
+
 function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   const nodes = new Map(), sent = [], drawn = [], menus = [], jumps = [], painted = [], toasts = [];
   const get = (id) => nodes.get(id) || nodes.set(id, Object.assign(new Node(), { id })).get(id);
@@ -87,9 +91,9 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   get("accessTable").append(get("accessHead"));
   get("accessDetail").append(close);
   const app = {
-    document, session: "s1", step: 0,
+    document, session: "s1",
     sessionId: () => app.session,
-    arrowStep: () => app.step,
+    arrowStep: tableArrowStep,
     formatTime: (time) => time,
     countLabel: ({ real }) => `${real} changes`,
     async request(url, options) {
@@ -335,8 +339,7 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   assert.equal(f.get("accessOtherTitle").textContent, "Signed out · #202 · 401");
   assert.equal(f.get("accessDetailCount").textContent, "1 changes");
   // The arrow keys go on in the same column.
-  f.app.step = 1;
-  f.document.send("keydown");
+  f.document.send("keydown", { key: "ArrowDown" });
   await settle();
   assert.deepEqual(f.painted.at(-1), ["r103", "r204"]);
   // The menu is that of the answer under the pointer, which HTTP may not list.
@@ -355,6 +358,36 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   f.app.session = "s2";
   f.controller.syncSession();
   assert.equal(f.get("accessDetail").hidden, true);
+});
+
+test("Left and Right go to the answers of the marked row, with the marked cell in view", async () => {
+  const rows = [
+    row(1, "/a", { accounts: { bob: answer("same", 11), dan: answer("different", 13) }, signed_out: answer("refused", 14, 401) }),
+    row(2, "/b", { accounts: { bob: answer("same", 21), eve: answer("same", 22), dan: answer("same", 23) }, signed_out: answer("refused", 24, 401) }),
+  ];
+  const f = fixture({ checks: [{ ...summary({ accounts: ["bob", "eve", "dan"], stand_out: 0 }), rows }] });
+  f.controller.setVisible(true);
+  await settle();
+  f.get("accessViews").children[1].send("click");
+  const press = async (key, more) => {
+    const event = f.document.send("keydown", { key, ...more });
+    await settle();
+    return [f.drawn.at(-1)?.[1], event.prevented === true];
+  };
+  assert.deepEqual(await press("ArrowRight"), [undefined, false], "no row is marked, so the list scrolls");
+  assert.deepEqual(await press("ArrowDown"), ["r11", true]);
+  // Eve was not asked for this one.
+  assert.deepEqual(await press("ArrowRight"), ["r13", true]);
+  assert.equal(f.get("accessOtherTitle").textContent, "dan · #13 · 200");
+  assert.deepEqual([Node.inView.dataset.column, Node.inView.classes.has("access-open")], ["as:dan", true]);
+  assert.deepEqual(await press("ArrowDown"), ["r23", true]);
+  assert.equal(Node.inView.dataset.column, "as:dan");
+  assert.deepEqual(await press("ArrowLeft"), ["r22", true]);
+  assert.deepEqual(await press("ArrowLeft"), ["r21", true]);
+  assert.deepEqual(await press("ArrowLeft"), ["r102", true], "the owner's");
+  assert.deepEqual(await press("ArrowLeft"), ["r102", false]);
+  const field = Object.assign(new HTMLElement(), { tagName: "SELECT" });
+  for (const key of ["ArrowRight", "ArrowDown"]) assert.deepEqual(await press(key, { target: field }), ["r102", false]);
 });
 
 test("with nobody signed in asked, all is shown from the start", async () => {

@@ -841,7 +841,8 @@ out:
 | **Unclear** | Anything else: no answer, one cut off, or one with nothing in it |
 
 What differs between the owner's own two answers does not count. Press a cell to see both
-responses with the changes marked.
+responses with the changes marked: `←` and `→` go on to the next account, `↑` and `↓` to
+the next row.
 
 A row stands out when an account gets **Same**, unless somebody signed out is given the
 data too. It is a lead: the data may be meant for every user. Where signed out gets

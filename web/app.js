@@ -33769,13 +33769,14 @@ function applyServiceMapDetailWidth() {
 }
 
 // ↑/↓ for a list table's selection, read as Findings reads them: free unless
-// a modal is open, a field or editor has focus, or a modifier is held.
-function tableArrowStep(event) {
-  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return 0;
+// a modal is open, a field or editor has focus, or a modifier is held. Another
+// two keys are read in the same way.
+function tableArrowStep(event, [back, on] = ["ArrowUp", "ArrowDown"]) {
+  if (event.key !== back && event.key !== on) return 0;
   if (event.defaultPrevented || getActiveModalAction()) return 0;
   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return 0;
   if (keepsArrows(event)) return 0;
-  return event.key === "ArrowDown" ? 1 : -1;
+  return event.key === on ? 1 : -1;
 }
 
 function startDragResize(handle, { axisClass = null, cursor = null, onMove, onFinish } = {}) {

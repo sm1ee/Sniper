@@ -378,7 +378,8 @@
       const has = column && answerAt(row, column)?.request;
       selected = { request, column: has ? column : columnOf(row, columns) };
       drawRows();
-      els.Rows.querySelector(".recon-selected")?.scrollIntoView({ block: "nearest" });
+      // By the row, which is wider than the list, it would go back to its left edge.
+      els.Rows.querySelector(".access-open")?.scrollIntoView({ block: "nearest", inline: "nearest" });
       compare();
     }
 
@@ -482,9 +483,16 @@
     els.Detail.querySelector("[data-detail-close]").addEventListener("click", closeDetail);
     document.addEventListener("keydown", (event) => {
       if (!visible) return;
-      const step = app.arrowStep(event);
-      if (!step) return;
+      const step = app.arrowStep(event), aside = app.arrowStep(event, ["ArrowLeft", "ArrowRight"]);
+      if (!step && !aside) return;
       const rows = rowsShown(), now = rows.findIndex((row) => row.request === selected?.request);
+      if (aside) {
+        const answered = now < 0 ? [] : columns.filter((column) => answerAt(rows[now], column)?.request);
+        const column = answered[answered.indexOf(selected?.column) + aside];
+        if (!column) return;
+        event.preventDefault();
+        return void select(selected.request, column);
+      }
       const next = rows[now < 0 ? (step > 0 ? 0 : rows.length - 1) : now + step];
       if (!next) return;
       event.preventDefault();
