@@ -762,6 +762,7 @@ async fn a_fault_that_is_found_again_is_still_there() {
         sign_in: None,
         attack_id: id,
         control_id: None,
+        before: Vec::new(),
     };
     let scanner = &app.session.scanner;
     assert!(scanner.set_checked(&found, gone.clone()).await);

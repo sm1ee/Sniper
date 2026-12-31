@@ -5750,9 +5750,19 @@ async fn add_finding(
         return (StatusCode::NOT_FOUND, "History does not have that request.").into_response();
     };
     let (control_id, shows) = (payload.control_id, payload.shows);
-    let check = crate::recheck::FindingCheck::new(&state, &session, &record, control_id, shows);
-    let check = match check.await {
-        Ok(check) => check,
+    // With a control it is about that one request.
+    let steps = match control_id {
+        None => crate::recheck::FindingSteps::of(&state, &session, &record, shows.as_ref()).await,
+        Some(_) => Ok(None),
+    };
+    let found_by = match steps {
+        Ok(None) => crate::recheck::FindingCheck::new(&state, &session, &record, control_id, shows)
+            .await
+            .map(|check| (check, None)),
+        steps => steps.map(|steps| (None, steps)),
+    };
+    let (check, steps) = match found_by {
+        Ok(found_by) => found_by,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
     let finding = crate::scanner::ScannerFinding {
@@ -5770,6 +5780,7 @@ async fn add_finding(
         path: record.path,
         location: None,
         check,
+        steps,
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
@@ -12135,6 +12146,7 @@ mod tests {
             path: "/".into(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
@@ -20148,6 +20160,7 @@ mod tests {
             path: "/".into(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
@@ -27998,6 +28011,7 @@ mod tests {
             path: "/".to_string(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
@@ -28018,6 +28032,7 @@ mod tests {
             path: "/finding".to_string(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
@@ -28397,6 +28412,7 @@ mod tests {
             path: "/".into(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
@@ -29293,6 +29309,7 @@ mod tests {
             path: "/".to_string(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),
@@ -29454,6 +29471,7 @@ mod tests {
                     path: "/echo?q=1".into(),
                     location: None,
                     check: None,
+                    steps: None,
                     hidden: false,
                     also_at: Vec::new(),
                     digest: String::new(),
@@ -29541,6 +29559,7 @@ mod tests {
                 path: "/".to_string(),
                 location: None,
                 check: None,
+                steps: None,
                 hidden: false,
                 also_at: Vec::new(),
                 digest: String::new(),

@@ -269,7 +269,8 @@ fn tool_list() -> Vec<Value> {
             false,
             "Writes a finding to Findings. Only for what a response has shown. With `control` and `shows` \
              Sniper then sends both requests again and says whether the finding holds, so give them \
-             where you can.",
+             where you can. Where the request is a step of a sequence behind another one, give `shows` \
+             alone: Sniper runs the sequence again, up to that step.",
             json!({
                 "request": number("The captured request that shows it."),
                 "title": text("The problem in one line."),
@@ -1664,8 +1665,18 @@ impl Tools {
             ),
         };
         let mut check = String::new();
-        if let Some(it) = &finding.check {
-            check = match &it.last {
+        let steps = finding.steps.as_ref();
+        if let Some(it) = steps {
+            check = format!(
+                "\nIt needs {} requests of the sequence “{}”, one after the other.",
+                it.before.len() + 1,
+                it.sequence
+            );
+        }
+        let last = finding.check.as_ref().map(|it| &it.last);
+        let last = last.or(steps.filter(|it| !it.shows.is_empty()).map(|it| &it.last));
+        if let Some(last) = last {
+            check += &match last {
                 Some(last) => format!("\n{}.", last.says),
                 None => "\nNot checked.".to_string(),
             };
@@ -1711,6 +1722,7 @@ impl Tools {
         if json!(add.shows).to_string().contains(HIDDEN) {
             bail!("Leave out of `shows` what is hidden from you.");
         }
+        let shows = add.shows.is_some();
         let finding = json!({
             "session_id": self.session,
             "record_id": record.id,
@@ -1730,7 +1742,7 @@ impl Tools {
         )
         .await;
         let mut told = "It is in Findings now.".to_string();
-        if control.is_some() {
+        if shows {
             let id = added["id"].as_str().unwrap_or_default();
             let path = format!("/api/findings/{id}/retest");
             let path = session_query_path(&path, Some(self.session));

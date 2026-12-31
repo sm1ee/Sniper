@@ -1531,6 +1531,7 @@ pub(super) fn finding(
         path: row.path.clone(),
         location: None,
         check: None,
+        steps: None,
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),

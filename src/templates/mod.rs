@@ -193,6 +193,7 @@ fn finding(
         path: record.path.clone(),
         location: None,
         check: None,
+        steps: None,
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),

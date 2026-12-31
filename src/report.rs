@@ -756,6 +756,7 @@ mod tests {
             path: record.path.clone(),
             location: None,
             check: None,
+            steps: None,
             also_at: Vec::new(),
             digest: String::new(),
             edit: None,
@@ -836,6 +837,7 @@ Check the owner."
                     sign_in: None,
                     attack_id: Uuid::new_v4(),
                     control_id: None,
+                    before: Vec::new(),
                 }),
             });
         })

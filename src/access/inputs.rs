@@ -2373,6 +2373,7 @@ impl Run {
             path: without(&self.plan.request.request.path, &self.plan.secrets),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),

@@ -102,6 +102,7 @@ pub fn for_record(index: &VulnIndex, record: &TransactionRecord) -> Vec<ScannerF
                 path: path.clone(),
                 location: None,
                 check: None,
+                steps: None,
                 hidden: false,
                 also_at: Vec::new(),
                 digest: String::new(),
