@@ -557,6 +557,32 @@ rule knows it. Read the rest before you send it to somebody.
 **Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
 your own.
 
+### A finding that needs several requests
+
+Some bugs need requests before the one that shows them: put a thing in the cart, then
+change its price. Send them as a sequence, then right-click the step in **Results**, or a
+marked text of its response in HTTP, and choose **Add finding…**. The finding has all the
+requests up to that step. **Shown by** takes a text of the response, and starts with what
+you marked.
+
+With that text the finding has **Retest**. It runs the sequence as it is saved now, up to
+that step, and sends each request once. Where one of them can change something, such as a
+POST, it lists them and asks first.
+
+| It says | It means |
+| --- | --- |
+| Still there | The response of the step has the text |
+| Not shown now (403) | It does not. Nothing was compared with it, so look at the response before you call it repaired |
+| Signed out | The server answered as for nobody |
+
+The last result stays, and **Retest** says why, where a request before that step fails or
+gets another status than when you added the finding, or where the server is down or busy.
+Nothing goes out where the sequence or the step is deleted, or the step has another method
+or host by now. Press the line to open the sequence.
+
+**Copy report** has the requests as numbered steps, each with its status and the names of
+the values that a later one takes from its answer.
+
 ## Trusting the CA, and what that means
 
 Sniper reads HTTPS by terminating TLS. It creates one root CA on first run,
