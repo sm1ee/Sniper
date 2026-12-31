@@ -417,38 +417,73 @@ async fn what_a_doctype_is_tried_with_is_said_and_counted_first() {
     assert_eq!((answer.get("tries"), answer.get("addresses")), (None, None));
 }
 
+/// A request with this body, and what goes out with this DTD and its entity `x` in the place
+/// of one value.
+fn with_a_dtd(body: &str, dtd: &str, at: usize) -> EditableRequest {
+    let request = EditableRequest {
+        scheme: "http".into(),
+        host: "example.com".into(),
+        method: "POST".into(),
+        path: "/".into(),
+        headers: vec![crate::model::HeaderRecord {
+            name: "content-type".into(),
+            value: "text/xml".into(),
+        }],
+        body: body.into(),
+        body_encoding: BodyEncoding::Utf8,
+        preview_truncated: false,
+    };
+    let values = inputs(&request, false, &HashSet::new());
+    let entities = Entities {
+        dtd: values.dtd.unwrap(),
+        places: Vec::new(),
+    };
+    let request = AtOnceRequest {
+        request,
+        target: None,
+        source_transaction_id: None,
+        http_version: None,
+        unspaced: Vec::new(),
+    };
+    let place = Some((&values.inputs[at], "x"));
+    entities.put(&request, dtd, place).request
+}
+
+// The request of a finding is what its report shows, and it goes to other people.
+#[test]
+fn a_report_hides_a_password_behind_a_doctype_too() {
+    for (body, secret) in [
+        (
+            "<LoginRequest><Email>bob@example.com</Email><Word>sunshine</Word></LoginRequest>",
+            "sunshine",
+        ),
+        (
+            "<call><q>shoe</q><param name=\"pin\">4711</param></call>",
+            "4711",
+        ),
+        (
+            "<m><q>shoe</q><member><name>password</name><value>good1</value></member></m>",
+            "good1",
+        ),
+    ] {
+        for dtd in [
+            external("x", "file:///etc/passwd"),
+            "<!-- <!ENTITY x SYSTEM \"http://a.example.com/]>\"> -->".to_string(),
+            external("% x", "http://a.example.com/") + " %x;",
+        ] {
+            let asks = with_a_dtd(body, &dtd, 0);
+            let values = inputs(&asks, false, &HashSet::new());
+            let secrets: Vec<_> = values.secrets.iter().map(|it| &*it.value).collect();
+            assert!(secrets.contains(&secret), "{} {secrets:?}", asks.body);
+            // Nothing is tried behind a DTD that somebody wrote.
+            assert!(values.inputs.is_empty() && values.dtd.is_none());
+        }
+    }
+}
+
 #[test]
 fn an_entity_stands_in_the_place_of_one_value() {
-    let of = |body: &str, at: usize| {
-        let request = EditableRequest {
-            scheme: "http".into(),
-            host: "example.com".into(),
-            method: "POST".into(),
-            path: "/".into(),
-            headers: vec![crate::model::HeaderRecord {
-                name: "content-type".into(),
-                value: "text/xml".into(),
-            }],
-            body: body.into(),
-            body_encoding: BodyEncoding::Utf8,
-            preview_truncated: false,
-        };
-        let values = inputs(&request, false, &HashSet::new());
-        let input = values.inputs[at].clone();
-        let entities = Entities {
-            dtd: values.dtd.unwrap(),
-            places: Vec::new(),
-        };
-        let request = AtOnceRequest {
-            request,
-            target: None,
-            source_transaction_id: None,
-            http_version: None,
-            unspaced: Vec::new(),
-        };
-        let asks = entities.put(&request, &external("x", "file:///a"), Some((&input, "x")));
-        asks.request.body
-    };
+    let of = |body: &str, at| with_a_dtd(body, &external("x", "file:///a"), at).body;
     const DTD: &str = "[<!ENTITY x SYSTEM \"file:///a\">]>";
     assert_eq!(
         of("<?xml version=\"1.0\"?>\n<n:a xmlns:n=\"u\"><b> 1 </b><c>2</c></n:a>", 0),

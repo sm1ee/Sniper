@@ -54,7 +54,9 @@ pub(super) struct Xml {
     pub shown: HashMap<usize, String>,
     /// The name of its element, and in SOAP of the one in the body: `LoginRequest`.
     pub asks_for: String,
-    pub dtd: Dtd,
+    /// None where it says something of its own. Then nobody knows what an entity is, and
+    /// its values are read for what a report has to hide alone.
+    pub dtd: Option<Dtd>,
 }
 
 /// Where a document has its DTD, or would have it.
@@ -64,6 +66,8 @@ pub(super) struct Dtd {
     name: String,
     /// The end of the DOCTYPE that is there.
     end: Option<usize>,
+    /// Whether it declares something in the document itself.
+    is_own: bool,
 }
 
 impl Dtd {
@@ -134,7 +138,7 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     // An entity of a DTD can be anything.
     let is_read = |it: &Found| {
         let text = &body[it.at.clone()];
-        it.place == Place::Cdata || !REFERENCE.replace_all(text, "").contains('&')
+        dtd.is_own || it.place == Place::Cdata || !REFERENCE.replace_all(text, "").contains('&')
     };
     if !all.iter().all(is_read) {
         return Err(NOT_WELL_FORMED);
@@ -173,7 +177,7 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         found: Vec::new(),
         shown: HashMap::new(),
         asks_for: asks_for.map_or("", |it| it.name).to_string(),
-        dtd,
+        dtd: Some(dtd).filter(|it| !it.is_own),
     };
     for it in &all {
         let mut chain: Vec<usize> =
@@ -255,7 +259,8 @@ fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>, Dtd), &'stati
     static PIECE: LazyLock<Regex> = LazyLock::new(|| {
         let text = r#"(?sx)
             <!--.*?--> | <\?.*?\?>
-            | (?P<doctype> <!DOCTYPE (?:[^"'\[\]<>]|"[^"]*"|'[^']*')* > )
+            | (?P<doctype> <!DOCTYPE (?:[^"'\[\]<>]|"[^"]*"|'[^']*')*
+                (?P<own> \[ (?: <!--.*?--> | "[^"]*" | '[^']*' | [^"'\]] )* \] \s* )? > )
             | <!\[CDATA\[ (?P<cdata>.*?) \]\]>
             | </ (?P<close>[^\s<>/"'=]+) \s* >
             | < (?P<open>[^\s<>/"'=!?&][^\s<>/"'=]*)
@@ -272,6 +277,7 @@ fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>, Dtd), &'stati
         root: 0,
         name: String::new(),
         end: None,
+        is_own: false,
     };
     let mut open: Vec<(usize, &str)> = Vec::new();
     let (mut end, mut opened_at) = (0, 0);
@@ -344,11 +350,11 @@ fn pieces(body: &str) -> Result<(Vec<Element<'_>>, Vec<Found<'_>>, Dtd), &'stati
             if dtd.end.replace(whole.end).is_some() || !elements.is_empty() {
                 return Err(NOT_WELL_FORMED);
             }
+            dtd.is_own = at("own").is_some();
         }
     }
     match end == body.len() && open.is_empty() && !elements.is_empty() {
         true => Ok((elements, all, dtd)),
-        false if body[end..].starts_with("<!DOCTYPE") => Err("it has a DTD of its own"),
         false => Err(NOT_WELL_FORMED),
     }
 }

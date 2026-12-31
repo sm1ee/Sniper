@@ -321,7 +321,10 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     });
     if let Some(xml) = xml {
         found.extend(xml.found);
-        (paths, asks_for, dtd) = (xml.shown, xml.asks_for, Some(xml.dtd));
+        (paths, asks_for, dtd) = (xml.shown, xml.asks_for, xml.dtd);
+        no_xml = dtd
+            .is_none()
+            .then(|| "the XML body (it has a DTD of its own)".to_string());
     } else if !is_text {
     } else if request.has_form_body() {
         pairs(body, 0, Part::Form, &mut found);
@@ -372,6 +375,12 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     let signs_in = (signs_in_on(path) || signs_in_on(&asks_for) || found.iter().any(says_so))
         && (writes || found.iter().any(is_left_out));
     let secrets = accounts.secrets(&request.headers, &found, signs_in);
+    if no_xml.is_some() {
+        let in_xml = found
+            .iter_mut()
+            .filter(|it| matches!(it.part, Part::Xml(_)));
+        in_xml.for_each(|it| it.part = Part::Raw);
+    }
     found.retain(|it| {
         // The text of an operation is no value of it.
         let name = it.name.to_ascii_lowercase();
