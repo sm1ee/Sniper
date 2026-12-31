@@ -104,7 +104,8 @@ works.
 - `src/access/other_site.rs`, `web/other-site.js`: Try as another site. A signed-in
   request goes out as the page of another site would send it. The origin that the answer
   allows, the `Set-Cookie` of the cookie and the answer signed out tell together
-  whether such a page gets the data.
+  whether such a page gets the data. Before a write `src/access/other_site/writes.rs`
+  asks by OPTIONS, and sends it once at most.
 - `src/access/token.rs`, `web/check-token.js`: Check token. A GET that a JWT signs in
   goes out with tokens that nobody signed. One that is taken counts only where the
   answer is not given without the token, and a broken one or none is refused.

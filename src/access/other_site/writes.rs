@@ -1,0 +1,370 @@
+//! The same for a write: can a page of another site have the person's browser send
+//! it and read what comes back? A browser asks the server by OPTIONS before most of
+//! them, and that changes nothing, so each origin is asked for in this way. The write
+//! itself goes out once at most, from the worst origin that was let through. Nobody
+//! sends it signed out beside that, as it would change data once more.
+
+use super::*;
+use crate::access::{change, is_conditional, verdict::graphql_error};
+
+/// What a write needs beside what each request has.
+pub(crate) struct Write {
+    /// What the person got for it.
+    was: Row,
+    /// The headers that a browser asks the server for, or None where it sends such a
+    /// write without asking.
+    asks_for: Option<Vec<String>>,
+    /// Those of the app that go along: such a page can say them too.
+    own: Vec<HeaderRecord>,
+    without: Vec<String>,
+    /// The names of what such a page has to know.
+    needs: Vec<String>,
+    /// Whether only the server is asked, as the person said.
+    ask_only: bool,
+}
+
+pub(super) fn is_write(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
+impl Write {
+    /// The error says why nothing goes out.
+    pub(super) fn of(
+        was: TransactionRecord,
+        request: &mut EditableRequest,
+        ask_only: bool,
+    ) -> Result<Self, String> {
+        // `If-None-Match: *` keeps a PUT from taking the place of what is there.
+        let conditions = was.request.headers.iter().filter(|it| is_conditional(it));
+        request.headers.extend(conditions.cloned());
+        let kind = request.content_type().unwrap_or_default();
+        let media = kind.split(';').next().unwrap_or_default().trim();
+        let is_simple = request.method == "POST"
+            && [
+                "",
+                "text/plain",
+                "multipart/form-data",
+                "application/x-www-form-urlencoded",
+            ]
+            .contains(&&*media.to_ascii_lowercase());
+
+        let (mut own, mut without) = (Vec::new(), Vec::new());
+        for header in &request.headers {
+            let name = header.name.trim().to_ascii_lowercase();
+            let is_browsers = OF_A_BROWSER.contains(&&*name)
+                || OF_ITS_KIND.contains(&&*name)
+                || name.starts_with("sec-")
+                || name == "transfer-encoding";
+            if is_browsers {
+                continue;
+            }
+            // Without a header of its own a browser asks for nothing.
+            match is_simple || is_secret(&name, &header.value) || signs_in(&name, &header.value) {
+                true => without.push(header.name.trim().to_string()),
+                false => own.push(header.clone()),
+            }
+        }
+        let guards = change::guards(&without);
+        if !guards.is_empty() {
+            return Err(format!(
+                "Another site cannot send {}. The server can do more without that, so nothing goes out.",
+                guards.join(", ")
+            ));
+        }
+        let names = own.iter().map(|it| it.name.trim().to_ascii_lowercase());
+        let mut names: Vec<_> = names
+            .chain((!media.is_empty()).then(|| "content-type".to_string()))
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(Self {
+            needs: change::needs(request),
+            was: Arc::new(was),
+            asks_for: (!is_simple).then_some(names),
+            own,
+            without,
+            ask_only,
+        })
+    }
+
+    pub(super) fn sends(&self) -> usize {
+        usize::from(!self.ask_only)
+    }
+
+    /// What the question and the write both have of a browser.
+    fn begun(
+        &self,
+        write: &EditableRequest,
+        origin: &Origin,
+        has: impl Fn(&str) -> bool,
+    ) -> EditableRequest {
+        // The query goes as it is: without the note that it names, a delete can be one
+        // of all.
+        let mut asks = write.clone();
+        asks.path
+            .truncate(asks.path.find('?').unwrap_or(asks.path.len()));
+        let (mut request, _) = sent_from(&asks, How::Reads, origin, has);
+        request.path.clone_from(&write.path);
+        request
+    }
+
+    /// How a browser asks whether it may send it.
+    fn question(&self, write: &EditableRequest, origin: &Origin) -> EditableRequest {
+        let mut request = self.begun(write, origin, |_| false);
+        request.method = "OPTIONS".to_string();
+        request.body.clear();
+        request.body_encoding = BodyEncoding::Utf8;
+        let names = self.asks_for.iter().filter(|it| !it.is_empty());
+        let names = names.map(|it| ("Access-Control-Request-Headers", it.join(",")));
+        let method = [("Access-Control-Request-Method", write.method.clone())];
+        for (name, value) in method.into_iter().chain(names) {
+            let name = name.to_string();
+            request.headers.push(HeaderRecord { name, value });
+        }
+        request
+    }
+
+    /// The write itself.
+    fn from(
+        &self,
+        write: &EditableRequest,
+        origin: &Origin,
+        has: impl Fn(&str) -> bool,
+    ) -> EditableRequest {
+        let mut request = self.begun(write, origin, has);
+        request.headers.extend(self.own.iter().cloned());
+        let is_kept = |it: &&HeaderRecord| {
+            ["content-type", "content-length"].contains(&&*it.name.trim().to_ascii_lowercase())
+        };
+        let kept = write.headers.iter().filter(is_kept);
+        request.headers.extend(kept.cloned());
+        request.normalize_content_length();
+        request
+    }
+
+    /// What of the write a server does not let through that allows the origin, and
+    /// whether such a page can send it without that.
+    fn lacks(&self, answer: &TransactionRecord, method: &str) -> Option<(String, bool)> {
+        let names = self.asks_for.as_ref()?;
+        if !matches!(answer.status, Some(200..=299)) {
+            return Some((format!("answers {}", status(answer)), false));
+        }
+        // With credentials `*` is a name as any other.
+        let has = |header: &str, value: &str| {
+            let headers = answer.response.iter().flat_map(|it| &it.headers);
+            let mut its = headers.filter(|it| it.name.eq_ignore_ascii_case(header));
+            its.any(|it| it.value.split(',').any(|it| it.trim() == value))
+        };
+        if method != "POST" && !has("access-control-allow-methods", method) {
+            return Some((format!("does not allow {method}"), false));
+        }
+        let allowed = |name: &&String| {
+            let headers = answer.response.iter().flat_map(|it| &it.headers);
+            let mut its =
+                headers.filter(|it| it.name.eq_ignore_ascii_case("access-control-allow-headers"));
+            its.any(|it| {
+                let mut all = it.value.split(',');
+                all.any(|it| it.trim().eq_ignore_ascii_case(name))
+            })
+        };
+        let missing = names.iter().find(|name| !allowed(name))?;
+        let can_go = missing != "content-type";
+        Some((format!("does not allow the header {missing}"), can_go))
+    }
+}
+
+/// Whether an answer says what the person's own said, as far as one alone can tell: the
+/// same names with values of the same kind. What was yes, nothing, or a word without a
+/// digit in it is that still, or it can be a refusal.
+fn is_like(was: &Value, now: &Value) -> bool {
+    match (was, now) {
+        (Value::Object(was), Value::Object(now)) => {
+            let is_there = |(name, was)| now.get(name).is_some_and(|now| is_like(was, now));
+            was.len() == now.len() && was.iter().all(is_there)
+        }
+        (Value::Array(_), Value::Array(_)) => true,
+        (Value::Number(was), Value::Number(now)) => {
+            (was.as_f64() == Some(0.0)) == (now.as_f64() == Some(0.0))
+        }
+        (Value::String(was), Value::String(now)) => {
+            let has_digit = |it: &str| it.bytes().any(|it| it.is_ascii_digit());
+            was == now || has_digit(was) && has_digit(now)
+        }
+        _ => was == now,
+    }
+}
+
+/// Whether there is no more in it than that it was done.
+fn says_little(answer: &Value) -> bool {
+    match answer {
+        Value::Object(fields) => fields.values().all(says_little),
+        Value::Array(items) => items.iter().all(says_little),
+        Value::Bool(_) | Value::Null => true,
+        _ => false,
+    }
+}
+
+impl Run {
+    pub(super) async fn look_at_write(&mut self, write: &Write) -> Result<Said, Ended> {
+        let asks = self.plan.request.request.clone();
+        let (method, count) = (&asks.method, self.plan.origins.len());
+        let origins = self.plan.origins.clone();
+        let (mut best, mut near) = (None, None);
+        for origin in &origins {
+            let row = self.send(write.question(&asks, origin)).await?;
+            if !allows(&row, &origin.value) {
+                continue;
+            }
+            match write.lacks(&row, method) {
+                None => {
+                    best = Some((origin, row));
+                    break;
+                }
+                Some(lacks) => _ = near.get_or_insert((origin, row, lacks)),
+            }
+        }
+        let none = format!("OPTIONS allows none of {count} origins of another site");
+        let is_asked = write.asks_for.is_some();
+        if let (None, true) = (&best, is_asked) {
+            let Some((origin, row, (lacks, can_go))) = near else {
+                let says = format!("{none}, so a browser does not send the {method} from there. It did not go out.");
+                return Ok(Said::new(Came::NotFound, says));
+            };
+            let mut says = format!(
+                "OPTIONS allows {} with credentials, but it {lacks}. The {method} did not go out.",
+                origin.value
+            );
+            if can_go {
+                says += " Whether it does the same without that header was not tried.";
+            }
+            let came = if can_go {
+                Came::Unclear
+            } else {
+                Came::NotFound
+            };
+            return Ok(Said::new(came, says).by(&row));
+        }
+        // From where they all go along, or as HTTP says that a browser does it.
+        let from = best.as_ref().map_or(&origins[0], |it| it.0);
+        let cookies = self.plan.cookies.clone();
+        let [held, unsure] = may_stay(&cookies);
+        let is_held = |name: &str| !from.is_same_site && held.iter().any(|it| it.name == name);
+        let open = match from.is_same_site {
+            true => held.iter().find(|it| it.signs_in),
+            false => cookies
+                .iter()
+                .find(|it| it.signs_in && it.goes == Goes::Unknown)
+                .or(unsure.first()),
+        };
+        let open = open.and_then(Cookie::says).unwrap_or_default();
+        let page = from.whose.page();
+        if write.ask_only {
+            let says = match &best {
+                Some(_) => format!("OPTIONS allows {} with credentials. The {method} did not go out, so whether such a page can read its answer is not known.{open}", from.value),
+                None => format!("{none}, but a browser sends this {method} without asking. It did not go out."),
+            };
+            let said = Said::new(Came::Unclear, says);
+            return Ok(match best {
+                Some((_, row)) => said.by(&row),
+                None => said,
+            });
+        }
+
+        let before = self.sent;
+        let its = write.from(&asks, from, |name| !is_held(name));
+        let row = match self.send(its).await {
+            Ok(row) => row,
+            // It went, and may have changed something.
+            Err(why) if self.sent > before => {
+                let says = with_why(&format!("The {method} went out once"), &why);
+                return Ok(Said::new(Came::Unclear, says));
+            }
+            Err(why) => return Err(why),
+        };
+        if !allows(&row, &from.value) {
+            let says = match &best {
+                Some(_) => format!("OPTIONS allows {0} with credentials, but the answer to the {method} does not, so such a page cannot read it.", from.value),
+                None => format!("{none}, and the answer to the {method} does not allow {}.", from.value),
+            };
+            return Ok(Said::new(Came::NotFound, says).by(&row));
+        }
+        let got = format!("it allows {} with credentials", from.value);
+        let gets = capital(&got);
+        let mut without = write.without.clone();
+        let stayed = held.iter().filter(|it| is_held(&it.name));
+        without.extend(stayed.map(|it| format!("the cookie {}", it.name)));
+        let without = match without.is_empty() {
+            true => String::new(),
+            false => format!(" It went without {}.", without.join(", ")),
+        };
+        let unclear = |says: String| Ok(Said::new(Came::Unclear, says + &without).by(&row));
+        let [was, now] =
+            [&write.was, &row].map(|row| text(row.response.as_ref()).unwrap_or_default());
+        let is_error = graphql_error(&row).is_some() || looks_signed_out(&row) || denies(&now);
+        if is_error || !matches!(row.status, Some(200..=299)) {
+            let status = status(&row);
+            return match is_error && status.starts_with('2') {
+                true => unclear(format!("{gets}, and the {method} gets a refusal there.")),
+                false => unclear(format!("{gets}, and the {method} answers {status} there.")),
+            };
+        }
+        if now.trim().is_empty() {
+            let says = format!("{gets}, but the answer to the {method} is empty.");
+            return Ok(Said::new(Came::NotFound, says).by(&row));
+        }
+        let [was_json, now_json] = [&was, &now].map(|it| serde_json::from_str::<Value>(it).ok());
+        let is_same = match (&was_json, &now_json) {
+            _ if is_cut(&row) || is_cut(&write.was) => false,
+            (Some(was), Some(now)) => is_like(was, now),
+            _ => was == now,
+        };
+        if !is_same {
+            let number = self.plan.number;
+            return unclear(format!(
+                "{gets}, but its answer is not like that of #{number}."
+            ));
+        }
+        if !write.needs.is_empty() {
+            let needs = write.needs.join(", ");
+            return unclear(format!("{gets}. Such a page has to know {needs}."));
+        }
+
+        let is_little = now_json.is_some_and(|it| says_little(&it));
+        let severity = match from.whose {
+            Whose::Subdomain | Whose::Http => Severity::Low,
+            _ if is_little => Severity::Low,
+            _ => Severity::Medium,
+        };
+        let little = if is_little {
+            " It has only a true or false in it."
+        } else {
+            ""
+        };
+        let says = format!(
+            "{page} can read the answer to this {method} with the person's cookies: {got}.{open}{little}{without} It was not sent signed out, as it can change data."
+        );
+        let title = format!("{page} can read the answer to this {method}");
+        let mut said = Said::new(Came::Found, says.clone()).by(&row);
+        said.found = Some(Found {
+            finding: ScannerFinding {
+                path: asks.path.clone(),
+                ..finding(
+                    OTHER_SITE,
+                    title,
+                    severity,
+                    says,
+                    format!("{ALLOWS}{}", from.value),
+                    &row,
+                )
+            },
+            control: None,
+            shows: Vec::new(),
+            row,
+        });
+        Ok(said)
+    }
+}
+
+#[cfg(test)]
+#[path = "writes_tests.rs"]
+mod tests;

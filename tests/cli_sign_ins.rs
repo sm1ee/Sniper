@@ -695,6 +695,28 @@ async fn a_request_goes_out_as_another_site() {
         "{tried}"
     );
     assert!(tried["finding"].is_string(), "{tried}");
+
+    // For a form a browser asks nothing, but the server is asked, and the person can
+    // leave it at that.
+    let store = &fixture.state.session().await.store;
+    let mut form = store.get(id.parse().unwrap()).await.unwrap();
+    (form.id, form.method) = (Uuid::new_v4(), "POST".to_string());
+    let answer = form.response.as_mut().unwrap();
+    answer.body_preview = "{\"name\":\"ada\"}".to_string();
+    let id = form.id.to_string();
+    store.insert(form).await;
+    for (more, planned, came, sent) in
+        [(&["--ask-only"][..], 3, "unclear", 1), (&[], 4, "found", 2)]
+    {
+        let args = [&["access", "other-site", "--request", &id], more].concat();
+        let counts = fixture.command(&[&args[..], &["--dry-run"]].concat()).await;
+        let counts = counts.unwrap();
+        let counts = (&data(&counts)["asks"], &data(&counts)["planned"]);
+        assert_eq!(counts, (&json!(3), &json!(planned)));
+        let tried = fixture.command(&args).await.unwrap();
+        let tried = (&data(&tried)["came"], &data(&tried)["sent"]);
+        assert_eq!(tried, (&json!(came), &json!(sent)));
+    }
     shop.abort();
 }
 

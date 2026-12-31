@@ -232,7 +232,8 @@ and what its results mean. Where an answer has `says`, that is the result in wor
   they send.
 - [`access other-site`](http-debugging.md#trying-a-request-as-another-site) and
   [`access token`](http-debugging.md#checking-the-token-of-a-request): `came` is `found`,
-  `not_found` or `unclear`, and `shown_by` the request that shows it.
+  `not_found` or `unclear`, and `shown_by` the request that shows it. For a write, `asks` is
+  how often OPTIONS goes out, and `--ask-only` leaves the write itself out.
 - [`access change --as-another-site`](http-debugging.md#as-another-site) has no `says` and
   writes no finding. `goes` of `--dry-run` says how the write goes and what stays behind,
   and `went` how it went. `verdict` is `sent`, and `why` and `changes` say what came of it.

@@ -14494,6 +14494,7 @@ mod tests {
             name: "Cookie".to_string(),
             value: "sid=3f9a8b7c6d5e4f3a2b1c".to_string(),
         }];
+        let mut write = record.clone();
         session.store.insert(record).await;
         let path = "/api/access/other-site";
         let asked = serde_json::json!({ "session_id": it.session, "request": "1" });
@@ -14524,6 +14525,35 @@ mod tests {
             text.contains("The answer is the same signed out."),
             "{text}"
         );
+
+        // The one of a write shows what goes out, and how often.
+        (write.id, write.method) = (Uuid::new_v4(), "POST".to_string());
+        write.request.body_preview = r#"{"name":"Ada","password":"9f8e7d6c5b4a"}"#.to_string();
+        write.request.body_size = write.request.body_preview.len();
+        let request = write.id;
+        session.store.insert(write).await;
+        let ends = [
+            (true, "a request", "\nOPTIONS 3 times at most"),
+            (
+                false,
+                "a POST",
+                "\n\n{\"name\":\"Ada\",\"password\":\"[hidden]\"}\n\nOPTIONS 3 times, then the POST once at most",
+            ),
+        ];
+        for (only, what, ends) in ends {
+            let asked = serde_json::json!({
+                "session_id": it.session, "request": request, "ask_only": only,
+            });
+            let (title, detail, status, _) =
+                it.asked("POST", path, asked, super::Answer::Skip).await;
+            assert_eq!(status, 403);
+            assert_eq!(
+                title,
+                format!("Try {what} at http://{host} as another site?")
+            );
+            assert_eq!(detail, format!("POST http://{host}/me{ends}"));
+        }
+        assert_eq!(sent(), 2);
     }
 
     #[tokio::test]

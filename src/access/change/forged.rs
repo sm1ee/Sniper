@@ -121,26 +121,7 @@ pub(super) async fn forge(
         without.retain(|it| !it.eq_ignore_ascii_case(&header.name));
         request.headers.push(header.clone());
     }
-    // A payment would go a second time, a change of one field take the rest away, and
-    // a form that is only looked at be saved.
-    const HOLD_BACK: [&str; 10] = [
-        "idempoten",
-        "paypal-request-id",
-        "repeatability-request-id",
-        "client-token",
-        "http-method",
-        "method-override",
-        "up-validate",
-        "precognition",
-        "dry-run",
-        "validate-only",
-    ];
-    let holds_back = |name: &&String| {
-        let name = name.to_ascii_lowercase();
-        matches!(&*name, "if-match" | "if-none-match" | "if-unmodified-since")
-            || HOLD_BACK.iter().any(|part| name.contains(part))
-    };
-    let guards: Vec<_> = without.iter().filter(holds_back).cloned().collect();
+    let guards = guards(&without);
     if !guards.is_empty() {
         return Err(format!(
             "Another site cannot send {}. The server can do more without that, so nothing goes out.",
@@ -217,6 +198,30 @@ pub(super) async fn forge(
         not_tried_without: not_tried_without(rest, &needs),
         needs,
     })
+}
+
+/// Those of its headers without which a write can do more: a payment would go a second
+/// time, a change of one field take the rest away, and a form that is only looked at be
+/// saved.
+pub(in crate::access) fn guards(without: &[String]) -> Vec<String> {
+    const HOLD_BACK: [&str; 10] = [
+        "idempoten",
+        "paypal-request-id",
+        "repeatability-request-id",
+        "client-token",
+        "http-method",
+        "method-override",
+        "up-validate",
+        "precognition",
+        "dry-run",
+        "validate-only",
+    ];
+    let holds_back = |name: &&String| {
+        let name = name.to_ascii_lowercase();
+        matches!(&*name, "if-match" | "if-none-match" | "if-unmodified-since")
+            || HOLD_BACK.iter().any(|part| name.contains(part))
+    };
+    without.iter().filter(holds_back).cloned().collect()
 }
 
 /// The parts of a write whose value such a page has to know.
@@ -320,7 +325,7 @@ fn is_known(name: &str, value: &str) -> bool {
 
 /// The names of what the write has that such a page has to know. One too many does no
 /// harm, as this is no verdict.
-fn needs(write: &EditableRequest) -> Vec<String> {
+pub(in crate::access) fn needs(write: &EditableRequest) -> Vec<String> {
     let path = write.path.split('?').next().unwrap_or_default();
     let parts = path.split('/').enumerate();
     let parts = parts.filter(|(_, it)| is_token_part(it));

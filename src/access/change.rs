@@ -56,6 +56,7 @@ pub(crate) mod at_once;
 mod forged;
 mod without;
 
+pub(super) use forged::{guards, needs};
 use without::Part;
 
 const MOST_LOOKS: usize = 10;

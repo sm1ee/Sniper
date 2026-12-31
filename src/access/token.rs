@@ -1531,7 +1531,7 @@ impl Run {
     async fn write(&self, found: Found) -> Option<Uuid> {
         let (state, session) = (&self.sender.state, &self.sender.session);
         let mut finding = found.finding;
-        let (control, shows) = (Some(found.control), Some(found.shows));
+        let (control, shows) = (found.control, Some(found.shows));
         let check = FindingCheck::new(state, session, &found.row, control, shows).await;
         finding.check = check.ok().flatten().map(|check| FindingCheck {
             signed_id: self.signed,
@@ -1628,7 +1628,7 @@ fn found(own: &[Row; 2], it: &SignsIn, way: &Way, row: Row, control: &Row, refus
             format!("{}: {}", capital(&places), way.name()),
             &row,
         ),
-        control: control.id,
+        control: Some(control.id),
         shows: std::iter::once(shows).chain(text).collect(),
         row,
     });

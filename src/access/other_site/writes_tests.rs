@@ -1,0 +1,554 @@
+use std::sync::Mutex;
+
+use axum::{body::Bytes, http::Method};
+use serde_json::json;
+
+use super::{
+    super::{
+        super::tests::{App, ADA},
+        tests::{headers, matches, HOST, LAX, NONE},
+    },
+    *,
+};
+use crate::{runtime::RuntimeSettingsUpdate, upstream_proxy::ConnectElsewhere};
+
+/// What a server gets.
+struct Asked {
+    method: Method,
+    headers: HeaderMap,
+    path: String,
+    body: String,
+}
+
+impl Asked {
+    fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map_or("", |it| it.to_str().unwrap())
+    }
+
+    /// An answer that allows whoever asks for all that is asked for.
+    fn allows(&self, status: u16, body: &str) -> Response {
+        self.allows_but(status, body, "")
+    }
+
+    /// The same without what has `not` in it.
+    fn allows_but(&self, status: u16, body: &str, not: &str) -> Response {
+        let list = |name| {
+            let all = self.header(name).split(',');
+            let all = all.filter(|it| not.is_empty() || !it.contains(not));
+            all.collect::<Vec<_>>().join(", ")
+        };
+        let cors = headers(&[
+            ("access-control-allow-origin", self.header("origin")),
+            ("access-control-allow-credentials", "true"),
+            (
+                "access-control-allow-methods",
+                &list("access-control-request-method"),
+            ),
+            (
+                "access-control-allow-headers",
+                &list("access-control-request-headers"),
+            ),
+        ]);
+        let status = StatusCode::from_u16(status).unwrap();
+        (status, cors, body.to_string()).into_response()
+    }
+
+    fn asks(&self) -> bool {
+        self.method == Method::OPTIONS
+    }
+}
+
+type Shop = fn(&Asked) -> Response;
+
+const SAVED: &str = r#"{"id":31,"email":"ada@example.com","saved":true}"#;
+
+/// A write as ada's browser sent it.
+#[derive(Clone)]
+struct Sent {
+    method: &'static str,
+    headers: Vec<(&'static str, &'static str)>,
+    path: &'static str,
+    body: &'static str,
+    /// What came back.
+    was: &'static str,
+}
+
+fn typed(method: &'static str, kind: &'static str, body: &'static str) -> Sent {
+    Sent {
+        method,
+        headers: vec![
+            ("cookie", ADA),
+            ("origin", "http://app.example.com"),
+            ("content-type", kind),
+        ],
+        path: "/me?note=7",
+        body,
+        was: SAVED,
+    }
+}
+
+fn sends_json(method: &'static str) -> Sent {
+    typed(method, "application/json", r#"{"name":"eve"}"#)
+}
+
+fn form() -> Sent {
+    typed("POST", "application/x-www-form-urlencoded", "name=eve")
+}
+
+fn also(mut sent: Sent, name: &'static str, value: &'static str) -> Sent {
+    sent.headers.push((name, value));
+    sent
+}
+
+fn answered(mut sent: Sent, was: &'static str) -> Sent {
+    sent.was = was;
+    sent
+}
+
+struct Site {
+    app: App,
+    seen: Arc<Mutex<Vec<Asked>>>,
+}
+
+impl Site {
+    async fn with(shop: Shop) -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let its = Arc::clone(&seen);
+        let router = axum::Router::new().fallback(
+            move |method: Method, uri: axum::http::Uri, headers: HeaderMap, body: Bytes| {
+                let asked = Asked {
+                    method,
+                    headers,
+                    path: uri.to_string(),
+                    body: String::from_utf8(body.to_vec()).unwrap(),
+                };
+                let answer = shop(&asked);
+                its.lock().unwrap().push(asked);
+                async move { answer }
+            },
+        );
+        let app = App::with(router).await;
+        let entry = ConnectElsewhere {
+            host: "*.example.com".to_string(),
+            server: app.shop.to_string(),
+        };
+        let update = RuntimeSettingsUpdate {
+            connect_elsewhere: Some(vec![entry]),
+            ..Default::default()
+        };
+        app.session.runtime.update(update).await.unwrap();
+        Self { app, seen }
+    }
+
+    async fn captured(&self, sent: &Sent, host: &str, set: Option<&str>) -> Uuid {
+        let message = |headers: &HeaderMap, body: &str| {
+            MessageRecord::from_headers_and_body(headers, body.as_bytes(), body.len())
+        };
+        let set: Vec<_> = set.map(|it| ("set-cookie", it)).into_iter().collect();
+        let record = TransactionRecord::http(
+            Utc::now(),
+            sent.method.to_string(),
+            "http".to_string(),
+            host.to_string(),
+            sent.path.to_string(),
+            Some(200),
+            1,
+            message(&headers(&sent.headers), sent.body),
+            Some(message(&headers(&set), sent.was)),
+            Vec::new(),
+            None,
+            None,
+        );
+        let id = record.id;
+        self.app.session.store.insert(record).await;
+        id
+    }
+
+    async fn asked(&self, id: Uuid, ask_only: bool, preview: bool) -> Result<Value, String> {
+        let asked = TryOtherSite {
+            session_id: self.app.session.id(),
+            request: id.to_string(),
+            ask_only,
+            preview,
+        };
+        let state = Arc::clone(&self.app.state);
+        match checked(state, &Allowed::default(), &HeaderMap::new(), asked).await {
+            Ok(answer) => Ok(answer),
+            Err(response) => {
+                let body = axum::body::to_bytes(response.into_body(), 4096).await;
+                Err(String::from_utf8(body.unwrap().to_vec()).unwrap())
+            }
+        }
+    }
+}
+
+struct Case {
+    name: &'static str,
+    shop: Shop,
+    sent: Sent,
+    set: Option<&'static str>,
+    ask_only: bool,
+    /// The verdict, and how bad a finding is.
+    came: &'static str,
+    says: &'static str,
+    /// How often OPTIONS goes out, and the write.
+    count: (usize, usize),
+}
+
+fn case(name: &'static str, sent: Sent, shop: Shop) -> Case {
+    Case {
+        name,
+        shop,
+        sent,
+        set: Some(NONE),
+        ask_only: false,
+        came: "not_found",
+        says: "",
+        count: (6, 0),
+    }
+}
+
+/// Each row is a server, and a way to be wrong about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
+    const SENT: &str = " It was not sent signed out, as it can change data.";
+    const NOT: &str = "OPTIONS allows none of 6 origins of another site, so a browser does not send the PATCH from there. It did not go out.";
+    let closed: Shop = |it| match it.asks() {
+        true => StatusCode::NO_CONTENT.into_response(),
+        false => SAVED.into_response(),
+    };
+    let open: Shop = |it| it.allows(200, SAVED);
+    let refuses: Shop = |it| match it.asks() {
+        true => it.allows(204, ""),
+        false => it.allows(200, r#"{"id":0,"email":"","saved":false}"#),
+    };
+    let found = "medium: Any site can read the answer to this POST with the person's cookies: it allows http://{random}.example.net with credentials.";
+    let table = vec![
+        Case {
+            came: "found",
+            says: found,
+            count: (1, 1),
+            ..case("allows whoever asks", sends_json("POST"), open)
+        },
+        Case {
+            says: NOT,
+            ..case("allows nobody", sends_json("PATCH"), closed)
+        },
+        Case {
+            says: "OPTIONS allows none of 6 origins of another site, and the answer to the POST does not allow http://{random}.example.net.",
+            count: (6, 1),
+            ..case("a form needs no question", form(), closed)
+        },
+        // As a gateway that knows no OPTIONS.
+        Case {
+            came: "found",
+            says: found,
+            count: (6, 1),
+            ..case("only the answer allows it", form(), |it| match it.asks() {
+                true => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                false => it.allows(200, SAVED),
+            })
+        },
+        Case {
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow DELETE. The DELETE did not go out.",
+            ..case("not the method", sends_json("DELETE"), |it| {
+                it.allows_but(204, "", "DELETE")
+            })
+        },
+        Case {
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header content-type. The POST did not go out.",
+            ..case("not JSON", sends_json("POST"), |it| {
+                it.allows_but(204, "", "content-type")
+            })
+        },
+        // `*` is no word for all with credentials.
+        Case {
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow PUT. The PUT did not go out.",
+            ..case("a star for the methods", sends_json("PUT"), |it| {
+                let mut answer = it.allows(204, "");
+                let star = "*".parse().unwrap();
+                answer.headers_mut().insert("access-control-allow-methods", star);
+                answer
+            })
+        },
+        Case {
+            came: "unclear",
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header x-client. The POST did not go out. Whether it does the same without that header was not tried.",
+            ..case("not a header of the app", also(sends_json("POST"), "X-Client", "web"), |it| {
+                it.allows_but(204, "", "x-client")
+            })
+        },
+        Case {
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it answers 403. The PATCH did not go out.",
+            ..case("a question that is refused", sends_json("PATCH"), |it| it.allows(403, ""))
+        },
+        Case {
+            says: "OPTIONS allows http://{random}.example.net with credentials, but the answer to the PATCH does not, so such a page cannot read it.",
+            count: (1, 1),
+            ..case("the answer allows nobody", sends_json("PATCH"), |it| match it.asks() {
+                true => it.allows(204, ""),
+                false => SAVED.into_response(),
+            })
+        },
+        Case {
+            came: "unclear",
+            says: "It allows http://{random}.example.net with credentials, and the POST answers 403 there.",
+            count: (1, 1),
+            ..case("the write is refused", sends_json("POST"), |it| {
+                let status = if it.asks() { 204 } else { 403 };
+                it.allows(status, SAVED)
+            })
+        },
+        // It has the names of the other one.
+        Case {
+            came: "unclear",
+            says: "It allows http://{random}.example.net with credentials, but its answer is not like that of #1.",
+            count: (1, 1),
+            ..case("a refusal that says 200", sends_json("POST"), refuses)
+        },
+        Case {
+            came: "unclear",
+            says: "It allows http://{random}.example.net with credentials, and the POST gets a refusal there.",
+            count: (1, 1),
+            ..case("a refusal in words", sends_json("POST"), |it| {
+                it.allows(200, r#"{"error":"Access denied"}"#)
+            })
+        },
+        Case {
+            says: "It allows http://{random}.example.net with credentials, but the answer to the POST is empty.",
+            count: (1, 1),
+            ..case("nothing to read", answered(sends_json("POST"), ""), |it| it.allows(204, ""))
+        },
+        // What a token is no page knows.
+        Case {
+            came: "unclear",
+            says: "It allows http://{random}.example.net with credentials. Such a page has to know \"csrf\".",
+            count: (1, 1),
+            ..case(
+                "a token in the body",
+                typed("POST", "application/json", r#"{"name":"eve","csrf":"9f8e7d6c5b4a"}"#),
+                open,
+            )
+        },
+        Case {
+            came: "found",
+            says: "medium: Any site can read the answer to this POST with the person's cookies: it allows http://{random}.example.net with credentials. It went without x-csrf-token.",
+            count: (1, 1),
+            ..case(
+                "a token in a header stays behind",
+                also(sends_json("POST"), "X-CSRF-Token", "9f8e7d6c5b4a"),
+                open,
+            )
+        },
+        Case {
+            came: "found",
+            says: "low: Any site can read the answer to this POST with the person's cookies: it allows http://{random}.example.net with credentials. It has only a true or false in it.",
+            count: (1, 1),
+            ..case(
+                "it says that it was done",
+                answered(sends_json("POST"), r#"{"ok":true,"error":null}"#),
+                |it| it.allows(200, r#"{"ok":true,"error":null}"#),
+            )
+        },
+        // Such a cookie goes along from the site's own subdomains alone.
+        Case {
+            set: Some(LAX),
+            came: "found",
+            says: "low: A page on another subdomain can read the answer to this POST with the person's cookies: it allows http://{random}.example.com with credentials. The cookie sid is SameSite=Lax, so a browser does not send it from another site.",
+            count: (1, 1),
+            ..case("the cookie stays out", sends_json("POST"), open)
+        },
+        Case {
+            set: None,
+            came: "found",
+            says: "medium: Any site can read the answer to this POST with the person's cookies: it allows http://{random}.example.net with credentials. HTTP has no Set-Cookie of sid, so whether a browser sends it from another site is not known.",
+            count: (1, 1),
+            ..case("how the cookie was set is not known", sends_json("POST"), open)
+        },
+        Case {
+            came: "found",
+            says: "medium: Another site can read the answer to this POST with the person's cookies: it allows http://app.example.com.{random}.example.net with credentials.",
+            count: (3, 1),
+            ..case("a name that begins like its own", sends_json("POST"), |it| {
+                match it.header("origin").starts_with("http://app.example.com") {
+                    true => it.allows(200, SAVED),
+                    false => SAVED.into_response(),
+                }
+            })
+        },
+        Case {
+            came: "unclear",
+            says: "Stopped: the server answers 429.",
+            count: (1, 0),
+            ..case("too many questions", sends_json("POST"), |it| it.allows(429, ""))
+        },
+        Case {
+            came: "unclear",
+            says: "The POST went out once: the server answers 503.",
+            count: (1, 1),
+            ..case("it is down for the write", sends_json("POST"), |it| {
+                it.allows(if it.asks() { 204 } else { 503 }, "")
+            })
+        },
+        // The person has left the write out.
+        Case {
+            ask_only: true,
+            came: "unclear",
+            says: "OPTIONS allows http://{random}.example.net with credentials. The POST did not go out, so whether such a page can read its answer is not known.",
+            count: (1, 0),
+            ..case("asks only", sends_json("POST"), open)
+        },
+        Case {
+            ask_only: true,
+            came: "unclear",
+            says: "OPTIONS allows none of 6 origins of another site, but a browser sends this POST without asking. It did not go out.",
+            ..case("asks only where nobody asks", form(), closed)
+        },
+    ];
+    let mut wrong = Vec::new();
+    for case in table {
+        let site = Site::with(case.shop).await;
+        let id = site.captured(&case.sent, HOST, case.set).await;
+        let shown = site.asked(id, case.ask_only, true).await.unwrap();
+        assert!(
+            site.seen.lock().unwrap().is_empty(),
+            "a preview sends nothing"
+        );
+        let answer = site.asked(id, case.ask_only, false).await.unwrap();
+        let seen = std::mem::take(&mut *site.seen.lock().unwrap());
+        let (questions, writes): (Vec<_>, Vec<_>) = seen.iter().partition(|it| it.asks());
+
+        let severity = answer["severity"].as_str();
+        let severity = severity.map_or(String::new(), |it| format!("{it}: "));
+        let says = severity + answer["says"].as_str().unwrap();
+        let expected = case.says.to_string() + if case.came == "found" { SENT } else { "" };
+        let count = (questions.len(), writes.len());
+        let is_right = answer["came"] == case.came && matches(&says, &expected);
+        if !is_right || count != case.count {
+            wrong.push(format!("{}: {says} {count:?}", case.name));
+            continue;
+        }
+        let planned = shown["planned"].as_u64().unwrap() as usize;
+        assert!(seen.len() <= planned, "{}: {shown}", case.name);
+        assert_eq!(answer["sent"], seen.len());
+        let asks = shown["asks"].as_u64().unwrap() as usize;
+        assert_eq!(planned, asks + usize::from(!case.ask_only));
+
+        for question in questions {
+            assert_eq!(question.path, case.sent.path);
+            assert_eq!((question.header("cookie"), &*question.body), ("", ""));
+            let method = question.header("access-control-request-method");
+            assert_eq!(method, case.sent.method);
+        }
+        for write in writes {
+            assert_eq!(write.method, case.sent.method);
+            assert_eq!(
+                (&*write.path, &*write.body),
+                (case.sent.path, case.sent.body)
+            );
+            assert_eq!(write.header("cookie"), ADA);
+            assert!(!write.header("origin").contains("http://app.example.com/"));
+            assert_ne!(write.header("origin"), "http://app.example.com");
+        }
+        let listed = site.app.session.scanner.snapshot(None).await;
+        assert_eq!(
+            listed.len(),
+            usize::from(case.came == "found"),
+            "{listed:?}"
+        );
+        for it in listed {
+            // A Retest would send the write once more.
+            assert_eq!((&*it.category, it.check), (OTHER_SITE, None));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a page can say itself goes along, and a browser asks for its name first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_of_the_app_is_asked_for_and_goes_along() {
+    let site = Site::with(|it| it.allows(200, SAVED)).await;
+    let mut sent = also(sends_json("PUT"), "X-Client", "web");
+    sent = also(sent, "If-None-Match", "*");
+    sent = also(sent, "Authorization-Token", "9f8e7d6c5b4a3f2e1d0c9b8a");
+    let id = site.captured(&sent, HOST, Some(NONE)).await;
+    let answer = site.asked(id, false, false).await.unwrap();
+    let went = " It went without authorization-token. ";
+    assert!(answer["says"].as_str().unwrap().contains(went), "{answer}");
+    let seen = site.seen.lock().unwrap();
+    let names = seen[0].header("access-control-request-headers");
+    assert_eq!(names, "content-type,if-none-match,x-client");
+    assert_eq!(seen[0].header("x-client"), "");
+    let write = &seen[1];
+    let its = [
+        "x-client",
+        "if-none-match",
+        "content-type",
+        "authorization-token",
+    ];
+    let its = its.map(|name| write.header(name));
+    assert_eq!(its, ["web", "*", "application/json", ""]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_out_that_no_other_site_can_send() {
+    let site = Site::with(|it| it.allows(200, SAVED)).await;
+    let bearer = Sent {
+        headers: vec![("authorization", "Bearer 9f8e7d6c5b4a3f2e1d0c9b8a")],
+        ..form()
+    };
+    let not = Sent {
+        method: "PROPFIND",
+        ..form()
+    };
+    let at = site.app.shop.to_string();
+    for (sent, host, set, why) in [
+        (also(form(), "If-Match", "\"7\""), HOST, NONE, "Another site cannot send if-match. The server can do more without that, so nothing goes out."),
+        (bearer, HOST, NONE, "This request signs in by its authorization header, which a browser does not send by itself."),
+        (not, HOST, NONE, "This is for a GET, POST, PUT, PATCH, DELETE or a WebSocket that got its answer."),
+        // An address has no subdomain, from which alone the cookie would go along.
+        (form(), &*at, LAX, "The cookie sid is SameSite=Lax, so a browser does not send it from another site."),
+    ] {
+        let id = site.captured(&sent, host, Some(set)).await;
+        assert_eq!(site.asked(id, false, true).await, Err(why.to_string()));
+        assert_eq!(site.asked(id, false, false).await, Err(why.to_string()));
+    }
+    let get = Sent {
+        method: "GET",
+        body: "",
+        ..form()
+    };
+    let id = site.captured(&get, HOST, Some(NONE)).await;
+    let why = "A browser asks nothing before a GET.";
+    assert_eq!(site.asked(id, true, false).await, Err(why.to_string()));
+    assert!(site.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_answer_is_like_another_one_by_its_names_and_kinds() {
+    for (was, now, is) in [
+        (
+            json!({"id": 31, "at": "2026-01-02"}),
+            json!({"id": 32, "at": "2026-01-03"}),
+            true,
+        ),
+        (json!({"items": [1, 2]}), json!({"items": []}), true),
+        (json!({"ok": true}), json!({"ok": false}), false),
+        (json!({"id": 31}), json!({"id": null}), false),
+        (json!({"id": 31}), json!({"id": 31, "error": "no"}), false),
+        (json!({"code": 0}), json!({"code": 1001}), false),
+        (
+            json!({"message": "Saved"}),
+            json!({"message": "Not allowed"}),
+            false,
+        ),
+        (
+            json!({"data": {"saved": true}}),
+            json!({"data": {"saved": false}}),
+            false,
+        ),
+        (json!([1]), json!({"0": 1}), false),
+    ] {
+        assert_eq!(is_like(&was, &now), is, "{was} {now}");
+    }
+}

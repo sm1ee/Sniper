@@ -5,7 +5,8 @@
 //! that is allowed counts only where a browser sends the cookie from there, and
 //! where the answer has what nobody gets who is signed out. An answer that is a
 //! script needs no such word: any page runs it. Neither does a WebSocket, whose
-//! server has to look at the origin itself: only its handshake goes out.
+//! server has to look at the origin itself: only its handshake goes out. A write goes
+//! out once at most, behind what a browser asks first (`writes`).
 
 use std::{
     collections::BTreeMap,
@@ -37,7 +38,7 @@ use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
     model::{
-        EditableRequest, HeaderRecord, MessageRecord, TransactionRecord, CHANGE_NOTE,
+        BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, TransactionRecord, CHANGE_NOTE,
         OTHER_SITE_NOTE,
     },
     proxy::{is_websocket_upgrade_editable, HUNG_UP, NEXT_MESSAGE},
@@ -49,6 +50,10 @@ use crate::{
     sign_ins::{self, is_against_forgery, looks_signed_out, may_sign_in, who},
     state::AppState,
 };
+
+pub(crate) mod writes;
+
+use writes::{is_write, Write};
 
 /// The category of what it found, and the end of its rule.
 pub(crate) const OTHER_SITE: &str = "other_site";
@@ -630,6 +635,9 @@ pub struct TryOtherSite {
     pub session_id: Uuid,
     /// The request of History, by its id or its number.
     pub request: String,
+    /// Of a write: asks the server by OPTIONS alone, and does not send it.
+    #[serde(default)]
+    pub ask_only: bool,
     /// Says what would go out, and sends nothing.
     #[serde(default)]
     pub preview: bool,
@@ -648,6 +656,8 @@ pub(crate) struct Plan {
     is_script: bool,
     /// Whether it is the handshake of a WebSocket.
     pub is_socket: bool,
+    /// Of a POST, PUT, PATCH or DELETE.
+    pub write: Option<Arc<Write>>,
 }
 
 /// Why a request is of no use to a page of another site: a browser sends
@@ -684,11 +694,20 @@ impl TryOtherSite {
         session: &SessionContext,
         state: &AppState,
     ) -> Result<Plan, String> {
-        let (captured, place, sign_in, request) =
+        let (captured, place, sign_in, mut request) =
             to_send_again(session, state, &self.request, false).await?;
         let is_socket = is_open(&captured);
-        if captured.method != "GET" || !(is_socket || matches!(captured.status, Some(200..=299))) {
-            return Err("This is for a GET or a WebSocket that got its answer.".to_string());
+        let is_write = is_write(&captured.method);
+        if !(is_write || captured.method == "GET")
+            || !(is_socket || matches!(captured.status, Some(200..=299)))
+        {
+            return Err(
+                "This is for a GET, POST, PUT, PATCH, DELETE or a WebSocket that got its answer."
+                    .to_string(),
+            );
+        }
+        if self.ask_only && !is_write {
+            return Err("A browser asks nothing before a GET.".to_string());
         }
         if let Some(why) = has_no_cookie(&request.request.headers) {
             return Err(why);
@@ -700,15 +719,37 @@ impl TryOtherSite {
         let own = own.filter(|_| !captured.is_sent_by_sniper());
         let own = own.and_then(|it| Url::parse(it).ok());
         let own = own.filter(|it| matches!(it.scheme(), "http" | "https"));
+        let mut origins = origins(own.as_ref().unwrap_or(&to), &to);
+        let cookies = cookies(session, &request.request).await;
+        let (number, is_script) = (
+            captured.sequence,
+            !is_write && Script::in_answer(&captured, false).is_some(),
+        );
+        let write = match is_write {
+            true => {
+                // It goes out once, so no origin is for one that a browser holds back.
+                let mut signs_in = cookies.iter().filter(|it| it.signs_in);
+                let goes = signs_in.clone().any(|it| !matches!(it.goes, Goes::Held(_)));
+                origins.retain(|it| goes || it.is_same_site);
+                if origins.is_empty() {
+                    let why = signs_in.next().and_then(Cookie::says);
+                    return Err(why.unwrap_or_default().trim().to_string());
+                }
+                let request = &mut request.request;
+                Some(Arc::new(Write::of(captured, request, self.ask_only)?))
+            }
+            false => None,
+        };
         Ok(Plan {
-            origins: origins(own.as_ref().unwrap_or(&to), &to),
-            cookies: cookies(session, &request.request).await,
+            origins,
+            cookies,
             is_socket,
-            is_script: Script::in_answer(&captured, false).is_some(),
-            number: captured.sequence,
+            is_script,
+            number,
             place,
             request,
             sign_in,
+            write,
         })
     }
 }
@@ -724,8 +765,16 @@ impl Plan {
     /// where the answer changes by itself, once signed out, one for each origin
     /// and two as a script, and those without the cookies that may stay.
     pub(crate) fn sends(&self) -> usize {
+        if let Some(write) = &self.write {
+            return self.origins.len() + write.sends();
+        }
         let [held, unsure] = may_stay(&self.cookies).map(|it| usize::from(!it.is_empty()));
         self.origins.len() + 2 * usize::from(self.is_script) + 4 + held + unsure
+    }
+
+    /// Of a write, how often the server is asked before by OPTIONS at most.
+    pub(crate) fn asks(&self) -> Option<usize> {
+        self.write.as_ref().map(|_| self.origins.len())
     }
 }
 
@@ -807,7 +856,8 @@ impl Said {
 pub(super) struct Found {
     pub finding: ScannerFinding,
     pub row: Row,
-    pub control: Uuid,
+    /// The request where it must not show. A write has none, and no Retest.
+    pub control: Option<Uuid>,
     pub shows: Vec<Shows>,
 }
 
@@ -1095,7 +1145,8 @@ impl Run {
         let (went, asked) = (&record.request.headers, &asks.request.headers);
         let is_as_sent = record.path == asks.request.path
             && credentials(went) == credentials(asked)
-            && origin(went) == origin(asked);
+            && origin(went) == origin(asked)
+            && record.request.body_size == asks.request.body_bytes().len();
         if !is_as_sent {
             return Err(RULE.to_string());
         }
@@ -1144,6 +1195,9 @@ impl Run {
     }
 
     async fn look(&mut self) -> Result<Said, Ended> {
+        if let Some(write) = self.plan.write.clone() {
+            return self.look_at_write(&write).await;
+        }
         let is_socket = self.plan.is_socket;
         let same = match is_socket {
             true => "It opens signed out too: it is public, or it signs in by its address, its first message, or the cookie once it is open.",
@@ -1366,7 +1420,7 @@ impl Run {
                 path: self.plan.request.request.path.clone(),
                 ..finding(OTHER_SITE, title, severity, says, evidence, &row)
             },
-            control: nobody.id,
+            control: Some(nobody.id),
             shows,
             row,
         });
@@ -1382,7 +1436,7 @@ impl Run {
             control,
             shows,
         } = found;
-        let nobody = session.store.get(control).await;
+        let nobody = session.store.get(control.unwrap_or_default()).await;
         finding.check = nobody.map(|nobody| FindingCheck {
             signed_id: self.own,
             ..FindingCheck::proved(state, &row, &nobody, shows)
@@ -1390,9 +1444,10 @@ impl Run {
         let is_listed = session.scanner.listed_as(&finding).await.is_some();
         let id = list(session, finding).await?;
         // A retest can have said "Gone" of it since.
-        if let Some(listed) = session.scanner.get(id).await.filter(|_| is_listed) {
+        let is_checked = is_listed && control.is_some();
+        if let Some(listed) = session.scanner.get(id).await.filter(|_| is_checked) {
             let sign_in = listed.check.as_ref().and_then(|it| it.sign_in.clone());
-            let again = recheck::Checked::found_again(row.id, Some(control), sign_in);
+            let again = recheck::Checked::found_again(row.id, control, sign_in);
             session.scanner.set_checked(&listed, again).await;
         }
         session.schedule_state_persist();
@@ -1532,6 +1587,9 @@ async fn checked(
         "host": plan.place,
         "path": request.path,
     });
+    if let Some(asks) = plan.asks() {
+        answer["asks"] = asks.into();
+    }
     if asked.preview {
         answer["preview"] = true.into();
         answer["planned"] = plan.sends().into();

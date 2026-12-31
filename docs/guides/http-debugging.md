@@ -984,7 +984,8 @@ A page of any site can make a browser send a request with the person's cookies. 
 another site** tells whether such a page can read the answer too (CORS), or open a
 WebSocket. Right-click a signed-in GET with a 2xx, or a WebSocket with status 101, in HTTP
 history and choose **Check ▸ Try as another site…**. The **⋯** menu of a CORS finding has
-it as well. The host has to be in Scope.
+it as well. The host has to be in Scope. For a POST, PUT, PATCH or DELETE see
+[below](#a-write-as-another-site).
 
 **Try** sends at most 15 requests: the request as it is, signed out, and without the
 headers that the app adds, as a page of one of these would send it:
@@ -1025,6 +1026,33 @@ With `sniper-cli`, or ask the agent:
 ```bash
 sniper-cli access other-site --request 12 --dry-run
 sniper-cli access other-site --request 12 --yes
+```
+
+#### A write as another site
+
+A POST, PUT, PATCH or DELETE can change data, so it goes out **once at most**. Before that
+Sniper asks the server by OPTIONS, as a browser does, for each of the origins above. That
+changes nothing. The first one that the server lets through is the one that the write goes
+out from.
+
+- Where the server lets none through, a browser does not send the write, and neither does
+  Sniper. Only a POST with a form or plain text needs no question, and goes out in any case.
+- What such a page cannot know, such as `X-CSRF-Token`, stays behind, and the result says
+  so. Where that is a header that holds the server back, such as `If-Match` or
+  `Idempotency-Key`, nothing goes out.
+- It is a finding when the answer to the write allows that origin too, and is like the one
+  that you got: **Medium**, or **Low** for a subdomain, a page over http, or an answer with
+  only a true or false in it. It is not sent signed out, and there is no **Retest**, as
+  either would send it once more.
+- A token in the address or the body goes out as it is. The result is unclear then, and
+  names it, as such a page has to know it.
+
+**Leave the POST out** asks by OPTIONS alone. An origin that is let through is a lead then,
+and no finding. The result is about the answer. Whether the write took effect is
+[Check change](#as-another-site).
+
+```bash
+sniper-cli access other-site --request 21 --ask-only --yes
 ```
 
 ### Checking the token of a request

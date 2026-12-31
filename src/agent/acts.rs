@@ -1422,16 +1422,40 @@ async fn other_site(
         return Ok(Act::free(""));
     }
     let plan = asked.plan(session, state).await?;
-    let request = line(&plan.request.request, None);
+    let sent = &plan.request.request;
+    let request = line(sent, None);
+    let (mut what, mut detail) = ("a request".to_string(), request.clone());
+    match plan.asks() {
+        Some(asks) => {
+            let times = match asks {
+                1 => "once".to_string(),
+                _ => format!("{asks} times"),
+            };
+            let then = match plan.sends() > asks {
+                true => {
+                    what = format!("a {}", sent.method);
+                    let body = bodies(state, session, [sent].into_iter()).await;
+                    detail += &format!("\n\n{}\n\n", cut(&body[0], VALUE));
+                    format!(", then the {} once", sent.method)
+                }
+                false => {
+                    detail += "\n";
+                    String::new()
+                }
+            };
+            detail += &format!("OPTIONS {times}{then} at most");
+        }
+        None => {
+            let count = count_of(plan.sends(), "request");
+            detail += &format!("\nAt most {count}, one after the other");
+        }
+    }
     let mut act = Act::asks(
-        format!("Try a request at {} as another site?", plan.place),
+        format!("Try {what} at {} as another site?", plan.place),
         "Send",
         format!("Tried {} as another site", short(&request, 200)),
     )
-    .detail(format!(
-        "{request}\nAt most {}, one after the other",
-        count_of(plan.sends(), "request")
-    ))
+    .detail(detail)
     .on("history")
     .reading(plan.reads())
     .sending(Destination::all(&plan.request.request, None))

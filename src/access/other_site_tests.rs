@@ -13,9 +13,9 @@ use crate::{
     upstream_proxy::ConnectElsewhere,
 };
 
-const HOST: &str = "app.example.com";
-const NONE: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; Secure; HttpOnly; SameSite=None";
-const LAX: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; SameSite=Lax";
+pub(super) const HOST: &str = "app.example.com";
+pub(super) const NONE: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; Secure; HttpOnly; SameSite=None";
+pub(super) const LAX: &str = "sid=3f9a8b7c6d5e4f3a2b1c; Path=/; SameSite=Lax";
 
 /// What a server gets, how many came before it, and whether it is after the
 /// change that a test makes to the server.
@@ -43,7 +43,7 @@ impl Asked<'_> {
 
 type Shop = fn(&Asked) -> Response;
 
-fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+pub(super) fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
     let pair = |(name, value): &(&'static str, &str)| {
         (
             name.parse::<axum::http::HeaderName>().unwrap(),
@@ -228,6 +228,7 @@ impl Site {
 
     async fn asked(&self, id: Uuid, preview: bool) -> Result<Value, String> {
         let asked = TryOtherSite {
+            ask_only: false,
             session_id: self.app.session.id(),
             request: id.to_string(),
             preview,
@@ -286,7 +287,7 @@ impl Site {
 }
 
 /// `{random}` stands for a name that nobody can guess.
-fn matches(says: &str, pattern: &str) -> bool {
+pub(super) fn matches(says: &str, pattern: &str) -> bool {
     let pattern = regex::escape(pattern).replace(r"\{random\}", "k[0-9a-f]{15}");
     regex::Regex::new(&format!("^{pattern}$"))
         .unwrap()
@@ -819,13 +820,14 @@ async fn it_is_for_a_request_that_a_browser_signs_in() {
     }
     let id = site.captured("/api/me", &[("cookie", ADA)], None).await;
     let session = &site.app.session;
-    for (method, status) in [("POST", 200), ("HEAD", 200), ("GET", 302), ("GET", 403)] {
+    for (method, status) in [("POST", 302), ("HEAD", 200), ("GET", 302), ("GET", 403)] {
         let mut record = session.store.get(id).await.unwrap();
         (record.id, record.method, record.status) =
             (Uuid::new_v4(), method.to_string(), Some(status));
         let id = record.id;
         session.store.insert(record).await;
-        let why = "This is for a GET or a WebSocket that got its answer.".to_string();
+        let why = "This is for a GET, POST, PUT, PATCH, DELETE or a WebSocket that got its answer.";
+        let why = why.to_string();
         assert_eq!(site.asked(id, false).await, Err(why), "{method} {status}");
     }
     let update = RuntimeSettingsUpdate {
@@ -2681,6 +2683,7 @@ async fn a_handshake_has_the_guards_of_replay() {
 async fn a_request_from_before_goes_on_as_the_same_account() {
     let (app, id, seen) = from_before(|_| "an order".into_response()).await;
     let asked = TryOtherSite {
+        ask_only: false,
         session_id: app.session.id(),
         request: id.to_string(),
         preview: false,
@@ -2697,6 +2700,7 @@ async fn a_request_from_before_goes_on_as_the_same_account() {
 async fn a_check_that_ends_signed_out_names_the_newer_sign_in() {
     let (app, id, says) = with_a_newer_one().await;
     let asked = TryOtherSite {
+        ask_only: false,
         session_id: app.session.id(),
         request: id.to_string(),
         preview: false,
