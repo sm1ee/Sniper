@@ -95,8 +95,8 @@ struct Found<'a> {
     place: Place,
 }
 
-/// What names an element beside its own name: `<param name="pin">`, and what stands in it
-/// or beside it, `<name>pin</name><value>4711</value>`.
+/// What names an element beside its own name: `<param name="pin">`, and what stands beside
+/// it, `<name>pin</name><value>4711</value>` and `<key>pin</key><string>4711</string>`.
 struct Label {
     /// The place of its word in `WORDS`.
     word: usize,
@@ -179,27 +179,27 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     let soap_body = elements.iter().position(is_its_body);
     let asks_for = elements.iter().find(|it| it.within == soap_body);
 
+    let upwards = |at: usize| std::iter::successors(Some(at), |at| elements[*at].within);
+    let word_at = |at: &usize| word_of(elements[*at].name).filter(|it| *it > 0);
     // Those that an element has, and those that stand in it, with the element of each.
     let mut own: HashMap<usize, Vec<Label>> = HashMap::new();
     let mut within: HashMap<usize, Vec<(usize, Label)>> = HashMap::new();
     for it in &all {
-        let Element { name, within: of } = elements[it.element];
         let text = value(it);
         if text.is_empty() {
             continue;
         }
         let label = |word| Label { word, text };
-        match (it.attribute, of) {
-            (Some(name), _) => {
-                let its = own.entry(it.element).or_default();
-                its.extend(word_of(name).map(label));
+        if let Some(name) = it.attribute {
+            let its = own.entry(it.element).or_default();
+            its.extend(word_of(name).map(label));
+        } else if let Some((at, word)) =
+            upwards(it.element).find_map(|at| Some((at, word_at(&at)?)))
+        {
+            // `<key><string>pin</string></key>` too.
+            if let Some(of) = elements[at].within {
+                within.entry(of).or_default().push((at, label(word)));
             }
-            (None, Some(of)) => {
-                let word = word_of(name).filter(|it| *it > 0);
-                let its = word.map(|word| (it.element, label(word)));
-                within.entry(of).or_default().extend(its);
-            }
-            _ => {}
         }
     }
     own.values_mut().for_each(|it| it.sort_by_key(|it| it.word));
@@ -209,14 +209,16 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         let from = its.partition_point(|(key, _)| *key < at);
         its.get(from.saturating_sub(1)).map(|(_, it)| it)
     };
-    // The last one says the most.
+    // The last one says the most. A `<name>` is that of a value, or it is one itself.
     let labels = |at: usize| {
         let its = |at: usize| own.get(&at).into_iter().flatten();
         let Element { name, within } = elements[at];
-        let within = within.filter(|_| is_a_value(name));
-        let of = within.into_iter().flat_map(its);
-        let beside = within.and_then(|_| beside(at));
-        its(at).chain(of).chain(beside).collect::<Vec<_>>()
+        if is_a_value(name) {
+            let of = within.into_iter().flat_map(its);
+            return its(at).chain(of).chain(beside(at)).collect::<Vec<_>>();
+        }
+        let key = beside(at).filter(|it| WORDS[it.word] == "key" && word_at(&at).is_none());
+        key.into_iter().chain(its(at)).collect()
     };
     let mut xml = Xml {
         found: Vec::new(),
@@ -226,8 +228,7 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         dtd: Some(dtd).filter(|it| !it.is_own),
     };
     for it in &all {
-        let mut chain: Vec<usize> =
-            std::iter::successors(Some(it.element), |at| elements[*at].within).collect();
+        let mut chain: Vec<usize> = upwards(it.element).collect();
         chain.reverse();
         let is_beside = is_soap && soap_body.is_none_or(|body| !chain.contains(&body));
         if is_soap {
@@ -245,41 +246,42 @@ fn values(body: &str) -> Result<Xml, &'static str> {
             let its = labels.iter().rfind(|it| it.word > 0);
             its.map(|it| it.text.clone())
         };
+        // What it is called by, and all that can be its name.
+        let attribute = it.attribute.map(local);
+        let own_name = attribute.unwrap_or(elements[it.element].name);
+        let mut its = labels(it.element);
+        its.retain(|_| attribute.is_none_or(is_a_value));
+        let label = naming(&its);
+        let is_only_a_value = is_a_value(own_name) && label.is_none();
         let (mut shown, mut said) = (Vec::new(), Vec::new());
-        for at in &chain {
+        for (depth, at) in chain.iter().enumerate() {
             let name = elements[*at].name;
-            let its = match it.attribute.is_some() && *at == it.element {
-                true => None,
-                false => naming(&labels(*at)),
-            };
-            shown.push(match &its {
+            let mut its = labels(*at);
+            if *at == it.element {
+                if attribute.is_none() {
+                    break;
+                }
+                its.retain(|_| !is_a_value(own_name) && word_of(own_name).is_none());
+            }
+            shown.push(match naming(&its).filter(|_| *at != it.element) {
                 Some(label) => format!("{name}[{label}]"),
                 None => name.to_string(),
             });
-            said.push(its.unwrap_or_else(|| name.to_string()));
-        }
-        // What it is called, and what else can be its name.
-        let mut its = labels(it.element);
-        let mut own = said.pop().unwrap_or_default();
-        let mut others = vec![elements[it.element].name];
-        if let Some(name) = it.attribute {
-            let is_prefixed = name.contains(':');
-            said.push(own);
-            its.retain(|_| is_a_value(name));
-            let name = local(name);
-            let label = naming(&its);
-            shown.push(match &label {
-                Some(label) => format!("@{name}[{label}]"),
-                None => format!("@{name}"),
-            });
-            (own, others) = (label.unwrap_or_else(|| name.to_string()), vec![name]);
-            if is_prefixed {
-                part = Part::Raw;
-                shown.drain(..shown.len() - 1);
-                said.clear();
+            if depth > 0 || is_beside || is_only_a_value {
+                said.push(name);
             }
+            said.extend(its.iter().map(|it| &*it.text));
         }
-        others.extend(its.iter().map(|it| &*it.text));
+        let sign = if attribute.is_some() { "@" } else { "" };
+        shown.push(match &label {
+            Some(label) => format!("{sign}{own_name}[{label}]"),
+            None => format!("{sign}{own_name}"),
+        });
+        if it.attribute.is_some_and(|it| it.contains(':')) {
+            part = Part::Raw;
+            shown.drain(..shown.len() - 1);
+            said.clear();
+        }
         let shown: Vec<_> = shown.join("/").chars().collect();
         let shown = match shown.len() > LONGEST_NAME {
             // The end says more.
@@ -290,12 +292,13 @@ fn values(body: &str) -> Result<Xml, &'static str> {
             false => shown.into_iter().collect(),
         };
         xml.shown.insert(it.at.start, shown);
-        let from = usize::from(!is_beside && !said.is_empty());
-        let name = |its: &str| {
-            let all = said[from..].iter().map(|it| &**it).chain([its]);
-            all.collect::<Vec<_>>().join(".")
-        };
-        let others = others.into_iter().filter(|it| **it != own);
+        let name = |its: &str| [&*said, &[its]].concat().join(".");
+        let own = label.unwrap_or_else(|| own_name.to_string());
+        let inner = within.get(&it.element).filter(|_| attribute.is_none());
+        let inner = inner.into_iter().flatten().map(|(_, it)| it);
+        let others = its.into_iter().chain(inner).map(|it| &*it.text);
+        let others = others.chain([own_name]);
+        let others = others.filter(|it| *it != own);
         let place = xml.found.len();
         xml.others.extend(others.map(|it| (place, name(it))));
         xml.found.push(Input {

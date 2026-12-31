@@ -479,6 +479,65 @@ fn an_attribute_takes_no_element_its_name() {
     assert_eq!(tried_and_hidden("text/xml", &body).0, "user/nick");
 }
 
+// The elements say what kind of a value they have, and what stands in front of them says
+// which one it is.
+#[test]
+fn a_key_names_what_stands_behind_it() {
+    let plist = |inner: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.example.com/a.dtd\"><plist version=\"1.0\"><dict>{inner}</dict></plist>"
+        )
+    };
+    let form = |inner: &str| format!("<Request>{inner}<q>shoe</q></Request>");
+    let cases = [
+        (
+            plist("<key>password</key><string>sunshine</string><key>username</key><string>bob</string>"),
+            "plist/@version plist/dict/key plist/dict/string[username]",
+        ),
+        (
+            plist("<key>q</key><string>shoe</string><key>logins</key><array><dict><key>pin</key><string>sunshine</string></dict></array>"),
+            "plist/@version plist/dict/key plist/dict/string[q] plist/dict/array[logins]/dict/key",
+        ),
+        (
+            form("<field name=\"password\"><text>sunshine</text></field><field name=\"to\"><text>Ada</text></field>"),
+            "Request/field/@name Request/field[to]/text Request/q",
+        ),
+        (
+            form("<Attribute Name=\"password\"><AttributeValue>sunshine</AttributeValue></Attribute>"),
+            "Request/Attribute/@Name Request/q",
+        ),
+        (
+            form("<password name=\"a\"><value>sunshine</value></password>"),
+            "Request/q",
+        ),
+        (
+            form("<property name=\"password\" text=\"sunshine\"/>"),
+            "Request/property/@name Request/q",
+        ),
+        // As .NET writes a dictionary.
+        (
+            form("<item><key><string>password</string></key><value><string>sunshine</string></value></item>"),
+            "Request/item/key/string Request/q",
+        ),
+        ("<password><value>sunshine</value></password>".into(), ""),
+        (
+            form("<param><name>password</name>sunshine</param>"),
+            "Request/param/name Request/q",
+        ),
+        // Not each `<name>` is one of a value: a price is not a code of the name `shoe`.
+        (
+            "<order><name>shoe</name><price>1200</price><password>sunshine</password></order>".into(),
+            "order/name order/price",
+        ),
+    ];
+    for (body, tried) in cases {
+        let (names, hidden) = tried_and_hidden("application/xml", &body);
+        assert_eq!(names, tried, "{body}");
+        assert!(hidden.contains(&"sunshine".into()), "{body}: {hidden:?}");
+    }
+}
+
 // The names are longer than the ones that a report had before the values were tried.
 #[test]
 fn a_password_is_hidden_wherever_its_element_stands() {
