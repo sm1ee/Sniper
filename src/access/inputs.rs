@@ -323,8 +323,11 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         it.map_err(|why| no_xml = Some(format!("the XML body ({why})")))
             .ok()
     });
-    let is_xml = xml.is_some();
+    let (is_xml, mut others) = (xml.is_some(), Vec::new());
     if let Some(xml) = xml {
+        let first = found.len();
+        others = xml.others;
+        others.iter_mut().for_each(|(at, _)| *at += first);
         found.extend(xml.found);
         (paths, asks_for, dtd) = (xml.shown, xml.asks_for, xml.dtd);
         no_xml = dtd
@@ -348,7 +351,14 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         // `login_username` too.
         matches!(&*name, "u" | "user") || name.ends_with("username")
     };
-    let has_user = found.iter().any(is_a_user);
+    // Each value under each name that it can have.
+    let others = others.into_iter().map(|(at, name)| {
+        let input = found[at].clone();
+        (at, Input { name, ..input })
+    });
+    let others: Vec<_> = others.collect();
+    let mut all = found.iter().chain(others.iter().map(|(_, it)| it));
+    let has_user = all.any(is_a_user);
     // What the document asks for says as much as the address.
     let whole = format!("{path}/{asks_for}");
     let accounts = Accounts {
@@ -359,16 +369,28 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         is_xml,
         fields,
     };
-    let is_left_out = |it: &Input| {
+    let is_named_so = |it: &Input| {
         let is_of_a_code =
             is_a_code_or_key(&it.name) || is_about_a_code(&whole) && can_be_a_code(&it.name);
         // As the report writes it: in JSON `key` and `code` are names of much else.
         let is_typed = matches!(it.part, Part::Query | Part::Form);
         !accounts.held(it, accounts::DEEP).is_empty()
-            || accounts.has_digits(it)
             || it.part != Part::Path && (is_of_a_code || tells(&it.name, &it.value, is_typed))
             || is_secret(&it.name, &it.value)
     };
+    // `<password id="1">` and `<field id="password">`: the name that tells a secret counts.
+    let says = |it: &Input| {
+        (
+            !accounts.held(it, accounts::DEEP).is_empty(),
+            is_named_so(it),
+        )
+    };
+    for (at, other) in others {
+        if says(&other) > says(&found[at]) {
+            found[at] = other;
+        }
+    }
+    let is_left_out = |it: &Input| is_named_so(it) || accounts.has_digits(it);
     // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in
     // on is none. `{"method":"auth.login"}` is one at any address.
     let says_so =

@@ -50,6 +50,8 @@ pub(super) struct Xml {
     /// what is `Part::Raw`: the header of SOAP is for whoever hands the message on, and an
     /// attribute with a prefix is for the parser.
     pub found: Vec<Input>,
+    /// Other names of these, by their place in `found`.
+    pub others: Vec<(usize, String)>,
     /// The path that each is shown by, by where it stands.
     pub shown: HashMap<usize, String>,
     /// The name of its element, and in SOAP of the one in the body: `LoginRequest`.
@@ -91,6 +93,25 @@ struct Found<'a> {
     attribute: Option<&'a str>,
     at: Range<usize>,
     place: Place,
+}
+
+/// What names an element beside its own name: `<param name="pin">`, and what stands in it
+/// or beside it, `<name>pin</name><value>4711</value>`.
+struct Label {
+    /// The place of its word in `WORDS`.
+    word: usize,
+    text: String,
+}
+
+/// The first tells which one it is of many, and the others what it is.
+const WORDS: [&str; 3] = ["id", "key", "name"];
+
+fn word_of(name: &str) -> Option<usize> {
+    WORDS.iter().position(|it| name.eq_ignore_ascii_case(it))
+}
+
+fn is_a_value(name: &str) -> bool {
+    name.eq_ignore_ascii_case("value")
 }
 
 fn local(name: &str) -> &str {
@@ -158,23 +179,48 @@ fn values(body: &str) -> Result<Xml, &'static str> {
     let soap_body = elements.iter().position(is_its_body);
     let asks_for = elements.iter().find(|it| it.within == soap_body);
 
-    // `<param name="pin">4711</param>` and `<member><name>pin</name><value>4711</value>`.
-    let mut labels = HashMap::new();
-    for word in ["id", "key", "name"] {
-        for it in &all {
-            let element = &elements[it.element];
-            let of = match it.attribute {
-                Some(name) => Some(it.element).filter(|_| name.eq_ignore_ascii_case(word)),
-                None => element
-                    .within
-                    .filter(|_| word != "id" && element.name.eq_ignore_ascii_case(word)),
-            };
-            // An ID tells which one it is of many.
-            of.map(|of| labels.insert(of, (value(it), word != "id")));
+    // Those that an element has, and those that stand in it, with the element of each.
+    let mut own: HashMap<usize, Vec<Label>> = HashMap::new();
+    let mut within: HashMap<usize, Vec<(usize, Label)>> = HashMap::new();
+    for it in &all {
+        let Element { name, within: of } = elements[it.element];
+        let text = value(it);
+        if text.is_empty() {
+            continue;
+        }
+        let label = |word| Label { word, text };
+        match (it.attribute, of) {
+            (Some(name), _) => {
+                let its = own.entry(it.element).or_default();
+                its.extend(word_of(name).map(label));
+            }
+            (None, Some(of)) => {
+                let word = word_of(name).filter(|it| *it > 0);
+                let its = word.map(|word| (it.element, label(word)));
+                within.entry(of).or_default().extend(its);
+            }
+            _ => {}
         }
     }
+    own.values_mut().for_each(|it| it.sort_by_key(|it| it.word));
+    // The one in front of an element, or else the first one behind it.
+    let beside = |at: usize| {
+        let its = within.get(&elements[at].within?)?;
+        let from = its.partition_point(|(key, _)| *key < at);
+        its.get(from.saturating_sub(1)).map(|(_, it)| it)
+    };
+    // The last one says the most.
+    let labels = |at: usize| {
+        let its = |at: usize| own.get(&at).into_iter().flatten();
+        let Element { name, within } = elements[at];
+        let within = within.filter(|_| is_a_value(name));
+        let of = within.into_iter().flat_map(its);
+        let beside = within.and_then(|_| beside(at));
+        its(at).chain(of).chain(beside).collect::<Vec<_>>()
+    };
     let mut xml = Xml {
         found: Vec::new(),
+        others: Vec::new(),
         shown: HashMap::new(),
         asks_for: asks_for.map_or("", |it| it.name).to_string(),
         dtd: Some(dtd).filter(|it| !it.is_own),
@@ -187,40 +233,53 @@ fn values(body: &str) -> Result<Xml, &'static str> {
         if is_soap {
             chain.retain(|at| *at != 0 && Some(*at) != soap_body);
         }
-        let mut parts: Vec<(String, String)> = Vec::new();
-        let mut add = |sign: &str, name: &str, label: Option<&(String, bool)>| {
-            let shown = match label {
-                Some((label, true)) => format!("{sign}{name}[{label}]"),
-                _ => format!("{sign}{name}"),
-            };
-            let said = label.map_or(name, |(label, _)| label);
-            parts.push((shown, said.to_string()));
-        };
-        for at in &chain {
-            let Element { name, within } = &elements[*at];
-            let is_own = it.attribute.is_none() && *at == it.element;
-            let is_a_value = name.eq_ignore_ascii_case("value");
-            let of_which = within.filter(|_| is_a_value).or(is_own.then_some(*at));
-            add("", name, of_which.and_then(|it| labels.get(&it)));
-        }
         let mut part = match is_beside {
             true => Part::Raw,
             false => Part::Xml(it.place),
         };
+        let is_a_namespace = |it: &str| it == "xmlns" || it.starts_with("xmlns:");
+        if it.attribute.is_some_and(is_a_namespace) {
+            continue;
+        }
+        let naming = |labels: &[&Label]| {
+            let its = labels.iter().rfind(|it| it.word > 0);
+            its.map(|it| it.text.clone())
+        };
+        let (mut shown, mut said) = (Vec::new(), Vec::new());
+        for at in &chain {
+            let name = elements[*at].name;
+            let its = match it.attribute.is_some() && *at == it.element {
+                true => None,
+                false => naming(&labels(*at)),
+            };
+            shown.push(match &its {
+                Some(label) => format!("{name}[{label}]"),
+                None => name.to_string(),
+            });
+            said.push(its.unwrap_or_else(|| name.to_string()));
+        }
+        // What it is called, and what else can be its name.
+        let mut its = labels(it.element);
+        let mut own = said.pop().unwrap_or_default();
+        let mut others = vec![elements[it.element].name];
         if let Some(name) = it.attribute {
-            if name == "xmlns" || name.starts_with("xmlns:") {
-                continue;
-            }
-            let of_which = name
-                .eq_ignore_ascii_case("value")
-                .then(|| labels.get(&it.element));
-            add("@", local(name), of_which.flatten());
-            if name.contains(':') {
+            let is_prefixed = name.contains(':');
+            said.push(own);
+            its.retain(|_| is_a_value(name));
+            let name = local(name);
+            let label = naming(&its);
+            shown.push(match &label {
+                Some(label) => format!("@{name}[{label}]"),
+                None => format!("@{name}"),
+            });
+            (own, others) = (label.unwrap_or_else(|| name.to_string()), vec![name]);
+            if is_prefixed {
                 part = Part::Raw;
-                parts.drain(..parts.len() - 1);
+                shown.drain(..shown.len() - 1);
+                said.clear();
             }
         }
-        let shown: Vec<_> = parts.iter().map(|(it, _)| &**it).collect();
+        others.extend(its.iter().map(|it| &*it.text));
         let shown: Vec<_> = shown.join("/").chars().collect();
         let shown = match shown.len() > LONGEST_NAME {
             // The end says more.
@@ -231,10 +290,16 @@ fn values(body: &str) -> Result<Xml, &'static str> {
             false => shown.into_iter().collect(),
         };
         xml.shown.insert(it.at.start, shown);
-        let from = usize::from(!is_beside && parts.len() > 1);
-        let said: Vec<_> = parts[from..].iter().map(|(_, it)| &**it).collect();
+        let from = usize::from(!is_beside && !said.is_empty());
+        let name = |its: &str| {
+            let all = said[from..].iter().map(|it| &**it).chain([its]);
+            all.collect::<Vec<_>>().join(".")
+        };
+        let others = others.into_iter().filter(|it| **it != own);
+        let place = xml.found.len();
+        xml.others.extend(others.map(|it| (place, name(it))));
         xml.found.push(Input {
-            name: said.join("."),
+            name: name(&own),
             part,
             at: it.at.clone(),
             value: value(it),

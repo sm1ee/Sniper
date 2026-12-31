@@ -426,6 +426,59 @@ fn a_password_in_a_text_is_seen_behind_a_line_break() {
     }
 }
 
+// Axis gives each element an `id`, and others number theirs.
+#[test]
+fn an_attribute_takes_no_element_its_name() {
+    let soap = |header: &str, inner: &str| {
+        format!(
+            "<s:Envelope {SOAP}><s:Header>{header}</s:Header><s:Body>{inner}</s:Body></s:Envelope>"
+        )
+    };
+    let user = |inner: &str| format!("<user><nick>bob</nick>{inner}</user>");
+    let cases = [
+        (user("<password id=\"1\">sunshine</password>"), "user/nick"),
+        (user("<password name=\"f2\">sunshine</password>"), "user/nick"),
+        (user("<password key=\"k2\">sunshine</password>"), "user/nick"),
+        (user("<password name=\"auth\">sunshine</password>"), "user/nick"),
+        (user("<pin id=\"p\">sunshine</pin>"), "user/nick"),
+        (user("<apiKey name=\"main\">sunshine</apiKey>"), "user/nick"),
+        (
+            user("<Credential name=\"bob\">sunshine</Credential>"),
+            "user/nick user/Credential/@name",
+        ),
+        (user("<field name=\"f1\" id=\"password\">sunshine</field>"), "user/nick user/field/@name user/field/@id"),
+        // Without a word, a value was gone where its element had an empty one.
+        (
+            "<user><password id=\"\">sunshine</password><item name=\"\">shoe</item></user>".into(),
+            "user/item/@name user/item",
+        ),
+        // `p` is one beside a user.
+        (
+            "<user><username id=\"u1\">bob</username><p>sunshine</p></user>".into(),
+            "user/username/@id user/username",
+        ),
+        (
+            "<LoginRequest><user id=\"1\">bob</user><word id=\"2\">sunshine</word></LoginRequest>".into(),
+            "LoginRequest/user/@id LoginRequest/user LoginRequest/word/@id",
+        ),
+        (
+            soap("", "<addUser><nick id=\"id0\">bob</nick><password id=\"id1\">sunshine</password></addUser>"),
+            "addUser/nick/@id addUser/nick",
+        ),
+        (
+            soap("<Security><Password Id=\"x\">sunshine</Password></Security>", "<Find><q>shoe</q></Find>"),
+            "Find/q",
+        ),
+    ];
+    for (body, tried) in cases {
+        let (names, hidden) = tried_and_hidden("text/xml", &body);
+        assert_eq!(names, tried, "{body}");
+        assert!(hidden.contains(&"sunshine".into()), "{body}: {hidden:?}");
+    }
+    let body = user("<token id=\"5\">eyJhbGciOi-x</token>");
+    assert_eq!(tried_and_hidden("text/xml", &body).0, "user/nick");
+}
+
 // The names are longer than the ones that a report had before the values were tried.
 #[test]
 fn a_password_is_hidden_wherever_its_element_stands() {
