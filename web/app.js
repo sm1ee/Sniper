@@ -36686,7 +36686,7 @@ function renderHeaderList(headers) {
       (header) => `
         <div class="header-row">
           <span>${escapeHtml(header.name)}</span>
-          <strong>${escapeHtml(header.value)}</strong>
+          <strong>${startOfValue(header.value)}</strong>
           ${headerSaid(header)}
         </div>
       `,
@@ -36694,10 +36694,18 @@ function renderHeaderList(headers) {
     .join("");
 }
 
+// The start of what a form can have, such as a photo: WebKit takes a second to
+// lay out 200 KB without a space, and 12 for twice that. Few headers are as long.
+function startOfValue(value, most = 8 * 1024) {
+  const text = String(value ?? "");
+  if (text.length <= most) return escapeHtml(text);
+  return `${escapeHtml(text.slice(0, most))}<span>… [first ${formatSize(most)} of ${formatSize(text.length)} shown]</span>`;
+}
+
 function headerSaid({ name, value }) {
   // What stands after the scheme of Authorization, or the value of a cookie that is set.
   const said = readableBase64(String(value).match(/^set-cookie$/i.test(name) ? /=([^;]*)/ : /^[\w-]+ +(\S+)$/)?.[1] ?? value);
-  return said ? `<p class="header-said"><b>Decoded</b> ${escapeHtml(said)}</p>` : "";
+  return said ? `<p class="header-said"><b>Decoded</b> ${startOfValue(said)}</p>` : "";
 }
 
 // What a value says that surely is Base64: JSON, or eight signs or more of plain
@@ -36759,11 +36767,13 @@ function renderInspectorValues({ path, request = {} } = {}, draw = (element, mar
     [els.formSection, isForm ? nameValuePairs(request.body_preview) : []],
     [els.cookiesSection, all("cookie").flatMap((value) => nameValuePairs(value, ";"))],
   ];
+  const most = 1000;
   for (const [section, pairs] of lists) {
     if (!section) continue;
     section.classList.toggle("hidden", !pairs.length);
     section.querySelector(".section-count").textContent = String(pairs.length);
-    draw(section.querySelector(".section-body"), pairs.length ? renderHeaderList(pairs) : "");
+    draw(section.querySelector(".section-body"), renderHeaderList(pairs.slice(0, most))
+      + (pairs.length > most ? `<p class="empty-copy">First ${most.toLocaleString()} of ${pairs.length.toLocaleString()} shown</p>` : ""));
   }
 }
 

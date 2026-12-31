@@ -53,7 +53,7 @@ test("words and random tokens are not taken for Base64", () => {
   assert.deepEqual(ids.flatMap((id) => [id.toString("hex"), id.toString("base64"), id.toString("base64url")]).filter((id) => readableBase64(id)), []);
 });
 
-const names = ["renderInspectorValues", "renderHeaderList", "headerSaid", "nameValuePairs", "readableBase64", "normalizedHeaders", "escapeHtml"];
+const names = ["renderInspectorValues", "renderHeaderList", "headerSaid", "nameValuePairs", "readableBase64", "normalizedHeaders", "escapeHtml", "startOfValue", "formatSize"];
 
 function values({ path, ...request }) {
   const section = () => ({ hidden: null, count: {}, body: {}, classList: { toggle(name, on) { assert.equal(name, "hidden"); this.on = on; } },
@@ -98,4 +98,25 @@ test("a header says it too: after the scheme, and in a cookie that the server se
   for (const [name, value] of [["Authorization", "Bearer 5d2e8f0a1b3c4d6e7f8091a2b3c4d5e6"], ["User-Agent", "curl/8.7.1"], ["Set-Cookie", "sid=alice; Path=/"], ["Accept", "*/*"], ["ETag", '"abc"']]) {
     assert.doesNotMatch(list(name, value), /header-said/, name);
   }
+});
+
+// WebKit takes 12 seconds to lay out 400 KB without a space, and the window
+// was gone at each start while the row was the newest.
+test("a long value shows its start and its size, and a long list its first rows", () => {
+  const form = (body_preview) => values({ path: "/upload", headers: [{ name: "content-type", value: "application/x-www-form-urlencoded" }], body_preview, body_encoding: "utf8" })[1];
+  const photo = "iVBORw0KGgo".repeat(40000);
+  const [count, shown] = form(`photo=${photo}&name=alice`);
+  assert.equal(count, "2");
+  assert.ok(shown.length < 20000, `${shown.length}`);
+  assert.match(shown, /<span>photo<\/span><strong>iVBORw0KGgo\w{8000,}<span>… \[first 8\.0 KB of 430 KB shown\]<\/span><\/strong><\/div>.*<strong>alice<\/strong>/);
+  // A header as long as servers take it is there in full.
+  const token = "t".repeat(8000), list = (value) => loadFunctions(names, globals).renderHeaderList([{ name: "Authorization", value }]);
+  assert.match(list(`Bearer ${token}`), new RegExp(`<strong>Bearer ${token}</strong>`));
+  // What a value says can be long too.
+  const said = list(b64(JSON.stringify({ photo: photo.slice(0, 40000) })));
+  assert.ok(said.length < 40000 && /header-said.*photo.*of 39 KB shown/s.test(said), `${said.length}`);
+  const [many, rows] = form("a=1&".repeat(5000));
+  assert.equal(many, "5000");
+  assert.equal(rows.match(/header-row/g).length, 1000);
+  assert.match(rows, /<p class="empty-copy">First 1,000 of 5,000 shown<\/p>$/);
 });
