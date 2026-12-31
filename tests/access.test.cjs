@@ -415,6 +415,15 @@ test("a session that is back on screen shows the check and the answer that were 
   assert.equal(f.controller.marked(), undefined);
 });
 
+test("the marked cell is brought into view beside the answers, which take half of the list", async (t) => {
+  const f = fixture({ checks: [{ ...summary(), rows: ROWS }] }), shown = [];
+  t.mock.method(Node.prototype, "scrollIntoView", () => shown.push(!f.get("accessDetail").hidden));
+  f.controller.setVisible(true);
+  await settle();
+  f.document.send("keydown", { key: "ArrowUp" });
+  assert.deepEqual(shown, [true]);
+});
+
 test("with nobody signed in asked, all is shown from the start", async () => {
   const rows = [row(4, "/news", { signed_out: answer("same", 300) })];
   const f = fixture({ checks: [{ ...summary({ accounts: [], stand_out: 0, ended: [] }), rows }] });

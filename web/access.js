@@ -380,9 +380,10 @@
       const has = column && answerAt(row, column)?.request;
       selected = { request, column: has ? column : columnOf(row, columns) };
       drawRows();
+      // First, as the answers take half of the list when they open.
+      compare();
       // By the row, which is wider than the list, it would go back to its left edge.
       els.Rows.querySelector(".access-open")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-      compare();
     }
 
     // The request of the answer that is marked.
