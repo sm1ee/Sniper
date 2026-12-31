@@ -32038,7 +32038,9 @@ function wireTabIndicator(strip) {
     // where the person scrolls it.
     if (active === shown) return;
     shown = active;
-    const left = active.offsetLeft, right = left + active.offsetWidth;
+    // The way back to a result stands over the end, with the space around it.
+    const back = [...strip.children].find((it) => it.id === "leftCheck")?.offsetWidth;
+    const left = active.offsetLeft, right = left + active.offsetWidth + (back ? back + 12 : 0);
     if (left < strip.scrollLeft) strip.scrollLeft = left;
     else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
   };
