@@ -15513,10 +15513,6 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
   if (!record?.id || getHistoryItem(record.id)) {
     return true;
   }
-  if (!canUseSequenceCursorForHistoryPaging()) {
-    showToast("Sort by # to show this older request.", "info", 4000);
-    return false;
-  }
   const beforeSequence = sequenceCursorAfter(record.sequence);
   if (!beforeSequence) {
     showToast("This request is older than the loaded list.", "info", 4000);
@@ -15525,8 +15521,9 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
 
   clearHistoryBackfill();
   const paging = state.historyPaging || (state.historyPaging = createHistoryPagingState());
-  const queryState = createHistoryQueryState();
-  const querySignature = historyQuerySignature(queryState);
+  // Only by number can the rows around it be asked for.
+  const queryState = { ...createHistoryQueryState(), sortKey: "index", sortDirection: "desc" };
+  let querySignature = historyQuerySignature();
   const generation = ++_historyPagingGeneration;
   const sessionId = currentSessionId();
   paging.generation = generation;
@@ -15546,6 +15543,12 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
       return false;
     }
 
+    if (!canUseSequenceCursorForHistoryPaging()) {
+      Object.assign(state, { sortKey: "index", sortDirection: "desc" });
+      paging.querySignature = querySignature = historyQuerySignature();
+      scheduleUiSettingsSave();
+      showToast("Sorted by # to show this request.", "info", 4000);
+    }
     replaceHistoryItemsForGap(pageItems, { newer: true });
     if (page.total != null) paging.total = page.total;
     if (page.filtered_total != null) paging.filteredTotal = page.filtered_total;

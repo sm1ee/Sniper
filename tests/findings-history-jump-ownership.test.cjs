@@ -282,9 +282,16 @@ test('loaded record jump needs no reveal page and preserves existing boundary-ke
   f.clickJump(); f.reads[0].resolve(response(record)); await tick();
   assert.equal(f.reads.length, 1); assert.equal(f.state.selectedId, record.id); assert.deepEqual(f.focuses, [record.id]);
 });
-for (const invalid of ['sort', 'sequence']) test(`current unavailable ${invalid} retains its explanatory toast`, async () => {
-  const f = fixture(); if (invalid === 'sort') f.state.sortKey = 'host';
-  f.clickJump(); f.reads[0].resolve(response(invalid === 'sequence' ? { ...record, sequence: -1 } : record)); await tick();
+test('a jump out of another order shows the request in that of #, and says so', async () => {
+  const f = fixture(); f.state.sortKey = 'host'; f.c.scheduleUiSettingsSave = () => {};
+  f.clickJump(); f.reads[0].resolve(response(record)); await tick();
+  f.reads[1].resolve(response({ items: [record], has_more: false })); await tick();
+  assert.equal(f.state.sortKey, 'index'); assert.equal(f.state.selectedId, record.id);
+  assert.deepEqual(f.focuses, [record.id]); assert.equal(f.toasts.length, 1); assert.equal(f.state.historyPaging.loading, false);
+});
+test('current unavailable sequence retains its explanatory toast', async () => {
+  const f = fixture();
+  f.clickJump(); f.reads[0].resolve(response({ ...record, sequence: -1 })); await tick();
   assert.equal(f.reads.length, 1); assert.equal(f.state.selectedId, null); assert.equal(f.toasts.length, 1);
 });
 test('generic page caller without an owner keeps current HTTP error feedback', async () => {

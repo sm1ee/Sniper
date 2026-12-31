@@ -51,7 +51,7 @@ function fixture({ total, sortKey = "index" }) {
   // the tie is broken by age.
   const server = { records: Array.from({ length: total }, (_, index) => record(total - index)), requests: [] };
   const dom = table();
-  const timers = [];
+  const timers = [], hidden = [];
   const state = {
     items: [], selectedId: null, selectedRecord: null, _itemsVersion: 0, sortKey, sortDirection, method: "", query: "",
     activeTool: "proxy", activeProxyTab: "http-history",
@@ -83,7 +83,7 @@ function fixture({ total, sortKey = "index" }) {
     fetch: async (query) => {
       const { offset = 0, limit, beforeSequence = null, afterSequence = null } = query;
       server.requests.push({ offset, limit, beforeSequence, afterSequence });
-      const all = server.records;
+      const all = server.records.filter((row) => row.sequence !== server.hidden);
       const inRange = all.filter((row) => (beforeSequence == null || row.sequence < beforeSequence)
         && (afterSequence == null || row.sequence > afterSequence));
       // Newer rows are the ones next to the cursor, not the newest of all.
@@ -106,9 +106,10 @@ function fixture({ total, sortKey = "index" }) {
     precomputeItemIndexes: () => c.rebuildHistoryItemIndex(), renderEmptyDetail: noop, showToast: noop,
     summaryMatchesActiveHistoryFilters: () => true, canReuseSelectedHistoryRecord: () => true,
     selectHistoryTransaction: async (id) => { state.selectedId = id; }, loadTransactionDetail: async () => null,
-    currentSessionId: () => "session-a", createHistoryQueryState: () => ({ query: state.query }),
-    historyQuerySignature: (query = { query: state.query }) => JSON.stringify(query),
-    isCurrentHistoryQuerySignature: (signature) => signature === JSON.stringify({ query: state.query }),
+    showHiddenByFilter: ({ id }) => hidden.push(id), scheduleUiSettingsSave: noop,
+    currentSessionId: () => "session-a", createHistoryQueryState: () => ({ query: state.query, sortKey: state.sortKey, sortDirection: state.sortDirection }),
+    historyQuerySignature: (query = c.createHistoryQueryState()) => JSON.stringify(query),
+    isCurrentHistoryQuerySignature: (signature) => signature === c.historyQuerySignature(),
   });
   const settle = async () => {
     for (let round = 0; round < 40; round += 1) {
@@ -164,7 +165,7 @@ function fixture({ total, sortKey = "index" }) {
     const gap = shown.findIndex((sequence, index) => sequence !== all[from + index]);
     assert.equal(gap, -1, `#${shown[gap]} stands directly under #${shown[gap - 1]}`);
   }
-  return { c, state, server, dom, settle, ids, top, scrollTo, scrollPastFirstPages, scrollToNewest, capture, captureMeanwhile, update, assertNoGap };
+  return { c, state, server, hidden, dom, settle, ids, top, scrollTo, scrollPastFirstPages, scrollToNewest, capture, captureMeanwhile, update, assertNoGap };
 }
 
 test("the list keeps two pages, and the server gives that many in one answer", () => {
@@ -229,6 +230,28 @@ test("a new request does not move the rows somebody reads, and shows at the top"
   assert.equal(f.dom.shell.scrollTop, 54 * ROW + 4);
   await f.scrollTo(0);
   assert.equal(f.top(), 305);
+});
+
+test("a jump out of another order goes back to that of #, but not for a request that a filter hides", async () => {
+  const f = fixture({ total: 2300, sortKey: "host" });
+  await f.c.loadTransactions();
+  await f.settle();
+  f.state.selectedId = "r40";
+  assert.equal(f.ids().includes(40), false);
+  f.server.hidden = 40;
+  assert.equal(await f.c.ensureHistoryWindowContainsRecord(record(40)), false);
+  assert.deepEqual(f.hidden, ["r40"]);
+  assert.equal(f.state.sortKey, "host");
+  f.server.hidden = null;
+  f.state.selectedId = "r40";
+  assert.equal(await f.c.ensureHistoryWindowContainsRecord(record(40)), true);
+  await f.settle();
+  assert.deepEqual([f.state.sortKey, f.state.sortDirection], ["index", "desc"]);
+  assert.ok(f.ids().includes(40));
+  assert.equal(f.state.selectedId, "r40");
+  f.assertNoGap();
+  await f.scrollToNewest();
+  assert.equal(f.top(), 2300);
 });
 
 test("a jump to an old request leaves out nothing around it", async () => {
