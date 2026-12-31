@@ -11867,7 +11867,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
     return sections ? `<div class="dashboard-detail-grid">${sections}</div>`
-      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet: hosts, notes, scans and findings appear here as you work.</p>';
+      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Hosts, notes, scans and findings appear here as you work.</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -22547,7 +22547,7 @@ function renderTarget() {
           `;
         })
         .join("")
-    : state.targetSiteMap ? "<p class=\"empty-copy\">No hosts yet: one appears here once a request to it is captured.</p>" : "";
+    : state.targetSiteMap ? "<p class=\"empty-copy\">No hosts yet: one appears here once a page or an app sends a request to it.</p>" : "";
   // The site map is read again every 1.2 seconds, and most reads change
   // nothing that is drawn. Writing the same tree again made every node new.
   // A tree drawn for another session, or for none, is replaced even when its

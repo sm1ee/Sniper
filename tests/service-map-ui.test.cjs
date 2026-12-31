@@ -927,6 +927,24 @@ test('a current empty snapshot clears anchor mode and its count notices', async 
   assert.doesNotMatch(boundsText(f), /known direct neighbors/);
 });
 
+// After Open browser HTTP had one request, the browser's own, and the Map told
+// the person to change a filter that was not set.
+test('an empty Map says what it leaves out, and to change a search only where there is one', async () => {
+  const f = fixture(), says = () => f.els.canvas.innerHTML.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  assert.equal(says(), '', 'nothing was read yet');
+  const ofTheBrowser = snapshot([]);
+  ofTheBrowser.snapshot.filtered_rows = 1;
+  await f.load(ofTheBrowser);
+  assert.equal(says(), 'No requests to show The Map leaves out what a browser sends by itself and what its filter hides.');
+  assert.match(f.els.catalog.innerHTML, />No endpoints</);
+  f.state.query = 'example'; f.controller.render?.();
+  await f.load(ofTheBrowser);
+  assert.equal(says(), 'No matching origins Change the origin search, the filters or In scope.');
+  f.state.query = '';
+  await f.load(snapshot([]));
+  assert.equal(says(), 'No requests yet: a host appears here once a page or an app sends a request to it.');
+});
+
 // The row that was pressed went with its list, and the focus with it.
 test('Enter on an endpoint puts the focus on Details, in the list of a site and in that of all', async () => {
   const went = [], f = fixture({ goOnHere: to => went.push(to) }), selected = { name: 'Details' };

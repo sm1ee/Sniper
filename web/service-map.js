@@ -3765,7 +3765,7 @@
       if (snapshot) {
         status = `${count(snapshot.considered_rows).toLocaleString()} of ${count(snapshot.retained_rows).toLocaleString()} requests read`;
         if (snapshot.complete !== true) status += ` · Incomplete: ${leftOut(snapshot) || "a limit was reached"}`;
-        for (const [rows, why] of [[snapshot.filtered_rows, "hidden by the filter"], [snapshot.excluded_rows, "excluded"], [snapshot.omitted_rows, "omitted"]]) {
+        for (const [rows, why] of [[snapshot.filtered_rows, "hidden"], [snapshot.excluded_rows, "excluded"], [snapshot.omitted_rows, "omitted"]]) {
           if (count(rows)) status += ` · ${count(rows).toLocaleString()} ${why}`;
         }
         if (snapshot.oldest_considered_at && snapshot.latest_considered_at) {
@@ -3975,8 +3975,9 @@
           els.graphBounds.textContent = [`0 / ${direct.neighbors.length} known direct neighbors shown`, "Pinned anchor is hidden from the map; direct mode retained.", selectionNotice].filter(Boolean).join(" · ");
           return;
         }
-        const loading = state.loading && !state.snapshot, filtered = isFiltered();
-        replace(els.canvas, `<div class="service-map-empty${loading ? ' is-loading" role="status' : ""}"><h3>${emptyText(filtered && "No matching origins")}</h3>${filtered && !loading ? "<p>Change the origin search, the filters or In scope.</p>" : ""}</div>`);
+        const loading = state.loading && !state.snapshot, searched = isSearched(), hidden = !searched && hiddenRows();
+        const why = searched ? "Change the origin search, the filters or In scope." : hidden ? "The Map leaves out what a browser sends by itself and what its filter hides." : "";
+        replace(els.canvas, `<div class="service-map-empty${loading ? ' is-loading" role="status' : ""}"><h3>${emptyText(searched ? "No matching origins" : hidden && "No requests to show")}</h3>${why && !loading ? `<p>${why}</p>` : ""}</div>`);
         els.graphBounds.textContent = ["0 matching origins", untyped ? `${untyped} with no typed response hidden` : "", stages.queryHidden ? `${stages.queryHidden} hidden by query` : "", stages.productHidden ? `${stages.productHidden} hidden by products/versions` : "", state.anchorOrigin ? "Direct relations will resume after a fresh snapshot verifies the pinned origin." : state.modeNotice, selectionNotice].filter(Boolean).join(" · ");
         return;
       }
@@ -4157,8 +4158,10 @@
       || doc?.activeElement?.dataset?.serviceFocus?.startsWith(`${place}:`);
     // What a map or a list of endpoints without a row says of itself.
     const emptyText = (filtered) => state.loading && !state.snapshot ? "Reading captured requests…"
-      : state.error && !state.snapshot ? "Service map unavailable" : filtered || "No requests yet: a host appears here once a request to it is captured.";
-    const isFiltered = () => count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
+      : state.error && !state.snapshot ? "Service map unavailable" : filtered || (state.snapshot ? "No requests yet: a host appears here once a page or an app sends a request to it." : "");
+    const isSearched = () => state.query || state.scopeOnly || state.productId || state.productVersion;
+    // By the filter, or as a browser's own, which the Map never has: one number.
+    const hiddenRows = () => count(state.snapshot?.snapshot.filtered_rows);
     function endpointFiltersMarkup(place, loaded) {
       if (!filtersEndpoints(place, loaded)) return "";
       const methods = new Set(loadedEndpointEntries(state.snapshot?.origins || [], false).map(({ endpoint }) => endpoint.method));
@@ -4576,7 +4579,7 @@
         // An origin once, above its rows, and again at the top of a page.
         const { origin } = unit.members[0].origin;
         return `${origin === shown[at - 1]?.members[0].origin.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(origin)}">${escape(origin)}</h4>`}${endpointUnitMarkup(unit)}`;
-      }).join("") || `<p class="empty-copy">${emptyText(loaded.length || isFiltered() ? "No endpoints match" : state.snapshot?.origins.length && "No endpoints")}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
+      }).join("") || `<p class="empty-copy">${emptyText(loaded.length || isSearched() ? "No endpoints match" : (state.snapshot?.origins.length || hiddenRows()) && "No endpoints")}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
     }
     function render() {
       if (destroyed) return;
