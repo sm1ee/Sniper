@@ -117,7 +117,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findings 与事件日志
 
-除 `findings add`、`retest`、`check-inputs`、`guess-parameters`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+除 `findings add`、`retest`、`check-inputs`、`guess-parameters`、`edit`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
 
 `findings report` 以 Markdown 输出发现项，内容与 [Findings](http-debugging.md#findings-in-the-history) 中的 **Copy report** 相同。从名称看用于登录的值会替换为 `[hidden]`；文件、机密或错误的正文会略去。
 

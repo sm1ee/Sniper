@@ -197,8 +197,8 @@ la respuesta está en `error.details.record` (`error.details.attack` con
 ## Hallazgos y registro de eventos
 
 Los comandos `findings` y `event-log`, salvo `findings add`, `retest`,
-`check-inputs`, `guess-parameters`, `hide` y `unhide`, solo leen y no necesitan
-`--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
+`check-inputs`, `guess-parameters`, `edit`, `hide` y `unhide`, solo leen y no
+necesitan `--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
 ella; `call` devuelve el ID usado en `meta.session_id`. Las listas devuelven las
 100 entradas más recientes por defecto, `--limit` debe ser positivo y no hay
 paginación. `findings get` devuelve la evidencia tal como se capturó, sin

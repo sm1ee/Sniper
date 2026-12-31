@@ -1055,7 +1055,7 @@ out from.
 
 - Where the server lets none through, a browser does not send the write, and neither does
   Sniper. Only a POST with a form or plain text and no header of the app needs no question,
-  and goes out in any case.
+  and goes out whatever the server answers.
 - A page can send any other POST in that way too: as plain text, and without the headers of
   the app. Whether the server takes that was not tried, so the result is unclear.
 - The write keeps all that it has, as without what names the thing it could change more
@@ -1071,7 +1071,7 @@ out from.
 - A token in the address, the body or a header, such as `X-CSRF-Token`, goes along too. The
   result is unclear then, and names it, as such a page has to know it.
 
-**Leave the POST out** asks by OPTIONS alone. An origin that is let through is a lead then,
+**Leave the POST out**, or the PUT and so on, asks by OPTIONS alone. An origin that is let through is a lead then,
 and no finding. The result is about the answer. Whether the write took effect is
 [Check change](#as-another-site).
 
@@ -1174,7 +1174,7 @@ The request as it is goes out three times, or six where the page changes by itse
 to seven times more after a reaction. For each value at most 18 requests go out in which
 it is changed, 22 in a sign-in with a password, and more where it is tried as a path (16),
 a redirect (11), a header (3) or an address at your OAST server (2, one more for the check,
-and four where it was called). An XML body gets up to 11 more, and 3 to 7 on top while OAST
+and four more where it was called). An XML body gets up to 11 more, and 3 to 7 on top while OAST
 is on. A request that can change data, names a user or has a password, a code or a key goes
 out as it is once more after each two of these.
 

@@ -1309,7 +1309,7 @@ y hasta siete veces más después de una reacción. Por cada valor salen como
 máximo 18 peticiones con ese valor cambiado, o 22 en un inicio de sesión con
 contraseña, y más si se prueba como una ruta (16), una redirección (11), una
 cabecera (3) o una dirección de tu servidor OAST (2, una más para toda la
-comprobación, y cuatro si el servidor la llamó). Con un cuerpo XML salen hasta
+comprobación, y cuatro más si el servidor la llamó). Con un cuerpo XML salen hasta
 11 más, y otras 3 a 7 si OAST está activado. Una petición que puede cambiar
 datos, nombra a un usuario o lleva una contraseña, un código o una clave sale
 además una vez sin cambios después de cada dos de esas peticiones.

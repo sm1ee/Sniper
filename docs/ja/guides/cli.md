@@ -117,7 +117,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findingsとイベントログ
 
-`findings` と `event-log` コマンドは、`findings add`、`retest`、`check-inputs`、`guess-parameters`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
+`findings` と `event-log` コマンドは、`findings add`、`retest`、`check-inputs`、`guess-parameters`、`edit`、`hide`、`unhide` を除いて読み取りだけのため `--yes` は不要です。既定ではアクティブセッションを読み、`--session-id <uuid>` を付けると切り替えずに別セッションを読めます。`call` 実行時は使用したIDが `meta.session_id` に返ります。一覧は既定で最新100件を返し、`--limit` は正の整数である必要があります（ページングはありません）。`findings get` はキャプチャ時の根拠をマスクせずそのまま返すため、エージェントへ渡す前や保存前に内容を確認してください。
 
 `findings report` は検出結果をMarkdownで出力します。内容は [Findings](http-debugging.md#findings-in-the-history) の **Copy report** と同じです。サインインに使うと名前から分かる値は `[hidden]` に置き換わり、ファイル、シークレット、エラーのボディは省かれます。
 

@@ -185,7 +185,7 @@ with `--async`). Do not send it again for that.
 ## Findings and the event log
 
 The `findings` and `event-log` commands but `findings add`, `retest`, `check-inputs`,
-`guess-parameters`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
+`guess-parameters`, `edit`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
