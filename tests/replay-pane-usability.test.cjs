@@ -31,7 +31,7 @@ function setup() {
   f.els.replayRequestCM = elementFromHtml("replayRequestCM");
   f.els.replayResponseCM = elementFromHtml("replayResponseCM");
   Object.assign(f.context, {
-    _replayResponseCMView: null, _replayResponseCMMode: null, syncReplayResponsePreview() {},
+    _replayResponseCMView: null, _replayResponseCMMode: null, _replayResponseShown: null, replayResponsePlaces: new Map(), syncReplayResponsePreview() {},
   });
   vm.runInContext(source("renderReplayResponseView"), f.context);
   vm.runInContext("globalThis.TestCodeView = SniperCodeView;", f.context);

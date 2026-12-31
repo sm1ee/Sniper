@@ -21278,6 +21278,10 @@ function syncFuzzerRequestHighlightScroll() {
 
 let _replayResponseCMView = null;
 let _replayResponseCMMode = null;
+// Where the response of a tab was read, for each of its views. A request is sent
+// again to look at one place of the answer.
+const replayResponsePlaces = new Map();
+let _replayResponseShown = null;
 function renderReplayResponseView(text) {
   // Use CodeMirror if container exists
   if (els.replayResponseCM) {
@@ -21288,6 +21292,10 @@ function renderReplayResponseView(text) {
     else _replaySources?.hide();
     // Each file has an editor of its own, which begins at the first line.
     const cmMode = source ? `source ${source.name}` : mode === "hex" ? "hex" : mode === "diff" ? "diff" : "http";
+    const read = _replayResponseCMView?.view.scrollDOM;
+    if (_replayResponseShown && read?.clientHeight) {
+      replayResponsePlaces.set(_replayResponseShown.key, { kind: _replayResponseShown.kind, top: read.scrollTop });
+    }
     // Recreate if mode changed
     if (_replayResponseCMView && _replayResponseCMMode !== cmMode) {
       _replayResponseCMView.destroy();
@@ -21306,6 +21314,10 @@ function renderReplayResponseView(text) {
     // Apply search
     const query = state.replayMessageSearch?.response || "";
     _replayResponseCMView.applySearch(query);
+    // Another status or type is news, and the first line says it.
+    _replayResponseShown = record ? { key: `${tab.id} ${mode} ${cmMode}`, kind: `${record.status} ${record.response?.content_type}` } : null;
+    const place = replayResponsePlaces.get(_replayResponseShown?.key);
+    if (place && place.kind === _replayResponseShown.kind) _replayResponseCMView.view.scrollDOM.scrollTop = place.top;
   } else if (els.replayResponseView) {
     // Fallback to legacy
     const mode = state.replayMessageViews.response;

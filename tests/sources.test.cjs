@@ -384,6 +384,7 @@ test("Replay's response has the same list, only where the answer has a source ma
     show(record) { lists.push(record.id); return this.now; }, hide() { lists.push("hidden"); }, now: { text: "Loading the files…", name: "" },
   };
   class CodeView {
+    view = { scrollDOM: {} };
     constructor(_container, options) { made.push(options.sourceName ?? "message"); }
     setContent(text) { this.text = text; }
     applySearch() { return {}; }

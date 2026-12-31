@@ -45,6 +45,7 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["shownHistoryResponseView", "historyHasSources", "historySources", "shownStart"].filter(name => !(name in globals))])];
     context.LONGEST_SHOWN_BODY ??= 10 * 1024 * 1024;
   }
+  if (names.includes("renderReplayResponseView")) context.replayResponsePlaces ??= new Map(), context._replayResponseShown ??= null;
   // Replay's response has the same list.
   if (names.some(name => ["renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "renderReplayResponseView", "renderReplayViewTabs", "syncReplayResponsePreview", "replayChangesHost"].includes(name))) {
     names = [...new Set([...names, ...["shownReplayResponseView", "shownResponseView", "responseRenders", "replaySources", "shownStart"].filter(name => !(name in globals))])];
