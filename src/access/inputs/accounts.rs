@@ -3,6 +3,7 @@
 //! stands, and nothing goes out with another one than the captured one. Whether that is
 //! still right the person says, by a yes of its own, and then the server.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use url::{Position, Url};
 
 use super::{moves::leads_to, operators::chooses, reaches::address, *};
@@ -133,6 +134,7 @@ pub(crate) fn secrets_to_hide(
     let mut asks = captured.editable_request();
     let mut secrets = inputs(&asks, captured.graphql.is_some(), fields).secrets;
     secrets.extend(codes_of_links(&asks.path));
+    secrets.extend(basic_passwords(&captured.request.headers));
     let Some(own) = address(captured) else {
         return secrets;
     };
@@ -154,6 +156,19 @@ pub(crate) fn secrets_to_hide(
     secrets
 }
 
+/// The password in `Authorization: Basic`, which a page can say again as it is.
+fn basic_passwords(headers: &[HeaderRecord]) -> impl Iterator<Item = Secret> + '_ {
+    headers.iter().filter_map(|header| {
+        let (scheme, value) = header.value.split_once(' ')?;
+        let is_one = header.name.to_ascii_lowercase().ends_with("authorization")
+            && scheme.eq_ignore_ascii_case("basic");
+        let signs_in = STANDARD.decode(value.trim()).ok().filter(|_| is_one)?;
+        let signs_in = String::from_utf8(signs_in).ok()?;
+        let (_, password) = signs_in.split_once(':')?;
+        Some(to_hide(password.into()))
+    })
+}
+
 /// The code in `/passwords/<code>/edit` of Rails and in `/users/confirm/<code>`. The path of
 /// an order that is confirmed can look so too, and a check tries that one.
 fn codes_of_links(address: &str) -> Vec<Secret> {
@@ -165,12 +180,16 @@ fn codes_of_links(address: &str) -> Vec<Secret> {
         is_behind |= part.contains("passw") || part.contains("confirm");
         is_one
     });
-    let code = |it: &str| Secret {
+    codes.map(|it| to_hide(it.into())).collect()
+}
+
+/// A value that only has to be hidden.
+pub(crate) fn to_hide(value: String) -> Secret {
+    Secret {
         name: "token".into(),
-        value: it.into(),
+        value,
         locks: false,
-    };
-    codes.map(code).collect()
+    }
 }
 
 /// An address without them, as a finding has it: the page or the place tells some of them,

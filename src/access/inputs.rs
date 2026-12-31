@@ -70,7 +70,8 @@ mod xml;
 use accounts::{came_again, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
 pub(crate) use accounts::{
-    hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
+    hide, is_of_an_account, password_fields, secrets_to_hide, to_hide, without, PasswordFields,
+    Secret,
 };
 pub(crate) use addresses::LOOK_AGAIN;
 use entities::{Came as OfEntities, Entities};
