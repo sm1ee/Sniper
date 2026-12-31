@@ -223,7 +223,7 @@ pub(super) async fn check(
     let definition = steps.definition.clone();
     let run = sequence::run_sequence(its_state, its_session, definition, agent, Some(caller));
     let run = run.await.map_err(|error| error.to_string())?;
-    let row = steps.row_of(&run)?;
+    let (row, results) = (steps.row_of(&run)?, &run.step_results);
     let record = session.store.get(row).await.ok_or(NO_ROW)?;
     // It takes a value from this answer too, and one without the bug can lack that.
     if record.response.is_none() {
@@ -244,12 +244,20 @@ pub(super) async fn check(
     let signed_out = plan.is_signed_out(&record);
     if !shows && !signed_out {
         not_out_of_a_cache(plan.was.as_ref(), &[&record])?;
+        // One that somebody took out can be what the bug needs.
+        let went = |it: &StepBefore| results.iter().any(|sent| sent.step_id == it.step_id);
+        if let Some(at) = known.before.iter().position(|it| !went(it)) {
+            return Err(format!(
+                "The sequence no longer has step {} of this finding before it. {SAYS_NOTHING}",
+                at + 1
+            ));
+        }
     }
     let status = record.status.map(|status| status.to_string());
     let first = agent.is_some() && known.last.is_none();
     let reproduced = usize::from(shows);
     let (result, says) = outcome(first, None, (reproduced, 1), status, false, signed_out);
-    let sent = run.step_results.iter().filter_map(|it| it.transaction_id);
+    let sent = results.iter().filter_map(|it| it.transaction_id);
     let mut before: Vec<_> = sent.collect();
     let sent = before.len();
     before.pop();

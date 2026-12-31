@@ -494,6 +494,32 @@ async fn only_the_steps_that_the_person_was_shown_go_out() {
     assert_eq!(it.seen().len(), 2);
 }
 
+/// The bug needs that step, so an answer without it is no news of the bug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_without_a_step_of_the_finding_says_nothing_of_it() {
+    let it = Fixture::start().await;
+    let mut sequence = it.checkout();
+    sequence["steps"][1]["request"]["path"] = json!("/orders/7");
+    let id = it.found(&sequence).await;
+    it.retest(None, id, "").await.unwrap();
+    let steps = sequence["steps"].as_array_mut().unwrap();
+    let first = steps.remove(0);
+    it.save(&sequence).await;
+    // It needs that one no more.
+    let told = it.retest(None, id, "").await.unwrap();
+    assert_eq!(told["says"], "Still there");
+
+    it.shop_says("/orders/7", says(200, "{}"));
+    let why = "The sequence no longer has step 1 of this finding before it. This says nothing \
+               of the finding.";
+    assert_eq!(it.retest(None, id, "").await.unwrap_err(), why);
+    let steps = sequence["steps"].as_array_mut().unwrap();
+    steps.insert(1, first);
+    it.save(&sequence).await;
+    assert_eq!(it.retest(None, id, "").await.unwrap_err(), why);
+    assert_eq!(it.finding(id).await["steps"]["last"]["says"], "Still there");
+}
+
 /// Each of these is another answer than the bug, and none of them says that it is
 /// not there. What was known stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
