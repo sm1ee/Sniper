@@ -109,7 +109,7 @@ async fn with_a_doctype(app: &App) -> usize {
 
 #[tokio::test]
 async fn a_parser_that_opens_an_entity_is_told_with_its_proof() {
-    let cases: [(&str, Shop, &str); 5] = [
+    let cases: [(&str, Shop, &str); 4] = [
         (
             "a file that comes back",
             |values, _| {
@@ -146,17 +146,6 @@ async fn a_parser_that_opens_an_entity_is_told_with_its_proof() {
                 (parsed(&body, opens).0, hello())
             },
             " (HTTP callback at ",
-        ),
-        (
-            "a look-up alone",
-            |values, _| {
-                let opens = Opens {
-                    dns: true,
-                    ..Opens::default()
-                };
-                (parsed(&values[""], opens).0, hello())
-            },
-            " (DNS callback at ",
         ),
         (
             "a filter looks up each host, and the parser opens one",
@@ -201,6 +190,33 @@ async fn a_parser_that_opens_an_entity_is_told_with_its_proof() {
     }
 }
 
+// To tell an address of its own net, a parser looks the host up, and then it refuses.
+#[tokio::test]
+async fn a_look_up_shows_no_entity_that_was_opened() {
+    let shop: Shop = |values, _| {
+        let opens = Opens {
+            dns: true,
+            ..Opens::default()
+        };
+        (parsed(&values[""], opens).0, hello())
+    };
+    let (app, _heard) = serve(shop, false).await;
+    let id = asks(&app, BODY).await;
+    let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
+    let found = listed(&app).await;
+    assert_eq!(found.len(), 1, "{answer} {found:?}");
+    let title = "Server looks up a host from an entity of XML";
+    assert_eq!(
+        (&*found[0].title, &found[0].severity),
+        (title, &Severity::Low)
+    );
+    let detail = &found[0].detail;
+    assert!(
+        detail.starts_with(&format!("{title} (DNS callback at ")),
+        "{detail}"
+    );
+}
+
 #[tokio::test]
 async fn a_file_that_an_entity_opened_can_be_checked_again() {
     let shop: Shop = |values, _| {
@@ -227,7 +243,7 @@ async fn nothing_is_written_of_a_parser_in_doubt() {
     const NOTHING: &str = "Nothing reacted.";
     const CALLS: &str =
         "Nothing reacted. 1 value unclear: something calls each address that it sees.";
-    let cases: [(&str, Shop, &str, usize); 11] = [
+    let cases: [(&str, Shop, &str, usize); 12] = [
         (
             "it refuses a DOCTYPE",
             |values, _| match values[""].contains("<!DOCTYPE") {
@@ -326,6 +342,18 @@ async fn nothing_is_written_of_a_parser_in_doubt() {
                 let url = Regex::new("SYSTEM \"(http://[^\"]+)").unwrap();
                 let all = url.captures_iter(&values[""]);
                 (all.map(|it| ("dns", it[1].to_string())).collect(), hello())
+            },
+            CALLS,
+            6,
+        ),
+        (
+            "a filter that reads the DTD and opens what it names",
+            |values, _| {
+                let comments = Regex::new("(?s)<!--.*?-->").unwrap();
+                let body = comments.replace_all(&values[""], "");
+                let url = Regex::new("SYSTEM \"(http://[^\"]+)").unwrap();
+                let all = url.captures_iter(&body);
+                (all.map(|it| ("http", it[1].to_string())).collect(), hello())
             },
             CALLS,
             6,

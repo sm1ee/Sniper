@@ -245,8 +245,8 @@ impl Run {
         Ok(())
     }
 
-    /// The same for a parser. A comment has the first one as an entity has the others, so
-    /// what looks for addresses in a text calls that one too.
+    /// The same for a parser. It opens an entity where it is used, and nothing uses the first
+    /// one, so what calls each address that a DTD has calls that one too.
     async fn send_entities(&mut self, went: &mut Vec<Went>) -> Result<(), Ended> {
         let Some(entities) = self.plan.entities.clone() else {
             return Ok(());
@@ -258,7 +258,7 @@ impl Run {
             let payload = self.payload().await?;
             let address = format!("http://{}", payload.address);
             let (dtd, asks) = entities.asks_for(&request, way, &address);
-            let name = its.as_deref().filter(|_| way != Way::Comment);
+            let name = its.as_deref().filter(|_| way != Way::Unused);
             self.send_address(name, &dtd, payload, &asks, went).await?;
             if let Some(it) = went.last_mut() {
                 it.is_an_entity = true;
@@ -357,13 +357,6 @@ impl Run {
                 "Whoever sends the request can lead the server to an address that only it reaches, \
                  and often read its files too.",
             ),
-            // The address in a comment got none, so a parser asked for it and no filter.
-            Kind::Dns if went.is_an_entity => (
-                Severity::High,
-                OPENS,
-                "Whoever sends the request can often read the files of the server. It looked up the \
-                 host and no request came: what it sends out can be blocked.",
-            ),
             Kind::Http => (
                 Severity::High,
                 "Server requests an address from the request",
@@ -372,7 +365,11 @@ impl Run {
             ),
             Kind::Dns => (
                 Severity::Low,
-                "Server looks up a host from the request",
+                match went.is_an_entity {
+                    // A parser that refuses each address of its own net looks it up first.
+                    true => "Server looks up a host from an entity of XML",
+                    false => "Server looks up a host from the request",
+                },
                 "Nothing asked for the address over HTTP. A proxy, a filter or a mail check looks \
                  up a host too, so this alone is no request of the server.",
             ),

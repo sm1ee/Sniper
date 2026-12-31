@@ -1171,7 +1171,7 @@ each two of these.
 | An address at `example.com` in place of one that the answer leads to | Low, or Medium in a sign-in: a redirect to whatever site the value names |
 | A line break and a header behind it | Medium: the header comes back as one of the answer |
 | An address at your OAST server | High: the server opens it. Low: it only looks up the host |
-| A `DOCTYPE` in an XML body, with an entity of `/etc/passwd` or `win.ini`, or of an address at your OAST server | High: the parser opens external entities (XXE) |
+| A `DOCTYPE` in an XML body, with an entity of `/etc/passwd` or `win.ini`, or of an address at your OAST server | High: the parser opens external entities (XXE). Low: it only looks up the host |
 
 The last five go out only where they fit:
 
@@ -1183,8 +1183,9 @@ The last five go out only where they fit:
   waits 10 seconds for callbacks. Later ones are in **Capture ▸ OAST**.
 - **A `DOCTYPE`**: the body is XML. An entity with a made-up word goes first, in the place of
   one value at a time, at most five. The file is asked for only where that word comes back.
-  The finding needs the text of the file, or a call that the same address in a comment does
-  not get. That the server puts in the word is no fault, and the result says it.
+  The finding needs the text of the file, or a call. An address in an entity that the body
+  does not use tells a filter that calls each one. That the server puts in the word is no
+  fault, and the result says it.
 
 `$eq` goes out in no other request: an app that expects a text can ignore the whole
 filter, and a request that closes one account then closes all. To try it, write

@@ -1,7 +1,7 @@
 //! Whether the parser of a body of XML opens what an entity of a DOCTYPE names (XXE). An
 //! entity of a harmless file stands in the place of one value whose text comes back, and
 //! one of an address at the OAST server is in the document. The proof is the text of
-//! that file, or a call that a comment with the same address does not bring.
+//! that file, or a call over HTTP that an entity which nothing uses does not bring.
 
 use super::{
     xml::{Dtd, Place},
@@ -22,15 +22,16 @@ pub(super) const OPENS: &str = "Server opens external entities of XML (XXE)";
 /// Where the address of an entity stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Way {
-    /// Where no parser reads it.
-    Comment,
+    /// Declared, and in no place: no parser opens that, and a filter that reads the DTD, or
+    /// looks for addresses in the text, does.
+    Unused,
     Value,
     /// The DTD itself.
     Parameter,
 }
 
 impl Way {
-    pub(super) const ALL: [Self; 3] = [Self::Comment, Self::Value, Self::Parameter];
+    pub(super) const ALL: [Self; 3] = [Self::Unused, Self::Value, Self::Parameter];
 }
 
 /// What an entity can stand in for.
@@ -104,7 +105,7 @@ impl Entities {
         let name = &*short();
         let entity = external(name, address);
         let (dtd, place) = match way {
-            Way::Comment => (format!("<!-- {entity} -->"), None),
+            Way::Unused => (entity, None),
             Way::Value => (entity, self.places.first()),
             Way::Parameter => {
                 let entity = external(&format!("% {name}"), address);
