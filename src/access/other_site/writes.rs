@@ -208,7 +208,8 @@ fn says_little(answer: &Value) -> bool {
 
 impl Run {
     /// What HTTP has of the same write signed out, as nobody sends it for that: a row
-    /// with the answer that the person got, or else one that shows that it is theirs.
+    /// with the answer that the person got, or else one with a refusal. Another answer
+    /// says nothing, as a search can have other hits the next day.
     async fn signed_out(&self, write: &Write) -> Option<(Row, bool)> {
         /// Of a write that a page sends all day.
         const MOST_READ: usize = 20;
@@ -234,9 +235,10 @@ impl Run {
             if is_same || verdict == Verdict::Same {
                 return Some((row, true));
             }
+            let is_refused = is_kept && verdict != Verdict::Different;
             // It can be refused for a header that it lacks.
             let has = |own: &HeaderRecord| row.request.header_value(&own.name) == Some(&own.value);
-            if is_kept && write.own.iter().all(has) {
+            if is_refused && write.own.iter().all(has) {
                 kept.get_or_insert((row, false));
             }
         }
@@ -367,7 +369,7 @@ impl Run {
         }
 
         let Some((nobody, _)) = nobody else {
-            return unclear(format!("{gets}. HTTP has no answer to this {method} signed out, so whether this one is the person's own is not known."));
+            return unclear(format!("{gets}. HTTP does not show this {method} refused signed out, so whether the answer is the person's own is not known."));
         };
 
         let is_little = serde_json::from_str(&now).is_ok_and(|it| says_little(&it));
@@ -382,7 +384,7 @@ impl Run {
             ""
         };
         let says = format!(
-            "{page} can read the answer to this {method} with the person's cookies: {got}.{open}{little}{without} Signed out its answer is another one (#{}).",
+            "{page} can read the answer to this {method} with the person's cookies: {got}.{open}{little}{without} Signed out it is refused (#{}).",
             nobody.sequence
         );
         let title = format!("{page} can read the answer to this {method}");

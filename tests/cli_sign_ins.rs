@@ -697,12 +697,18 @@ async fn a_request_goes_out_as_another_site() {
     assert!(tried["finding"].is_string(), "{tried}");
 
     // For a form a browser asks nothing, but the server is asked, and the person can
-    // leave it at that.
+    // leave it at that. HTTP has it refused signed out.
     let store = &fixture.state.session().await.store;
     let mut form = store.get(id.parse().unwrap()).await.unwrap();
     (form.id, form.method) = (Uuid::new_v4(), "POST".to_string());
     let answer = form.response.as_mut().unwrap();
     answer.body_preview = "{\"name\":\"ada\"}".to_string();
+    let headers = &mut form.request.headers;
+    headers.retain(|it| it.name != "authorization");
+    let mut nobody = form.clone();
+    (nobody.id, nobody.status) = (Uuid::new_v4(), Some(401));
+    nobody.request.headers.retain(|it| it.name != "cookie");
+    store.insert(nobody).await;
     let id = form.id.to_string();
     store.insert(form).await;
     for (more, planned, came, sent) in

@@ -152,7 +152,7 @@ impl Site {
             "http".to_string(),
             host.to_string(),
             sent.path.to_string(),
-            Some(200),
+            Some(if sent.was == SIGN_IN { 401 } else { 200 }),
             1,
             message(&headers(&sent.headers), sent.body),
             Some(message(&headers(&set), sent.was)),
@@ -219,7 +219,7 @@ fn case(name: &'static str, sent: Sent, shop: Shop) -> Case {
 /// Each row is a server, and a way to be wrong about it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
-    const SENT: &str = " Signed out its answer is another one (#2).";
+    const SENT: &str = " Signed out it is refused (#2).";
     const NOT: &str = "OPTIONS allows none of 6 origins of another site, so a browser does not send the PATCH from there. It did not go out.";
     let closed: Shop = |it| match it.asks() {
         true => StatusCode::NO_CONTENT.into_response(),
@@ -705,12 +705,13 @@ async fn an_answer_that_is_another_one_is_not_the_persons() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_everybody_gets_is_no_finding() {
     let public = r#"{"hits":[{"id":1,"title":"Blue shoe"}],"total":1}"#;
+    let earlier = r#"{"hits":[{"id":4,"title":"Red shoe"}],"total":1}"#;
     let sent = answered(also(sends_json("POST"), "X-Client", "web"), public);
     let mut bare = sent.clone();
     bare.headers.retain(|it| it.0 != "X-Client");
     let mut other = sent.clone();
     other.body = r#"{"name":"bob"}"#;
-    let not_known = "It allows http://{random}.example.net with credentials. HTTP has no answer to this POST signed out, so whether this one is the person's own is not known.";
+    let not_known = "It allows http://{random}.example.net with credentials. HTTP does not show this POST refused signed out, so whether the answer is the person's own is not known.";
     let same = "The answer is the same signed out (#2).";
     for (nobody, came, says, count) in [
         (None, "unclear", not_known, 2),
@@ -718,6 +719,8 @@ async fn an_answer_that_everybody_gets_is_no_finding() {
         // What is refused can be the lack of the header.
         (Some((&bare, SIGN_IN)), "unclear", not_known, 2),
         (Some((&bare, public)), "not_found", same, 0),
+        // It had another hit then, and nobody is refused.
+        (Some((&sent, earlier)), "unclear", not_known, 2),
         (Some((&other, public)), "unclear", not_known, 2),
         (Some((&other, SIGN_IN)), "unclear", not_known, 2),
         (Some((&sent, SIGN_IN)), "found", "", 2),
