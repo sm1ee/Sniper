@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { appSource, loadFunctions, toggleButton } = require("./frontend-test-helpers.cjs");
 
-const emptyMessage = "No findings yet";
+const emptyMessage = "No findings yet: the passive scan looks at each captured request.";
 const filteredMessage = "No findings match your filters.";
 const row = (id, title) => Object.freeze({
   id, record_id: `record-${id}`, severity: "info", category: "header", title,

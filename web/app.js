@@ -11866,7 +11866,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
     return sections ? `<div class="dashboard-detail-grid">${sections}</div>`
-      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet</p>';
+      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet: hosts, notes, scans and findings appear here as you work.</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -14718,7 +14718,7 @@ function renderFindings() {
     const message = listed.length ? "No findings match your filters."
       : els.scannerQuickToggle && !els.scannerQuickToggle.classList.contains("active")
         ? 'Passive scan is off <button class="secondary-action" type="button" data-scan-on>Turn on</button>'
-        : "No findings yet";
+        : "No findings yet: the passive scan looks at each captured request.";
     writeRows(els.findingsBody, `<tr class="empty-row"><td colspan="6">${message}</td></tr>`);
     return;
   }
@@ -19367,7 +19367,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
                 : (websocketFilterIsActive() && state.websocketPaging?.capReached
                   ? "WebSocket history cap reached for this filter."
                   : "No WebSocket connections match the filter."))
-              : "No WebSocket connections yet"))
+              : "No WebSocket connections yet: one appears here when a captured page opens it."))
           )}</td>
         </tr>
       `;
@@ -22523,7 +22523,7 @@ function renderTarget() {
           `;
         })
         .join("")
-    : "<p class=\"empty-copy\">No hosts yet</p>";
+    : "<p class=\"empty-copy\">No hosts yet: one appears here once a request to it is captured.</p>";
   // The site map is read again every 1.2 seconds, and most reads change
   // nothing that is drawn. Writing the same tree again made every node new.
   // A tree drawn for another session, or for none, is replaced even when its

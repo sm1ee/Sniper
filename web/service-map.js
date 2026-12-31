@@ -4157,7 +4157,7 @@
       || doc?.activeElement?.dataset?.serviceFocus?.startsWith(`${place}:`);
     // What a map or a list of endpoints without a row says of itself.
     const emptyText = (filtered) => state.loading && !state.snapshot ? "Reading captured requests…"
-      : state.error && !state.snapshot ? "Service map unavailable" : filtered || "No requests yet";
+      : state.error && !state.snapshot ? "Service map unavailable" : filtered || "No requests yet: a host appears here once a request to it is captured.";
     const isFiltered = () => count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
     function endpointFiltersMarkup(place, loaded) {
       if (!filtersEndpoints(place, loaded)) return "";
