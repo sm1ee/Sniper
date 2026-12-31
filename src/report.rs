@@ -100,13 +100,46 @@ async fn markdown(
         blanked(&text, head, titles, &unseen)
     };
     // A password that its page or its place tells, and no name.
-    let secrets = match &record {
-        Some(it) => {
-            let fields = inputs::password_fields(session, it).await;
-            inputs::secrets_to_hide(it, &fields)
-        }
+    let secrets_of = async |row: &TransactionRecord| {
+        let fields = inputs::password_fields(session, row).await;
+        inputs::secrets_to_hide(row, &fields)
+    };
+    let mut secrets = match &record {
+        Some(it) => secrets_of(it).await,
         None => Vec::new(),
     };
+    // What one step signs in with or is given, the next one sends, and can send where no
+    // name tells what it is. So what is hidden in one of them is hidden in all.
+    let mut before = Vec::new();
+    if let (Some(steps), Some(last)) = (&finding.steps, &record) {
+        for step in &steps.before {
+            before.push((step, session.store.get(step.record_id).await));
+        }
+        let rows = before.iter().filter_map(|(_, row)| row.as_ref());
+        let mut rows: Vec<_> = rows.chain([last]).cloned().collect();
+        for row in &mut rows {
+            secrets.extend(secrets_of(row).await);
+            as_the_site_answered(row);
+            titles.extend(scanner::scan_for_report(row).into_iter().map(|it| it.title));
+            read_body(&mut row.request);
+            row.response.as_mut().map(read_body);
+        }
+        titles.sort();
+        titles.dedup();
+        for row in &rows {
+            for is_request in [true, false] {
+                let Some((text, start)) = message(row, is_request) else {
+                    continue;
+                };
+                let shown = hide(text.clone(), start, &titles).await;
+                let named = scanner::named(&text[start..]);
+                let named = named.into_iter().map(|it| text[start..][it].to_string());
+                let hidden = zeroed(&text, &shown).into_iter().chain(named);
+                let hidden = hidden.filter(|it| it.len() >= A_VALUE);
+                secrets.extend(hidden.map(inputs::to_hide));
+            }
+        }
+    }
     let title: Vec<_> = finding.title_now().split_whitespace().collect();
     let mut title = hide(title.join(" "), 0, &titles).await;
     let (says, note) = finding.detail_now();
@@ -126,9 +159,30 @@ async fn markdown(
     }
 
     let (mut steps, mut rest) = (String::new(), String::new());
+    // The number of the step that the answer is.
+    let mut next = before.len() + 2;
     // What is hidden in the request and in its answer.
     let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
     let check = finding.check.as_ref();
+    // A request as it goes out, with what is hidden in it.
+    let request_of = async |row: &TransactionRecord, titles: &[String]| {
+        let (mut text, start) = message(row, true).unwrap_or_default();
+        keep_around(&mut text, start, start);
+        let request = hide(text.clone(), start, titles).await;
+        let hidden = zeroed(&text, &request);
+        let host = host_without_default_port(&row.host, &row.scheme);
+        let to = format!("Send this request to `{}://{host}`", row.scheme);
+        (to, fenced(&request), hidden)
+    };
+    // Whose a request is: by the name of its sign-in, or of nobody.
+    let whose = async |name: Option<&String>, headers: &[HeaderRecord], sent: &str| {
+        let is_open = || !may_sign_in(headers) && !sent.contains('\0') && !sent.contains(HIDDEN);
+        match name {
+            Some(name) => format!(" as {}", without_tags(&hide(name.clone(), 0, &[]).await)),
+            None if is_open() => " signed out".to_string(),
+            None => String::new(),
+        }
+    };
     let mut control = None;
     if let Some(check) = check.filter(|_| record.is_some()) {
         control = session.store.get(check.control_id).await.zip(Some(check));
@@ -147,30 +201,37 @@ async fn markdown(
             !read_body(&mut record.request) & !response.is_some_and(read_body) & !is_changed;
 
         inputs::hide(&mut record, &secrets);
-        let (mut text, start) = message(&record, true).unwrap_or_default();
-        keep_around(&mut text, start, start);
-        let request = hide(text.clone(), start, &titles).await;
-        hidden.extend(zeroed(&text, &request));
-        let host = host_without_default_port(&record.host, &record.scheme);
-        // Whose a request is: by the name of its sign-in, or of nobody.
-        let whose = async |name: Option<&String>, headers: &[HeaderRecord], sent: &str| {
-            let is_open =
-                || !may_sign_in(headers) && !sent.contains('\0') && !sent.contains(HIDDEN);
-            match name {
-                Some(name) => format!(" as {}", without_tags(&hide(name.clone(), 0, &[]).await)),
-                None if is_open() => " signed out".to_string(),
-                None => String::new(),
-            }
-        };
-        let who = match &control {
-            Some((_, it)) => whose(it.sign_in.as_ref(), &record.request.headers, &path).await,
+        let (to, request, its) = request_of(&record, &titles).await;
+        hidden.extend(its);
+        let sign_in = control.as_ref().map(|(_, it)| &it.sign_in);
+        let sign_in = sign_in.or(finding.steps.as_ref().map(|it| &it.sign_in));
+        let who = match sign_in {
+            Some(name) => whose(name.as_ref(), &record.request.headers, &path).await,
             None => String::new(),
         };
-        steps = format!(
-            "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`{who}:\n\n{}",
-            record.scheme,
-            fenced(&request),
-        );
+        steps = "\n## Steps to reproduce\n".to_string();
+        for (at, (step, row)) in before.into_iter().enumerate() {
+            let number = at + 1;
+            let Some(mut row) = row else {
+                steps += &format!("\n{number}. The request of this step is no longer in HTTP.\n");
+                continue;
+            };
+            as_the_site_answered(&mut row);
+            read_body(&mut row.request);
+            inputs::hide(&mut row, &secrets);
+            let (to, request, its) = request_of(&row, &titles).await;
+            hidden.extend(its);
+            let sent = hide(row.path.clone(), 0, &titles).await;
+            let who = whose(step.sign_in.as_ref(), &row.request.headers, &sent).await;
+            let status = row.status.map_or("no answer".into(), |it| it.to_string());
+            let mut got = format!("It gets {status}.");
+            if !step.takes.is_empty() {
+                let names: Vec<_> = step.takes.iter().map(|it| code(it)).collect();
+                got += &format!(" Take {} from the answer.", names.join(", "));
+            }
+            steps += &format!("\n{number}. {to}{who}:\n\n{request}\n{got}\n");
+        }
+        steps += &format!("\n{}. {to}{who}:\n\n{request}", next - 1);
         if let Some((mut text, start)) = message(&record, false) {
             // Where the rule itself saw it.
             let mut same = also.iter().filter(|it| {
@@ -231,7 +292,8 @@ async fn markdown(
             } else {
                 beside(&shown, start, at)
             };
-            rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
+            rest += &format!("\n{next}. The response{shows}:\n\n{}", fenced(&shown));
+            next += 1;
         }
         if let Some((mut control, check)) = control {
             as_the_site_answered(&mut control);
@@ -252,13 +314,14 @@ async fn markdown(
             let answered = control.response.and(control.status);
             let answered = answered.map_or("no answer".into(), |it| it.to_string());
             rest += &format!(
-                "\n{}. What is normal: {}{who} gets {answered}.\n",
-                if rest.is_empty() { 2 } else { 3 },
+                "\n{next}. What is normal: {}{who} gets {answered}.\n",
                 code(&cut_line(&shown, 0)),
             );
         }
     }
-    if let Some(last) = check.and_then(|check| check.last.as_ref()) {
+    let checked = check.map(|it| &it.last);
+    let checked = checked.or(finding.steps.as_ref().map(|it| &it.last));
+    if let Some(last) = checked.and_then(Option::as_ref) {
         let at = last.at.format("%Y-%m-%d %H:%M");
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }

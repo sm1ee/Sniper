@@ -276,6 +276,13 @@ impl Fixture {
         self.get(&format!("/api/findings/{id}")).await
     }
 
+    async fn report(&self, id: Uuid) -> String {
+        let session = self.session;
+        let path = format!("/api/findings/report?ids={id}&session_id={session}");
+        let (_, text) = self.ask(Method::GET, None, &path, None).await;
+        serde_json::from_str(&text).unwrap()
+    }
+
     async fn runs(&self) -> Vec<Value> {
         let runs = self.get("/api/sequence-runs").await;
         runs.as_array().unwrap().clone()
@@ -699,4 +706,89 @@ async fn the_window_is_told_what_a_finding_would_have() {
     assert_eq!(asked(rows[0]).await, Value::Null);
     let has = json!({ "sequence": "Checkout", "requests": 3 });
     assert_eq!(asked(rows[2]).await, has);
+}
+
+/// A report goes to other people, and a step before is often a sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_has_each_step_and_none_of_its_secrets() {
+    let it = Fixture::start().await;
+    // It says it again where no name tells what it is.
+    let (password, token) = ("correct-horse-battery", "tok5f2a9c1b7e3d4a68");
+    let signed_in = format!(r#"{{"access_token":"{token}","hello":"alice"}}"#);
+    it.shop_says("/login", says(200, &signed_in));
+    it.shop_says("/reset/9f8e7d6c5b4a39281706f5e4", says(200, "{}"));
+    let echo = format!(r#"{{"owner":"bob","you":"{token}","typed":"{password}"}}"#);
+    it.shop_says(&format!("/orders/{token}"), says(200, &echo));
+    let takes = [("session", r#""access_token":"([^"]+)"#)];
+    let login = |body: String, kind: &str| {
+        let mut step = it.step("POST /login", &takes);
+        step["request"]["body"] = json!(body);
+        let kind = json!({ "name": "Content-Type", "value": kind });
+        let headers = &mut step["request"]["headers"];
+        headers.as_array_mut().unwrap().push(kind);
+        step
+    };
+    let json_body = format!(r#"{{"user":"alice","password":"{password}"}}"#);
+    let multipart = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n{password}\r\n--b--\r\n"
+    );
+    let mut basic = it.step("GET /login", &takes);
+    // alice:correct-horse-battery
+    let key = "YWxpY2U6Y29ycmVjdC1ob3JzZS1iYXR0ZXJ5";
+    let header = json!({ "name": "Authorization", "value": format!("Basic {key}") });
+    basic["request"]["headers"]
+        .as_array_mut()
+        .unwrap()
+        .push(header);
+    let form = "application/x-www-form-urlencoded";
+    for (which, first) in [
+        login(json_body, "application/json"),
+        login(format!("user=alice&password={password}"), form),
+        login(multipart, "multipart/form-data; boundary=b"),
+        basic,
+        it.step("GET /reset/9f8e7d6c5b4a39281706f5e4", &[]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut last = it.step(&format!("POST /orders/{token}"), &[]);
+        last["request"]["body"] = json!(format!("q={token}&note={password}"));
+        let kind = json!({ "name": "Content-Type", "value": form });
+        last["request"]["headers"]
+            .as_array_mut()
+            .unwrap()
+            .push(kind);
+        let sequence = json!({
+            "id": Uuid::new_v4(), "name": "Checkout", "session_id": it.session,
+            "steps": [first, it.step("GET /visit", &[]), last],
+        });
+        let rows = it.run(&sequence).await;
+        assert_eq!(rows.len(), 3);
+        let detail = json!({ "detail": format!("The order of {token} and {password}.") });
+        let id = it.add(None, rows[2], detail).await.unwrap();
+        let report = it.report(id).await;
+        for at in [
+            "1. Send this request",
+            "2. Send this request",
+            "3. Send this request",
+        ] {
+            assert!(report.contains(at), "{report}");
+        }
+        assert!(report.contains("4. The response"), "{report}");
+        assert!(
+            !report.contains("9f8e7d6c5b4a39281706f5e4"),
+            "{which}: {report}"
+        );
+        assert!(!report.contains(key), "{which}: {report}");
+        // The last one has no step that told what these two are.
+        if which < 4 {
+            assert!(!report.contains(password), "{which}: {report}");
+            assert!(!report.contains(token), "{which}: {report}");
+            assert!(
+                report.contains("It gets 200. Take `session` from the answer."),
+                "{report}"
+            );
+        }
+        assert!(report.contains("It gets 200.\n"), "{report}");
+    }
 }
