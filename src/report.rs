@@ -126,6 +126,17 @@ async fn markdown(
         }
         titles.sort();
         titles.dedup();
+        // The report has the names of the values that a step takes, and one of these can
+        // tell what no name in a request does.
+        let run = session.sequence.newest_run_with(last.id).await;
+        let results = run.iter().flat_map(|(run, at)| &run.step_results[..*at]);
+        let taken: Vec<_> = results.flat_map(|it| &it.extracted).collect();
+        for (name, value) in &taken {
+            let named = serde_json::json!({ *name: value }).to_string();
+            if inputs::is_of_an_account(name) || hide(named, 0, &titles).await.contains('\0') {
+                secrets.push(inputs::to_hide(value.to_string()));
+            }
+        }
         for row in &rows {
             for is_request in [true, false] {
                 let Some((text, start)) = message(row, is_request) else {
@@ -135,7 +146,9 @@ async fn markdown(
                 let named = scanner::named(&text[start..]);
                 let named = named.into_iter().map(|it| text[start..][it].to_string());
                 let hidden = zeroed(&text, &shown).into_iter().chain(named);
-                let hidden = hidden.filter(|it| it.len() >= A_VALUE);
+                // A short one can be another number, but for what the next step sends.
+                let is_sent = |it: &String| taken.iter().any(|(_, value)| *value == it);
+                let hidden = hidden.filter(|it| it.len() >= A_VALUE || is_sent(it));
                 secrets.extend(hidden.map(inputs::to_hide));
             }
         }

@@ -792,3 +792,43 @@ async fn the_report_has_each_step_and_none_of_its_secrets() {
         assert!(report.contains("It gets 200.\n"), "{report}");
     }
 }
+
+/// The report says the names of the values that a step takes, and the next one can send
+/// such a value where no name tells what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_has_no_value_that_its_name_in_the_sequence_or_in_the_answer_tells() {
+    let it = Fixture::start().await;
+    let (long, short) = ("9d8c7b6a5f4e3d2c1b0a", "482913");
+    for (name, answer, value) in [
+        ("token", format!(r#"{{"d":"{long}"}}"#), long),
+        ("session", format!(r#"{{"d":"{long}"}}"#), long),
+        ("otp", format!(r#"{{"d":"{short}"}}"#), short),
+        ("x", format!(r#"{{"access_token":"{short}"}}"#), short),
+        ("x", format!(r#"{{"otp":"{short}"}}"#), short),
+    ] {
+        it.shop_says("/visit", says(200, &answer));
+        it.shop_says(&format!("/go/{value}"), says(200, "{}"));
+        let takes = [(name, r#":"([^"]+)"#)];
+        let sequence = json!({
+            "id": Uuid::new_v4(), "name": "Checkout", "session_id": it.session,
+            "steps": [it.step("GET /visit", &takes), it.step(&format!("GET /go/{{{{{name}}}}}"), &[])],
+        });
+        let rows = it.run(&sequence).await;
+        let id = it.add(None, rows[1], json!({})).await.unwrap();
+        let report = it.report(id).await;
+        assert!(report.contains("GET /go/[hidden]"), "{name}: {report}");
+        assert!(!report.contains(value), "{name}: {report}");
+    }
+
+    // What no name tells is part of the bug.
+    it.shop_says("/visit", says(200, r#"{"order":"1002-88134"}"#));
+    it.shop_says("/go/1002-88134", says(200, "{}"));
+    let takes = [("order", r#""order":"([^"]+)"#)];
+    let sequence = json!({
+        "id": Uuid::new_v4(), "name": "Checkout", "session_id": it.session,
+        "steps": [it.step("GET /visit", &takes), it.step("GET /go/{{order}}", &[])],
+    });
+    let rows = it.run(&sequence).await;
+    let id = it.add(None, rows[1], json!({})).await.unwrap();
+    assert!(it.report(id).await.contains("GET /go/1002-88134"));
+}
