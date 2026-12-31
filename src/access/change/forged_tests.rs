@@ -197,6 +197,15 @@ impl Site {
     }
 
     async fn asked(&self, write: &Write, preview: bool) -> Result<Value, String> {
+        self.asked_without(write, None, preview).await
+    }
+
+    async fn asked_without(
+        &self,
+        write: &Write,
+        left: Option<&str>,
+        preview: bool,
+    ) -> Result<Value, String> {
         let headers = write.headers.iter();
         let headers = headers.map(|(name, value)| json!({ "name": name, "value": value }));
         let asked = json!({
@@ -212,6 +221,7 @@ impl Site {
                 "preview_truncated": false,
             },
             "another_site": true,
+            "leave_out": left,
             "preview": preview,
         });
         let asked: CheckChange = serde_json::from_value(asked).unwrap();
@@ -492,6 +502,113 @@ async fn a_write_goes_out_as_any_site_can_send_it() {
         assert!(write.0.notes.iter().any(|it| it == CHANGE_NOTE), "{name}");
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A token that went out with its value is one that somebody has to look at. Without it
+/// the same write says whether anybody does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_that_was_not_tried_without_can_be_left_out() {
+    let asks: Shop = |it| {
+        let has = it.body.contains(TOKEN);
+        it.does(has)
+    };
+    let does: Shop = |it| it.does(true);
+    let parts = "--x1\r\nContent-Disposition: form-data; name=\"_token\"\r\n\r\n9f8e7d6c5b4a\r\n--x1\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\neve\r\n--x1--\r\n";
+    let took: &[&str] = &[r#"name: "ada" → "eve""#];
+    let not_tried = "went out with its value and was not tried without it.";
+    for (shop, write, name, body, went, why, changed) in [
+        (
+            asks,
+            form(WITH_TOKEN),
+            "_token",
+            NAME,
+            "It went without _token.",
+            "The write answers 403. Nothing changed in /me.",
+            &[] as &[&str],
+        ),
+        (
+            does,
+            also(form(WITH_TOKEN), "x-team", "blue"),
+            "_token",
+            NAME,
+            "It went without _token, x-team.",
+            "The write answers 200.",
+            took,
+        ),
+        (
+            does,
+            typed("application/json", r#"{"name":"eve","in":{"key":"9f8e7d6c5b4a"}}"#),
+            "in.key",
+            r#"{"name":"eve","in":{}}"#,
+            "It went without in.key, and as text/plain.",
+            "The write answers 200.",
+            took,
+        ),
+        (
+            does,
+            typed("multipart/form-data; boundary=x1", parts),
+            "_token",
+            "--x1\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\neve\r\n--x1--\r\n",
+            "It went without _token.",
+            "The write answers 200.",
+            took,
+        ),
+        // The one in the body is what is left then.
+        (
+            does,
+            to(form(WITH_TOKEN), "/me?_token=9f8e7d6c5b4a"),
+            "_token (query)",
+            WITH_TOKEN,
+            "It went without _token (query).",
+            "The write answers 200. \"_token\" went out with its value and was not tried without it.",
+            took,
+        ),
+    ] {
+        let site = Site::with(shop, |it| it.shows()).await;
+        site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+            .await;
+        let first = site.asked(&write, false).await.unwrap();
+        assert!(first["why"].as_str().unwrap().contains(not_tried), "{first}");
+        let names = first["not_tried_without"].as_array().unwrap();
+        assert!(names.contains(&json!(name)), "{first}");
+        site.me.lock().unwrap().name = "ada";
+        site.me.lock().unwrap().writes.clear();
+
+        let shown = site.asked_without(&write, Some(name), true).await.unwrap();
+        let warns = format!("Without {name} it can change more than the one thing.");
+        assert!(shown["goes"].as_str().unwrap().ends_with(&warns), "{shown}");
+        let answer = site.asked_without(&write, Some(name), false).await.unwrap();
+        assert_eq!((&answer["why"], &answer["went"]), (&json!(why), &json!(went)));
+        assert_eq!(changes(&answer), changed, "{answer}");
+        let rest = names.iter().filter(|it| *it != name).cloned();
+        let rest = Some(rest.collect::<Vec<_>>()).filter(|it| !it.is_empty());
+        assert_eq!(answer["not_tried_without"], json!(rest), "{answer}");
+        let writes = site.writes();
+        let [(headers, path, its)] = &writes[..] else {
+            panic!("the write goes out once: {writes:?}");
+        };
+        assert_eq!((&**its, path.contains('?')), (body, false));
+        assert_eq!(headers["content-length"], body.len().to_string());
+    }
+}
+
+/// The first write has set what the one without the token sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_write_once_more_says_what_stood_there() {
+    let site = Site::with(|it| it.does(true), |it| it.shows()).await;
+    site.captured("/me", &[("cookie", ADA)], &[("set-cookie", NONE)], "")
+        .await;
+    let write = form("name=eve&note=hello&_token=9f8e7d6c5b4a");
+    for (left, why) in [
+        (None, "The write answers 200. \"_token\" went out with its value and was not tried without it."),
+        (
+            Some("_token"),
+            "The write answers 200. Nothing changed in /me. The value of name stood there before. Type another value.",
+        ),
+    ] {
+        let answer = site.asked_without(&write, left, false).await.unwrap();
+        assert_eq!(answer["why"], why, "{answer}");
+    }
 }
 
 /// No row has a verdict: what the write was answered, what changed, and what such a

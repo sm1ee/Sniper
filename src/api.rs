@@ -14375,11 +14375,27 @@ mod tests {
         assert_eq!((status, sent()), (200, 2), "{text}");
         assert!(text.contains("\"verdict\":\"sent\""), "{text}");
 
+        // Without one thing of it, it can change more, and the card says which.
+        let mut leaves = asked.clone();
+        leaves["request"]["body"] = "{\"status\":\"open\",\"approved_by\":\"maya\"}".into();
+        leaves["leave_out"] = "approved_by".into();
+        let (title, detail, status, _) = it
+            .asked("POST", path, leaves.clone(), super::Answer::Skip)
+            .await;
+        assert_eq!((status, sent()), (403, 2));
+        let to = format!("Change data at http://{host} as user B without approved_by?");
+        assert_eq!(title, to);
+        let without = "\n\n{\"status\":\"open\"}\n\nWithout approved_by it can change more than the one thing.\n\nLooks at GET";
+        assert!(detail.contains(without), "{detail}");
+        let (_, _, status, text) = it.asked("POST", path, leaves, super::Answer::Send).await;
+        assert_eq!((status, sent()), (200, 3), "{text}");
+        assert!(text.contains("It went without approved_by."), "{text}");
+
         // The write or the look can be where nobody lets the agent go.
         let mut elsewhere = asked;
         elsewhere["request"]["host"] = "other.example.com".into();
         let (status, why) = it.at_once("POST", path, elsewhere).await;
-        assert_eq!((status, sent()), (403, 2), "{why}");
+        assert_eq!((status, sent()), (403, 3), "{why}");
     }
 
     #[tokio::test]

@@ -1337,6 +1337,14 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         (None, false) if asked.another_site => " as a page of another site".to_string(),
         (None, false) => String::new(),
     };
+    let left = match plan.left_out() {
+        Some(name) => {
+            let shown = without_values(state, session, vec![(name.to_string(), 0)]).await;
+            format!(" without {}", short(&shown[0], 80))
+        }
+        None => String::new(),
+    };
+    let whom = format!("{whom}{left}");
     // The write as it goes out, so that the card names who it signs in.
     let shown = without_values(state, session, vec![as_replayed(&plan.write)]).await;
     let (head, body) = on_the_card(&shown[0], VALUE);
@@ -1352,7 +1360,7 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         detail += &format!("Also sends {}\n\n", cut(&shown[0], VALUE));
     }
     if let Some(goes) = plan.goes() {
-        let shown = without_values(state, session, vec![(goes.to_string(), 0)]).await;
+        let shown = without_values(state, session, vec![(goes, 0)]).await;
         detail += &format!("{}\n\n", cut(&shown[0], LINE));
     }
     detail += &look.line(&plan.place, |it| cut(it, VALUE));

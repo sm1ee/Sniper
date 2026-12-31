@@ -2,7 +2,8 @@
 // another site, with a GET, or a query of GraphQL, before and after it that tells
 // whether it took effect. The server sends them and judges (src/access/change.rs),
 // and of another site it only says what came of it. "Also send" has the fields that
-// the look shows and the write does not have.
+// the look shows and the write does not have, and "Leave out" what the write has and
+// can go without.
 (function (root) {
   "use strict";
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
@@ -35,8 +36,8 @@
     try { return JSON.parse(text); } catch { return text; }
   }
 
-  // What a finding of it says, for the person to change.
-  function finding({ verdict, why, went, changes, more, sent, set }, summary, whom) {
+  // What a finding of it says, for the person to change. `left` is what it went without.
+  function finding({ verdict, why, went, changes, more, sent, set }, summary, whom, left) {
     const numbers = (does) => sent.filter((row) => row.does === does && row.number).map((row) => `#${row.number}`).join(", ");
     const all = [...changes.map(changeLine), ...(more ? [`${more} more`] : [])];
     const rows = `Write: ${numbers("write")}. Looks: ${numbers("look")}.`;
@@ -45,9 +46,10 @@
       .map((says) => says.exec(why)?.[1]).filter(Boolean).join(", ");
     if (verdict === "sent") return { title: `Any site ${needs ? `that knows ${needs} ` : ""}can make this change`, note: [why, ...all, went, rows].filter(Boolean).join("\n") };
     return {
-      title: `${summary.split("?")[0]} ${set ? `sets ${set.join(", ")}` : "takes effect"}${whom}`,
-      severity: "high",
-      note: [...all, rows].join("\n"),
+      title: `${summary.split("?")[0]} ${set ? `sets ${set.join(", ")}` : "takes effect"}${left ? ` without ${left}` : ""}${whom}`,
+      // Without a field that nobody has to give it can be no bug at all.
+      ...(left && !whom ? {} : { severity: "high" }),
+      note: [...all, ...(left ? [went] : []), rows].join("\n"),
     };
   }
 
@@ -62,18 +64,18 @@
       wrap.append(element("span", "", label), list);
       return [wrap, list];
     };
-    const [asField, as] = field("Send as"), [lookField, look] = field("Look at");
+    const [asField, as] = field("Send as"), [lookField, look] = field("Look at"), [leaveField, leave] = field("Leave out");
     const option = (value, text) => Object.assign(element("option", "", text), { value });
     const alsoField = element("details", "settings-field"), also = element("div", "check-change-also"), alsoName = element("summary");
     alsoField.append(alsoName, also);
     const says = element("p", "recon-help"), changes = element("ul", "check-change-list"), rows = element("div", "at-once-answers");
     says.setAttribute("role", "status");
-    body.append(element("p", "recon-help at-once-what", summary), asField, lookField, alsoField, says, changes, rows);
+    body.append(element("p", "recon-help at-once-what", summary), asField, lookField, leaveField, alsoField, says, changes, rows);
     const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => (run ? run.stop() : close()));
     send.type = "submit";
     footer.append(cancel, send);
 
-    let going = null, run = null, plan = null, isSending = false, isDone = false, usual = "", ours = "", fields = [];
+    let going = null, run = null, plan = null, isSending = false, isDone = false, usual = "", ours = "", stands = "", fields = [];
     const dismiss = app.openDialog(backdrop, () => going?.abort());
     const close = () => dismiss();
     const offered = () => {
@@ -85,7 +87,7 @@
     // loses the focus. Another choice ends that count.
     function lock() {
       as.disabled = isSending || isDone || !as.value;
-      look.disabled = isSending || isDone || !plan;
+      look.disabled = leave.disabled = isSending || isDone || !plan;
       for (const { box, input } of fields) box.disabled = input.disabled = !!going;
       send.disabled = !!going || !plan || !look.value;
     }
@@ -97,10 +99,16 @@
       footer.replaceChildren(...(isAgain ? [send, cancel] : [cancel, send]));
     }
 
+    // One of the two: what came of an added field would say nothing of what is gone.
+    function showChoices() {
+      alsoField.hidden = !plan || !fields.length || !!leave.value;
+      leaveField.hidden = !plan?.can_leave_out?.length || fields.some((it) => it.box.checked);
+    }
+
     function draw({ line = "", warns = false, result } = {}) {
       lock();
       lookField.hidden = !offered().length;
-      alsoField.hidden = !plan || !fields.length;
+      showChoices();
       says.textContent = line;
       says.classList.toggle("recon-warning", warns);
       const told = result?.changes || [], sent = result?.sent || [], labels = rowLabels(sent);
@@ -126,6 +134,8 @@
       if (as.value === "another-site") return { another_site: true };
       return as.value === "signed-out" ? { signed_out: true } : {};
     };
+
+    const without = () => (leave.value ? { leave_out: leave.value } : {});
 
     async function ask(more) {
       going?.abort();
@@ -173,6 +183,7 @@
         // What that account was shown itself is no look at somebody else's.
         if (other !== undefined) return preview();
       }
+      drawParts(plan.can_leave_out);
       const before = isChosen() && look.value, all = offered(), { fields: shown } = plan;
       // One that does not show the change would say that there was none.
       look.replaceChildren(...(plan.looks.length ? [] : [option("", "Choose…")]), ...all.map((it) => option(it.request, lookLabel(it))));
@@ -183,7 +194,7 @@
       // One of before is still right: it is not of who sends the write now.
       if (!all.some((it) => it.request === usual)) usual = plan.looks[0]?.request ?? "";
       look.value = ours = usual;
-      if (!plan.also_look && usual !== (plan.looks[0]?.request ?? "")) return offerFields();
+      if (leave.value || !plan.also_look && usual !== (plan.looks[0]?.request ?? "")) return offerFields();
       drawFields(shown);
       chooseLook();
       ready();
@@ -200,16 +211,50 @@
     }
 
     async function offerFields() {
-      const got = look.value ? await ask({ preview: true, look: look.value }) : {};
+      const got = look.value ? await ask({ preview: true, look: look.value, ...without() }) : {};
       if (!got) return;
+      // Nothing goes before it is said without what.
+      if (got.error && leave.value) {
+        draw({ line: got.error.message, warns: true });
+        send.disabled = true;
+        return;
+      }
+      if (got.answer) plan.goes = got.answer.goes;
       drawFields(got.answer?.fields);
       ready();
+    }
+
+    // The names of what the write has, by where they stand. What was chosen stays,
+    // where another account's write has it too.
+    const PLACES = { body: "Body", query: "Query", header: "Headers", cookie: "Cookies" };
+    function drawParts(parts = []) {
+      const chosen = leave.value;
+      const groups = Object.entries(PLACES).map(([place, label]) => {
+        const group = Object.assign(element("optgroup"), { label });
+        group.append(...parts.filter((it) => it.in === place).map(({ name }) => option(name, name)));
+        return group;
+      });
+      leave.replaceChildren(option("", "Nothing"), ...groups.filter((group) => group.children.length));
+      leave.value = parts.some(({ name }) => name === chosen) ? chosen : "";
+    }
+
+    // What went along as another site and was not tried without: the same once more
+    // without it. Of several the person chooses.
+    function tryWithout(names, hasChanged) {
+      isDone = false;
+      stands = hasChanged ? "Its values stand there now: type others in the tab first." : "";
+      cancel.textContent = "Cancel";
+      offer(false);
+      leave.value = names.length === 1 ? names[0] : "";
+      cancel.focus();
+      return offerFields().then(() => (leave.value && !send.disabled ? send : leave).focus());
     }
 
     // What goes out is said also while it is folded.
     function nameFields() {
       const ticked = fields.filter((it) => it.box.checked).map((it) => it.at);
       alsoName.textContent = ticked.length ? `Also send: ${ticked.join(", ")}` : "Also send";
+      showChoices();
     }
 
     // Another look keeps what was ticked, where it has the field too.
@@ -239,13 +284,14 @@
 
     function ready() {
       if (!offered().length) return draw({ line: plan.no_look, warns: true });
-      const line = [`At most ${plan.planned} requests.`, plan.goes].filter(Boolean).join(" ");
+      const line = [`At most ${plan.planned} requests.`, plan.goes, stands].filter(Boolean).join(" ");
       draw({ line: look.value ? line : "Choose a request that shows the change." });
       if (look.value) says.append(warning());
     }
 
     as.addEventListener("change", () => preview());
     look.addEventListener("change", offerFields);
+    leave.addEventListener("change", offerFields);
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (going || !plan || !look.value) return;
@@ -260,7 +306,8 @@
         alsoField.open = true;
         return (same || long).input.focus();
       }
-      const got = await ask({ look: look.value, ...(values.length ? { also: Object.fromEntries(values) } : {}) });
+      const left = leave.value;
+      const got = await ask({ look: look.value, ...without(), ...(values.length ? { also: Object.fromEntries(values) } : {}) });
       if (!got) return;
       cancel.textContent = "Close";
       const { answer: result, error, status } = got;
@@ -270,12 +317,14 @@
       cancel.focus();
       if (error) return draw({ line: error.message, warns: true });
       draw({ line: resultLine(result), warns: result.verdict === "not_sent", result });
+      const rest = result.not_tried_without;
+      if (rest) footer.append(button("secondary-action", "Leave out…", () => tryWithout(rest, !!result.changes.length)));
       if (!["changed", "sent"].includes(result.verdict) || !result.changes.length) return;
       const write = result.sent.find((row) => row.does === "write").request;
       const sender = name.as ? ` as ${name.as}` : name.signed_out ? " signed out" : "";
       footer.append(button(result.verdict === "sent" ? "secondary-action" : "primary-action", "Add finding…", () => {
         close();
-        app.askForFinding(write, finding(result, summary, sender));
+        app.askForFinding(write, finding(result, summary, sender, left));
       }));
     });
     cancel.focus();

@@ -879,10 +879,18 @@ the added fields alone:
   server made another value of it; or your value stood there before, or only something new
   has it.
 
+**Leave out** sends the write without one thing that it has, to see whether the server asks
+for it: a token against forgery, `approved_by`, `price`. It lists the fields of the body,
+the values of the query, the headers of the app and the cookies, by name. **Changed** then
+means that the write takes effect without it. **Without what names the thing, such as an
+`id`, a write can change more than that one**, so choose with care. A write goes out with
+an added field or without one thing, not both.
+
 ```bash
 sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
 sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 sniper-cli access change --tab-id <tab-id> --look 118 --also role=admin --yes
+sniper-cli access change --tab-id <tab-id> --look 118 --leave-out approved_by --yes
 ```
 
 `--dry-run` lists the requests to look at, and without `--look` it is the first of them.
@@ -921,11 +929,14 @@ to see it.
 
 When something changed and such a page has nothing secret to know, any site can make the
 change: **Add finding…** starts a finding, and you choose its severity. To see whether the
-server asks for a token, take it out of the request and send it again.
+server asks for a token that went along, choose **Leave out…** below the result, then
+**Send**: the same write goes out once more without it. Type other values in the tab first
+where the first one changed something, as the look cannot show the same change twice.
 
 ```bash
 sniper-cli access change --tab-id <tab-id> --as-another-site --dry-run
 sniper-cli access change --tab-id <tab-id> --as-another-site --yes
+sniper-cli access change --tab-id <tab-id> --as-another-site --leave-out _token --yes
 ```
 
 Without `--look` it takes a captured GET of what the request changes. Where HTTP has none,

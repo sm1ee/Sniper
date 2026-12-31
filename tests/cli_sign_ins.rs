@@ -497,6 +497,29 @@ async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
         .await;
     let adds = adds.unwrap();
     assert_eq!((&data(&adds)["why"], sent()), (&json!(why), 3), "{adds}");
+
+    // One thing that it goes without.
+    let both = change(&["--leave-out", "name", "--also", "a=1"]).await;
+    assert!(both.unwrap_err().contains("cannot be used with"));
+    let nothing = change(&["--leave-out", "price"]).await.unwrap_err();
+    assert!(
+        nothing.contains("no price that can be left out"),
+        "{nothing}"
+    );
+    let lists = change(&["--dry-run", "--leave-out", "name"]).await.unwrap();
+    let lists = data(&lists);
+    assert_eq!(
+        lists["can_leave_out"][0],
+        json!({ "name": "name", "in": "body" })
+    );
+    let goes = "Without name it can change more than the one thing.";
+    assert_eq!((&lists["goes"], sent()), (&json!(goes), 3));
+    let input = json!({ "tab_id": tab, "look": 1, "leave_out": "name" }).to_string();
+    let call = ["call", "access.change", "--input", &input];
+    let left = fixture.command(&call).await.unwrap();
+    let left = data(&left);
+    assert_eq!((&left["verdict"], sent()), (&json!("changed"), 4), "{left}");
+    assert_eq!(left["went"], "It went without name.");
     shop.abort();
 }
 

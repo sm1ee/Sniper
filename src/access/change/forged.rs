@@ -40,6 +40,8 @@ pub(super) struct Forged {
     without: Vec<String>,
     /// The names of what a page of another site has to know.
     needs: Vec<String>,
+    /// Those of them that the write can go without, as `leave_out` takes them.
+    pub not_tried_without: Vec<String>,
 }
 
 /// The type that a page of another site can give the body. The error says why
@@ -61,12 +63,15 @@ pub(super) fn type_of(request: &EditableRequest) -> Result<Option<String>, Strin
 
 const TEXT: &str = "text/plain";
 
-/// Makes the write one of another site. The error says why nothing goes out.
+/// Makes the write one of another site. `rest` is all that it can go without, but for
+/// what is `left` out of it. The error says why nothing goes out.
 pub(super) async fn forge(
     session: &SessionContext,
     state: &AppState,
     write: &mut EditableRequest,
     place: &str,
+    left: Option<&str>,
+    rest: &[Part],
 ) -> Result<Forged, String> {
     let kind = type_of(write)?;
     if let Some(name) = state.sign_ins.had(&write.headers, place) {
@@ -184,7 +189,12 @@ pub(super) async fn forge(
     };
     without.extend(held(false));
     let mut without = distinct(without);
-    let mut went = says("went", &without, "");
+    // A header can have the name of a field, and that one is not gone.
+    let with_left = |without: &[String]| -> Vec<String> {
+        let left = left.map(str::to_string).into_iter();
+        left.chain(without.iter().cloned()).collect()
+    };
+    let mut went = says("went", &with_left(&without), "");
     without.extend(held(true));
     for cookie in &signs_in {
         let name = &cookie.name;
@@ -197,14 +207,26 @@ pub(super) async fn forge(
     if let Some(scheme) = by_itself.as_ref().and_then(scheme) {
         went += &format!(" A browser sends {scheme} by itself where the person is signed in there, from another site only with a form.");
     }
+    let needs = needs(write);
     // One that takes no body can take a delete for one of all.
     let reads = ": a server that reads only JSON sees an empty body";
     Ok(Forged {
         goes: Some(says("goes", &without, reads)).filter(|it| !it.is_empty()),
         went: went.trim().to_string(),
         without,
-        needs: needs(write),
+        not_tried_without: not_tried_without(rest, &needs),
+        needs,
     })
+}
+
+/// The parts of a write whose value such a page has to know.
+fn not_tried_without(rest: &[Part], needs: &[String]) -> Vec<String> {
+    let is_one = |it: &&Part| {
+        let mut values = it.values.iter();
+        needs.contains(&format!("\"{}\"", it.key)) && values.any(|value| !is_known(&it.key, value))
+    };
+    let its = without::listed(rest, true).filter(is_one);
+    its.map(|it| it.name.clone()).collect()
 }
 
 /// How a header signs in that a browser keeps and sends by itself, once it asked
@@ -290,6 +312,12 @@ fn is_token_part(part: &str) -> bool {
 /// The name of a body that has none.
 const THE_BODY: &str = "the body";
 
+/// Whether such a page can know a value, as a plain one.
+fn is_known(name: &str, value: &str) -> bool {
+    let is_code = value.len() > 5 && value.bytes().all(|it| it.is_ascii_digit());
+    !is_code && !is_made_up(value) && !hidden::tells(name, value, true)
+}
+
 /// The names of what the write has that such a page has to know. One too many does no
 /// harm, as this is no verdict.
 fn needs(write: &EditableRequest) -> Vec<String> {
@@ -298,8 +326,7 @@ fn needs(write: &EditableRequest) -> Vec<String> {
     let parts = parts.filter(|(_, it)| is_token_part(it));
     let parts = parts.map(|(nth, _)| format!("part {nth} of the path"));
     let named = all_sent(write).into_iter().filter_map(|(name, value)| {
-        let is_code = value.len() > 5 && value.bytes().all(|it| it.is_ascii_digit());
-        let is_known = !is_code && !is_made_up(&value) && !hidden::tells(&name, &value, true);
+        let is_known = is_known(&name, &value);
         // Joomla has the token as the name of a field, and a body that is read as a form
         // without being one has its text there.
         let is_text = name != THE_BODY && name.contains(['"', '{', '}', ' ']);
@@ -313,9 +340,14 @@ fn needs(write: &EditableRequest) -> Vec<String> {
     distinct(parts.chain(named))
 }
 
-/// The fields of a form with parts: where each stands, its name and its value.
-/// A file is none.
-pub(super) fn parts(body: &[u8], kind: &str) -> Vec<(Range<usize>, String, String)> {
+/// The fields of a form with parts, by name and value. A file is none.
+pub(super) fn parts(body: &[u8], kind: &str) -> impl Iterator<Item = (String, String)> {
+    let all = all_parts(body, kind).into_iter();
+    all.filter_map(|(_, name, value)| Some((name, value?)))
+}
+
+/// The same with where each stands, and with the files, which have no value here.
+pub(super) fn all_parts(body: &[u8], kind: &str) -> Vec<(Range<usize>, String, Option<String>)> {
     static NAME: LazyLock<bytes::Regex> =
         LazyLock::new(|| bytes::Regex::new(r#"(?i)\bname="([^"]*)""#).expect("a valid pattern"));
     let between = header_parameter(kind, "boundary")
@@ -331,7 +363,8 @@ pub(super) fn parts(body: &[u8], kind: &str) -> Vec<(Range<usize>, String, Strin
         let of = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let name = of(&NAME.captures(head)?[1]);
         let is_file = of(head).to_ascii_lowercase().contains("filename");
-        (!is_file).then(|| (marks[0].start()..marks[1].start(), name, of(value)))
+        let value = (!is_file).then(|| of(value));
+        Some((marks[0].start()..marks[1].start(), name, value))
     };
     marks.windows(2).filter_map(part).collect()
 }
