@@ -131,12 +131,20 @@ impl Write {
         request
     }
 
+    /// The headers without which a browser sends it unasked: of a POST all, and none
+    /// help another method.
+    fn unasked(&self, method: &str) -> Vec<String> {
+        let names = self.asks_for.iter().filter(|_| method == "POST");
+        names.flatten().cloned().collect()
+    }
+
     /// What of the write a server does not let through that allows the origin, and
-    /// whether such a page can send it without that.
-    fn lacks(&self, answer: &TransactionRecord, method: &str) -> Option<(String, bool)> {
+    /// the headers without which such a page can still send it.
+    fn lacks(&self, answer: &TransactionRecord, method: &str) -> Option<(String, Vec<String>)> {
         let names = self.asks_for.as_ref()?;
         if !matches!(answer.status, Some(200..=299)) {
-            return Some((format!("answers {}", status(answer)), false));
+            let says = format!("answers {}", status(answer));
+            return Some((says, self.unasked(method)));
         }
         // With credentials `*` is a name as any other.
         let has = |header: &str, value: &str| {
@@ -145,7 +153,7 @@ impl Write {
             its.any(|it| it.value.split(',').any(|it| it.trim() == value))
         };
         if method != "POST" && !has("access-control-allow-methods", method) {
-            return Some((format!("does not allow {method}"), false));
+            return Some((format!("does not allow {method}"), Vec::new()));
         }
         let allowed = |name: &&String| {
             let headers = answer.response.iter().flat_map(|it| &it.headers);
@@ -156,10 +164,23 @@ impl Write {
                 all.any(|it| it.trim().eq_ignore_ascii_case(name))
             })
         };
-        let missing = names.iter().find(|name| !allowed(name))?;
-        let can_go = missing != "content-type";
-        Some((format!("does not allow the header {missing}"), can_go))
+        let missing: Vec<_> = names.iter().filter(|it| !allowed(it)).cloned().collect();
+        let first = missing.first()?;
+        Some((format!("does not allow the header {first}"), missing))
     }
+}
+
+/// What is left to say of a write that such a page can send without these headers: as
+/// plain text a body needs no question.
+fn not_tried(without: &[String]) -> String {
+    let (kind, own): (Vec<_>, Vec<_>) = without.iter().partition(|it| *it == "content-type");
+    let own = own.into_iter().map(String::as_str).collect::<Vec<_>>();
+    let how = match (kind.is_empty(), own.is_empty()) {
+        (true, _) => format!("without {}", own.join(", ")),
+        (false, true) => "as text/plain".to_string(),
+        (false, false) => format!("as text/plain and without {}", own.join(", ")),
+    };
+    format!(" Whether it does the same {how} was not tried.")
 }
 
 /// Whether an answer says what the person's own said, as far as one alone can tell: the
@@ -215,23 +236,25 @@ impl Run {
         let none = format!("OPTIONS allows none of {count} origins of another site");
         let is_asked = write.asks_for.is_some();
         if let (None, true) = (&best, is_asked) {
-            let Some((origin, row, (lacks, can_go))) = near else {
-                let says = format!("{none}, so a browser does not send the {method} from there. It did not go out.");
-                return Ok(Said::new(Came::NotFound, says));
+            let (says, without) = match &near {
+                Some((origin, _, (lacks, without))) => (
+                    format!("OPTIONS allows {} with credentials, but it {lacks}. The {method} did not go out.", origin.value),
+                    without.clone(),
+                ),
+                None if method == "POST" => {
+                    (format!("{none}. The POST did not go out."), write.unasked(method))
+                }
+                None => (
+                    format!("{none}, so a browser does not send the {method} from there. It did not go out."),
+                    Vec::new(),
+                ),
             };
-            let mut says = format!(
-                "OPTIONS allows {} with credentials, but it {lacks}. The {method} did not go out.",
-                origin.value
-            );
-            if can_go {
-                says += " Whether it does the same without that header was not tried.";
-            }
-            let came = if can_go {
-                Came::Unclear
-            } else {
-                Came::NotFound
+            let mut said = match without.is_empty() {
+                true => Said::new(Came::NotFound, says),
+                false => Said::new(Came::Unclear, says + &not_tried(&without)),
             };
-            return Ok(Said::new(came, says).by(&row));
+            said.shown_by = near.map(|(_, row, _)| row.id);
+            return Ok(said);
         }
         // From where they all go along, or as HTTP says that a browser does it.
         let from = best.as_ref().map_or(&origins[0], |it| it.0);

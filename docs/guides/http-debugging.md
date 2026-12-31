@@ -1038,6 +1038,8 @@ out from.
 - Where the server lets none through, a browser does not send the write, and neither does
   Sniper. Only a POST with a form or plain text and no header of the app needs no question,
   and goes out in any case.
+- A page can send any other POST in that way too: as plain text, and without the headers of
+  the app. Whether the server takes that was not tried, so the result is unclear.
 - The write keeps all that it has, as without what names the thing it could change more
   than that one. A cookie that a browser holds back stays behind, and the dialog names it
   before the start, as `goes` of `--dry-run` does.

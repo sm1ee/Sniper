@@ -270,7 +270,8 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
             )
         },
         Case {
-            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header content-type. The POST did not go out.",
+            came: "unclear",
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header content-type. The POST did not go out. Whether it does the same as text/plain was not tried.",
             ..case("not JSON", sends_json("POST"), |it| {
                 it.allows_but(204, "", "content-type")
             })
@@ -287,10 +288,34 @@ async fn a_write_goes_out_once_at_most_from_a_site_that_was_let_through() {
         },
         Case {
             came: "unclear",
-            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header x-client. The POST did not go out. Whether it does the same without that header was not tried.",
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it does not allow the header x-client. The POST did not go out. Whether it does the same without x-client was not tried.",
             ..case("not a header of the app", also(sends_json("POST"), "X-Client", "web"), |it| {
                 it.allows_but(204, "", "x-client")
             })
+        },
+        // A page can send a POST as plain text, and nobody is asked before that.
+        Case {
+            came: "unclear",
+            says: "OPTIONS allows none of 6 origins of another site. The POST did not go out. Whether it does the same as text/plain was not tried.",
+            ..case("JSON where nobody knows OPTIONS", sends_json("POST"), closed)
+        },
+        Case {
+            came: "unclear",
+            says: "OPTIONS allows none of 6 origins of another site. The POST did not go out. Whether it does the same without x-requested-with was not tried.",
+            ..case(
+                "a form of the app where nobody knows OPTIONS",
+                also(form(), "X-Requested-With", "XMLHttpRequest"),
+                closed,
+            )
+        },
+        Case {
+            came: "unclear",
+            says: "OPTIONS allows http://{random}.example.net with credentials, but it answers 405. The POST did not go out. Whether it does the same as text/plain and without x-client was not tried.",
+            ..case(
+                "a gateway that allows a 405",
+                also(sends_json("POST"), "X-Client", "web"),
+                |it| it.allows(405, ""),
+            )
         },
         Case {
             says: "OPTIONS allows http://{random}.example.net with credentials, but it answers 403. The PATCH did not go out.",
