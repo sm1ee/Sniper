@@ -525,24 +525,61 @@ fn what_a_look_had_before_is_told_by_name() {
         )
     };
     let shown = r#"{"id":7,"name":"eve","role":"user","price":"5.00"}"#;
-    for (body, names) in [
-        ("name=eve&note=hello", Some("name")),
-        ("name=eve&price=5&note=hello", Some("name, price")),
+    // With names of its own.
+    let other = r#"{"id":7,"displayName":"eve","kind":"user","plan":"free"}"#;
+    let page = r#"<title>Order 7</title><input name=name value="Eve O&#39;Hara">
+        <input name=role value="user"><button>Save</button>"#;
+    for (shown, was, body, names) in [
+        (shown, "", "name=eve&note=hello", Some("name")),
+        (
+            shown,
+            "",
+            "name=eve&price=5&note=hello",
+            Some("name, price"),
+        ),
         // Another value of one would have shown it.
-        ("name=eve&role=admin&note=hello", None),
+        (shown, "", "name=eve&role=admin&note=hello", None),
         // It names the thing, and none of the rest is shown.
-        ("id=7&note=hello", None),
-        ("note=hello", None),
-        ("", None),
+        (shown, "", "id=7&note=hello", None),
+        (shown, "", "note=hello", None),
+        (shown, "", "", None),
+        (other, "", "name=eve&source=settings", Some("name")),
+        (other, "", "id=7&source=settings", None),
+        (
+            page,
+            "",
+            "name=Eve+O'Hara&note=hello&commit=Save",
+            Some("name, commit"),
+        ),
+        (page, "", "id=7&note=hello", None),
+        // What the person typed over is there still, and the new value is not.
+        (
+            page,
+            "name=Eve+O'Hara&role=user",
+            "name=Bob&role=user",
+            None,
+        ),
+        (other, "name=eve&role=user", "name=bob&role=user", None),
+        // The page can have no place for it.
+        (
+            page,
+            "note=old&role=user",
+            "note=new&role=user",
+            Some("role"),
+        ),
+        // The write as it is has set it since.
+        (
+            page,
+            "name=Bob&role=user",
+            "name=Eve+O'Hara&role=user",
+            Some("name, role"),
+        ),
     ] {
-        let write = write("/orders/7", &[("content-type", FORM)], body);
-        let told = stood_by_name(&write, &look("/orders/7", shown));
+        let [was, write] =
+            [was, body].map(|body| write("/orders/7", &[("content-type", FORM)], body));
+        let told = stood_by_name(&write, Some(&was), &look("/orders/7", shown));
         let says = |names| format!("The value of {names} stood there before. Type another value.");
-        assert_eq!(told, names.map(says), "{body}");
-        assert_eq!(
-            stood_by_name(&write, &look("/orders/7", "<p>eve</p>")),
-            None
-        );
+        assert_eq!(told, names.map(says), "{body} {shown}");
     }
 }
 

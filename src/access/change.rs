@@ -41,6 +41,7 @@ use crate::{
     graphql,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord, CHANGE_NOTE},
     recheck::{asks_password, is_cut},
+    recon_sources::entity_decode,
     response_changes::{compare, is_a_moment, text, Change, Stopped},
     service_map_openapi::static_path,
     session::SessionContext,
@@ -1013,24 +1014,48 @@ fn stood_there(sent: &[Leaf], look: &TransactionRecord) -> bool {
     !sent.is_empty() && sent.iter().all(has)
 }
 
-/// That a look had what the write sends, where it has other names than those too: none
-/// of the fields that it shows had another value, so it cannot show the write. What
-/// names the thing is no such field.
-fn stood_by_name(write: &EditableRequest, look: &TransactionRecord) -> Option<String> {
+/// That a look had what the write sends, under any name, so that it cannot show the
+/// write. None where it had another value of one: under the name of the field, or the one
+/// that the person typed over, which `was` has. What names the thing is no such field.
+fn stood_by_name(
+    write: &EditableRequest,
+    was: Option<&EditableRequest>,
+    look: &TransactionRecord,
+) -> Option<String> {
     let mut found = Vec::new();
-    leaves("", &json(look)?, &mut found);
+    let body = json(look);
+    if let Some(body) = &body {
+        leaves("", body, &mut found);
+    }
+    let page = text(look.response.as_ref()).filter(|_| body.is_none());
+    let page = entity_decode(&page.unwrap_or_default());
+    let has = |value: &str| {
+        found.iter().any(|it| is_same(&it.1, value))
+            || forged::word_in(&page, &forged::plainly(value)).is_some()
+    };
+    let before = was.map(values_sent).unwrap_or_default();
+    // A short one stands in any page.
+    let is_told = |it: &&Leaf| it.1.len() >= forged::SHORTEST && has(&it.1);
+
     let address = format!("{}/{}", look.path, write.path);
+    let is_its_id = |value: &str| address.split(['/', '?', '&', '=']).any(|it| it == value);
     let mut stood = Vec::new();
     for (name, value) in values_sent(write) {
-        let mut its = found.iter().filter(|it| plain(&it.0) == plain(&name));
-        let is_its_id = |value| address.split(['/', '?', '&', '=']).any(|it| it == value);
-        if its.clone().next().is_none() || is_its_id(unquoted(&value)) {
+        if is_its_id(unquoted(&value)) {
             continue;
         }
-        if !its.any(|it| shortest(&it.1) == shortest(&value)) {
+        let its = found.iter().filter(|it| plain(&it.0) == plain(&name));
+        let its: Vec<_> = its.collect();
+        let is_there = match its.is_empty() {
+            true => has(&value),
+            false => its.iter().any(|it| is_same(&it.1, &value)),
+        };
+        let mut old = before.iter().filter(|it| it.0 == name).filter(is_told);
+        if is_there {
+            stood.push(name);
+        } else if !its.is_empty() || old.next().is_some() {
             return None;
         }
-        stood.push(name);
     }
     let names = stood.join(", ");
     (!names.is_empty())
@@ -1309,8 +1334,14 @@ impl CheckChange {
         let had = text(before[1].response.as_ref());
         looking.had = had.unwrap_or_default().into_owned();
         // Somebody leaves one out after the write as it is, which set the values then.
-        let left = plan.left.is_some();
-        let stood = left.then(|| stood_by_name(&write, &before[1])).flatten();
+        let stood = if plan.left.is_some() {
+            let store = &looking.sender.session.store;
+            let was = store.get(self.source_transaction_id.unwrap_or_default());
+            let was = was.await.map(|it| it.editable_request());
+            stood_by_name(&write, was.as_ref(), &before[1])
+        } else {
+            None
+        };
         let judge = move |looks: [&TransactionRecord; 3], first: Option<&Judged>| {
             let (answer, has_token) = ((*answer).as_ref(), plan.has_others_token);
             match kept {

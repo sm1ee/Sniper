@@ -533,19 +533,22 @@ fn shown(text: &str, wrote: &[String]) -> String {
 }
 
 /// A value that is found again as a word of a text.
-const SHORTEST: usize = 3;
+pub(super) const SHORTEST: usize = 3;
+
+/// Where a value is a word of a text, or several.
+pub(super) fn word_in(text: &str, word: &str) -> Option<usize> {
+    let is_in = |it: Option<char>| it.is_some_and(char::is_alphanumeric);
+    let places = text.match_indices(word).filter(|_| !word.is_empty());
+    places.map(|it| it.0).find(|at| {
+        let (before, after) = (&text[..*at], &text[at + word.len()..]);
+        !is_in(before.chars().next_back()) && !is_in(after.chars().next())
+    })
+}
 
 /// The longest value that was sent and is a word of a text, or several, and where.
 fn longest_in<'a>(text: &str, wrote: &'a [String]) -> Option<(usize, &'a str)> {
-    let place = |word: &str| {
-        let is_in = |it: Option<char>| it.is_some_and(char::is_alphanumeric);
-        text.match_indices(word).map(|it| it.0).find(|at| {
-            let (before, after) = (&text[..*at], &text[at + word.len()..]);
-            !is_in(before.chars().next_back()) && !is_in(after.chars().next())
-        })
-    };
     let words = wrote.iter().filter(|it| it.len() >= SHORTEST);
-    let found = words.filter_map(|it| Some((place(it)?, &**it)));
+    let found = words.filter_map(|it| Some((word_in(text, it)?, &**it)));
     found.max_by_key(|(_, it)| it.len())
 }
 
