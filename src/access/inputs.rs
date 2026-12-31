@@ -71,6 +71,7 @@ pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warn
 pub(crate) use accounts::{
     hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
 };
+pub(crate) use addresses::LOOK_AGAIN;
 use entities::{Came as OfEntities, Entities};
 use moves::Moves;
 use operators::{MOST_FOR_AN_OPERATOR, WRONG};

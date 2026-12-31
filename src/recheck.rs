@@ -23,7 +23,7 @@ use crate::{
     access::{
         cache::{out_of_a_cache, shows_a_cache},
         change::is_an_error,
-        inputs::site_led_to,
+        inputs::{site_led_to, LOOK_AGAIN},
         other_site::{self, OTHER_SITE},
         params::is_another_page,
         token::TOKEN,
@@ -382,6 +382,9 @@ impl Plan {
         let check = finding.check.as_ref();
         // Such as a call of the server, which no answer shows.
         let why = match finding.category == INPUTS {
+            true if finding.detail.contains(LOOK_AGAIN) => {
+                "Retest cannot check this finding. Its text names the request for Check inputs."
+            }
             true => "Retest cannot check this finding. Use Check inputs on its request again.",
             false => "This finding has no control request to check it with.",
         };

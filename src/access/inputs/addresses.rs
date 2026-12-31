@@ -215,6 +215,8 @@ struct Called {
     why: Option<&'static str>,
 }
 
+/// The row of such a finding is no request that Check inputs takes.
+pub(crate) const LOOK_AGAIN: &str = "To look again, use Check inputs on request ";
 const ONCE: &str = "something called its address once and not again";
 const NOT_ASKED: &str = "the OAST server could not be asked for callbacks";
 
@@ -491,6 +493,12 @@ impl Run {
         let shown_by = store.shared(went.request?).await?;
         let mut finding = self.finding(title, severity, &says, why, &went.value, &shown_by);
         finding.detail = format!("{says}, from {}. {why}", call.remote_addr);
+        if is_an_entity {
+            finding.detail += &format!(
+                " {LOOK_AGAIN}{} in HTTP: this one has a DOCTYPE of its own.",
+                self.plan.number
+            );
+        }
         Some(Judged::Reacts(Box::new(Found {
             says,
             finding,

@@ -184,6 +184,20 @@ async fn a_parser_that_opens_an_entity_is_told_with_its_proof() {
         // Its row is the one that shows it.
         let shown = app.session.store.get(found.record_id).await.unwrap();
         assert!(shown.request.body_preview.contains("SYSTEM"), "{what}");
+        // Its row has the DTD of the check, so Check inputs does not take that one.
+        let retest = recheck::Plan::of(&app.state, &app.session, found.id).await;
+        if let Some(why) = retest.err() {
+            let says =
+                "Retest cannot check this finding. Its text names the request for Check inputs.";
+            assert_eq!(why, says, "{what}");
+            let number = found
+                .detail
+                .split("Check inputs on request ")
+                .nth(1)
+                .unwrap();
+            let number: u64 = number.split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(Some(number), preview["number"].as_u64(), "{what}");
+        }
         // The second time it is the same one.
         let again = run(&app, id, json!({ "can_change": true })).await.unwrap();
         assert_eq!(listed(&app).await.len(), 1, "{what}: {again}");
