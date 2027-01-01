@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    access::inputs::{self, Secret},
+    access::inputs::{self, Secret, Sought},
     agent::hidden::{from_its_key, Unseen, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
     model::{BodyEncoding, HeaderRecord, MessageRecord, TransactionRecord},
@@ -316,12 +316,10 @@ async fn markdown(
             titles.extend(also.into_iter().map(|it| it.title));
             let sent = format!("{} {}", control.method, control.path);
             let sent = inputs::without(&sent, &secrets);
-            let shown = hide(sent.clone(), 0, &titles).await;
+            let mut shown = hide(sent.clone(), 0, &titles).await;
             hidden.extend(secrets.into_iter().map(|it| it.value));
             hidden.extend(zeroed(&sent, &shown));
-            let shown = long_first(hidden.clone())
-                .iter()
-                .fold(shown, |shown, value| shown.replace(value, "\0"));
+            blot([&mut shown], hidden.clone());
             let headers = &control.request.headers;
             let who = whose(check.control_sign_in.as_ref(), headers, &shown).await;
             let answered = control.response.and(control.status);
@@ -339,11 +337,7 @@ async fn markdown(
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }
     // Who writes a finding names the token that they have read.
-    for value in long_first(hidden) {
-        title = title.replace(&value, "\0");
-        detail = detail.replace(&value, "\0");
-        note = note.replace(&value, "\0");
-    }
+    blot([&mut title, &mut detail, &mut note], hidden);
     let [mut summary, mut impact, mut fix] = parts(&detail);
     // Somebody wrote it as an agent writes a detail, or not.
     for (part, more) in [&mut summary, &mut impact, &mut fix]
@@ -485,9 +479,7 @@ pub(crate) fn clean(
     }
     if let Some(note) = &mut record.user_note {
         *note = blanked(note, 0, &titles, &unseen.within(note));
-        for value in long_first(hidden) {
-            *note = note.replace(&value, "\0");
-        }
+        blot([note], hidden);
         *note = marked(note);
     }
     why
@@ -506,12 +498,20 @@ fn is_media_without(message: &MessageRecord, unseen: &Unseen) -> bool {
     }
 }
 
-/// What a report takes out of the words of a finding too. A longer value comes
-/// first, or the end of it stays.
-fn long_first(mut hidden: Vec<String>) -> Vec<String> {
+/// Takes out of the words of a finding too what its messages hide. A longer value
+/// comes first, or the end of it stays.
+fn blot<const N: usize>(texts: [&mut String; N], mut hidden: Vec<String>) {
     hidden.retain(|it| it.len() >= A_VALUE);
-    hidden.sort_unstable_by_key(|it| std::cmp::Reverse(it.len()));
-    hidden
+    hidden.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    hidden.dedup();
+    let hidden: Vec<_> = hidden.iter().map(|it| Sought::new(it)).collect();
+    for text in texts {
+        for value in &hidden {
+            for at in value.places(text).into_iter().rev() {
+                text.replace_range(at, "\0");
+            }
+        }
+    }
 }
 
 /// Says where something is hidden.
@@ -1375,6 +1375,28 @@ Check the owner.
             }
             assert_eq!(report.contains(LEFT_OUT), is_left_out, "{path}: {report}");
         }
+    }
+
+    /// An agent copies it from an address or from a page.
+    #[tokio::test]
+    async fn the_words_of_a_finding_hide_a_value_however_it_is_written() {
+        let (state, session) = fixture().await;
+        let request = message(
+            &[
+                ("host", "shop.example.com"),
+                ("cookie", "session=Xq7+Lm2/Vt9=Rk4Wz8N"),
+            ],
+            b"",
+        );
+        let id = found(&session, (request, None), |it| {
+            it.detail = "It is Xq7%2bLm2%2fVt9%3dRk4Wz8N in the address, Xq7&#43;Lm2/Vt9=Rk4Wz8N \
+                in the page and Xq7+Lm2\\/Vt9=Rk4Wz8N in JSON."
+                .into()
+        })
+        .await;
+        let (_, report) = report_of(&state, &[id]).await;
+        let says = "It is [hidden] in the address, [hidden] in the page and [hidden] in JSON.";
+        assert!(report.contains(says), "{report}");
     }
 
     // All that comes after it was code.

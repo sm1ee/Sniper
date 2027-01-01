@@ -7,7 +7,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use url::{Position, Url};
 
 use super::{moves::leads_to, operators::chooses, reaches::address, *};
-use crate::{model::HeaderRecord, recheck::asks_password, service_map::canonical_origin};
+use crate::{
+    model::HeaderRecord, recheck::asks_password, recon_sources::entity_decode,
+    service_map::canonical_origin,
+};
 
 /// How many earlier pages with a field for a password are read at an address.
 const PAGES: usize = 3;
@@ -195,6 +198,10 @@ pub(crate) fn to_hide(value: String) -> Secret {
 /// An address without them, as a finding has it: the page or the place tells some of them,
 /// which the text alone does not.
 pub(crate) fn without(address: &str, secrets: &[Secret]) -> String {
+    address_without(address, &sought(secrets))
+}
+
+fn address_without(address: &str, secrets: &[Sought]) -> String {
     match address.split_once('?') {
         Some((path, query)) => {
             let path = parts_without(path, '/', secrets);
@@ -206,91 +213,176 @@ pub(crate) fn without(address: &str, secrets: &[Secret]) -> String {
 
 /// And a request with its answer, for a report of it.
 pub(crate) fn hide(record: &mut TransactionRecord, secrets: &[Secret]) {
-    record.path = without(&record.path, secrets);
+    let secrets = &*sought(secrets);
+    record.path = address_without(&record.path, secrets);
     let is_a_form = record.editable_request().has_form_body();
     let body = &mut record.request.body_preview;
     *body = match is_a_form {
         true => parts_without(body, '&', secrets),
-        false => text_without(body, secrets),
+        false => cut_out(body, secrets),
     };
-    // `Referer`, and what a framework says of the page: `HX-Current-URL`.
-    let long: Vec<_> = (secrets.iter().cloned())
-        .filter(|it| it.value.len() >= A_CODE)
-        .collect();
+    // `Referer`, and what a framework says of the page: `HX-Current-URL`. The longest come
+    // first.
+    let long = secrets.partition_point(|it| it.value.len() >= A_CODE);
     for header in &mut record.request.headers {
-        header.value = text_without(&header.value, &long);
+        header.value = cut_out(&header.value, &secrets[..long]);
     }
     // A server quotes it in its error.
     if let Some(response) = &mut record.response {
         for header in &mut response.headers {
-            header.value = text_without(&header.value, secrets);
+            header.value = cut_out(&header.value, secrets);
         }
-        response.body_preview = text_without(&response.body_preview, secrets);
+        response.body_preview = cut_out(&response.body_preview, secrets);
     }
 }
 
-fn parts_without(text: &str, end: char, secrets: &[Secret]) -> String {
+fn parts_without(text: &str, end: char, secrets: &[Sought]) -> String {
+    let has_one = |it: &str| cut_out(it, secrets) != it;
     let shown = text.split_inclusive(end).map(|part| {
         let own = part.trim_end_matches(end);
         let at = own.find('=').map_or(0, |at| at + 1);
-        let value = percent_decode(&own[at..].replace('+', " "));
-        match text_without(&value, secrets) == value {
-            true => part.to_string(),
-            false => format!("{}{HIDDEN}{}", &own[..at], &part[own.len()..]),
+        let value = &own[at..];
+        if has_one(value) || has_one(&percent_decode(&value.replace('+', " "))) {
+            return format!("{}{HIDDEN}{}", &own[..at], &part[own.len()..]);
+        }
+        // `=` is the end of a Base64 in a folder, and has no name before it.
+        match end == '/' && at > 0 && has_one(own) {
+            true => format!("{HIDDEN}{}", &part[own.len()..]),
+            false => part.to_string(),
         }
     });
     shown.collect()
 }
 
-/// How a value is written: as it is, and in JSON, which can have `\u00fc` and `\/` in it.
-fn written(value: &str) -> Vec<String> {
-    let in_json = Value::from(value).to_string();
-    let in_json = &in_json[1..in_json.len() - 1];
-    let mut in_ascii = String::new();
-    for letter in in_json.chars() {
-        match letter.is_ascii() {
-            true => in_ascii.push(letter),
-            false => {
-                let units = letter.encode_utf16(&mut [0; 2]).to_vec();
-                in_ascii.extend(units.iter().map(|it| format!("\\u{it:04x}")));
-            }
-        }
-    }
-    let mut all = vec![value.to_string()];
-    for it in [in_json, &in_ascii] {
-        for it in [it.to_string(), it.replace('/', "\\/")] {
-            if !all.contains(&it) {
-                all.push(it);
-            }
-        }
-    }
-    all
+/// A value that is looked for in a text as it is, and as it is written in JSON, in an
+/// address, in one inside of another and in HTML.
+pub(crate) struct Sought {
+    value: String,
+    /// What it means, where it is written so itself.
+    meant: Option<String>,
 }
 
-/// Whether a text ends in a word. The last letter of `\n` and `\u0027` is of none.
+impl Sought {
+    pub(crate) fn new(value: &str) -> Self {
+        let meant = from_str(&format!("\"{value}\"")).unwrap_or(value.to_string());
+        let meant = (0..DEEP).fold(entity_decode(&meant), |it, _| percent_decode(&it));
+        Self {
+            value: value.to_string(),
+            meant: Some(meant).filter(|it| it != value && can_tell(it)),
+        }
+    }
+
+    pub(crate) fn places(&self, text: &str) -> Vec<Range<usize>> {
+        let is_plain = |it: char| it.is_ascii_alphanumeric() || "-._~".contains(it);
+        let all = || {
+            [Some(&self.value), self.meant.as_ref()]
+                .into_iter()
+                .flatten()
+        };
+        // Nobody writes these letters in another way. A list can have thousands of values,
+        // and a pattern for each takes time and memory.
+        let plain = |it: &str| {
+            let parts = it.split(|it| !is_plain(it));
+            text.contains(parts.max_by_key(|it| it.len()).unwrap_or_default())
+        };
+        if !all().any(|it| plain(it)) {
+            return Vec::new();
+        }
+        let of_one = |value: &String| {
+            let letters = value.chars().map(|it| match is_plain(it) {
+                true => regex::escape(&it.to_string()),
+                false => written(it, can_tell(value)),
+            });
+            letters.collect::<String>()
+        };
+        // One that is too long for a pattern is looked for as it is.
+        let pattern = (!self.value.chars().all(is_plain))
+            .then(|| Regex::new(&all().map(of_one).collect::<Vec<_>>().join("|")).ok());
+        match pattern.flatten() {
+            Some(pattern) => pattern.find_iter(text).map(|it| it.range()).collect(),
+            None => {
+                let found = text.match_indices(&self.value);
+                found.map(|(at, it)| at..at + it.len()).collect()
+            }
+        }
+    }
+}
+
+/// Whether a value is no sign such as `/` and `&`, which are written so all over a page.
+fn can_tell(value: &str) -> bool {
+    value.len() >= 4 && value.contains(char::is_alphanumeric)
+}
+
+/// The values of them, each once. A longer one comes first, or its end stays.
+fn sought(secrets: &[Secret]) -> Vec<Sought> {
+    let mut values: Vec<_> = secrets.iter().map(|it| &*it.value).collect();
+    values.retain(|it| !it.is_empty());
+    values.sort_unstable_by_key(|it| (std::cmp::Reverse(it.len()), *it));
+    values.dedup();
+    values.into_iter().map(Sought::new).collect()
+}
+
+/// A pattern for each way that a letter is written, which begins with the longest.
+fn written(letter: char, in_all: bool) -> String {
+    let plain = letter.to_string();
+    let in_json = Value::from(&*plain).to_string();
+    let units = letter.encode_utf16(&mut [0; 2]).to_vec();
+    let units = units.iter().map(|it| format!(r"\\u(?i:{it:04x})"));
+    let mut ways = vec![
+        units.collect(),
+        regex::escape(&in_json[1..in_json.len() - 1]),
+    ];
+    ways.extend((letter == '/').then(|| r"\\/".to_string()));
+    if in_all {
+        let bytes = plain.bytes().map(|it| format!("%(?:25)*(?i:{it:02x})"));
+        let number = u32::from(letter);
+        ways.insert(0, bytes.collect());
+        ways.insert(0, format!("&#(?:0*{number}|[xX]0*(?i:{number:x}));"));
+        let name = match letter {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&apos;",
+            ' ' => r"\+",
+            _ => "",
+        };
+        if !name.is_empty() {
+            ways.insert(0, name.to_string());
+        }
+    }
+    ways.push(regex::escape(&plain));
+    format!("(?:{})", ways.join("|"))
+}
+
+/// Whether a text ends in a word. The last letter of `\n`, `\u0027` and `%3D` is of none.
 fn ends_in_a_word(text: &str) -> bool {
     let is_one = text.ends_with(char::is_alphanumeric);
     let mut last = text.char_indices().rev().take(6);
     let escape = last.find(|(_, it)| *it == '\\');
     let escape = escape.map(|(at, _)| text[at + 1..].as_bytes());
-    is_one && !matches!(escape, Some([b'n' | b'r' | b't'] | [b'u', _, _, _, _]))
+    let is_hex = |it: char| it.is_ascii_hexdigit();
+    let sign = text
+        .strip_suffix(is_hex)
+        .and_then(|it| it.strip_suffix(is_hex));
+    let is_a_sign = sign.is_some_and(|it| it.trim_end_matches("25").ends_with('%'));
+    let is_escaped = matches!(escape, Some([b'n' | b'r' | b't'] | [b'u', _, _, _, _]));
+    is_one && !is_escaped && !is_a_sign
+}
+
+pub(super) fn text_without(text: &str, secrets: &[Secret]) -> String {
+    cut_out(text, &sought(secrets))
 }
 
 /// A part of a word is none.
-pub(super) fn text_without(text: &str, secrets: &[Secret]) -> String {
+fn cut_out(text: &str, secrets: &[Sought]) -> String {
     let mut text = text.to_string();
-    for Secret { value, .. } in secrets.iter().filter(|it| !it.value.is_empty()) {
-        for value in written(value) {
-            let mut from = 0;
-            while let Some(at) = text[from..].find(&value).map(|at| from + at) {
-                let end = at + value.len();
-                let is_in_a_word =
-                    ends_in_a_word(&text[..at]) || text[end..].starts_with(char::is_alphanumeric);
-                from = end;
-                if !is_in_a_word {
-                    text.replace_range(at..end, HIDDEN);
-                    from = at + HIDDEN.len();
-                }
+    for secret in secrets {
+        for at in secret.places(&text).into_iter().rev() {
+            let is_in_a_word = ends_in_a_word(&text[..at.start])
+                || text[at.end..].starts_with(char::is_alphanumeric);
+            if !is_in_a_word {
+                text.replace_range(at, HIDDEN);
             }
         }
     }

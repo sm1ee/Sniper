@@ -902,3 +902,35 @@ async fn the_report_has_no_value_that_its_name_in_the_sequence_or_in_the_answer_
     let id = it.add(None, rows[1], json!({})).await.unwrap();
     assert!(it.report(id).await.contains("GET /go/1002-88134"));
 }
+
+/// PHP writes `\/` in its JSON, the next address has it encoded, and the page with entities.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_report_has_no_value_of_a_step_in_another_spelling() {
+    let it = Fixture::start().await;
+    let answer = r#"{"access_token":"tk5f2a\/9c1b+7e3d4a68=="}"#;
+    it.shop_says("/visit", says(200, answer));
+    let page = "<a href='/in?u=tk5f2a%2f9c1b%2b7e3d4a68%3d%3d'>tk5f2a&#x2F;9c1b&#43;7e3d4a68==</a>";
+    it.shop_says("/go", says(200, page));
+    let encoded = "tk5f2a%2F9c1b%2B7e3d4a68%3D%3D";
+    let twice = encoded.replace('%', "%25");
+    let mut go = it.step(&format!("GET /go?q={encoded}&to=%2Fin%3Fu%3D{twice}"), &[]);
+    let referer =
+        json!({ "name": "Referer", "value": format!("http://{}/a/{encoded}/b", it.host) });
+    let headers = &mut go["request"]["headers"];
+    headers.as_array_mut().unwrap().push(referer);
+    let sequence = json!({
+        "id": Uuid::new_v4(), "name": "Checkout", "session_id": it.session,
+        "steps": [it.step("GET /visit", &[]), go],
+    });
+    let rows = it.run(&sequence).await;
+    let id = it.add(None, rows[1], json!({})).await.unwrap();
+    let report = it.report(id).await;
+    assert!(!report.contains("7e3d4a68"), "{report}");
+    for shown in [
+        "GET /go?q=[hidden]&to=",
+        "/a/[hidden]/b",
+        "u=[hidden]'>[hidden]</a>",
+    ] {
+        assert!(report.contains(shown), "{shown}: {report}");
+    }
+}
