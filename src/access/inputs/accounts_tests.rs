@@ -739,6 +739,12 @@ async fn a_request_with_a_password_or_a_code_needs_a_yes() {
             r#"{"query":"mutation($m: ID, $p: String) { login(email: $m, password: $p) { id } }","variables":{"m":"bob","p":"good1"}}"#,
             Some("variables.p"),
         ),
+        (
+            "POST /graphql",
+            JSON,
+            r#"{"document":"mutation($m: ID, $p: String) { login(email: $m, password: $p) { id } }","variables":{"m":"bob","p":"good1"}}"#,
+            Some("variables.p"),
+        ),
         ("GET /reports?q=abc&api_key=ab12cd34", "", "", None),
         ("GET /reports?q=abc", "", "", None),
     ] {
@@ -1039,6 +1045,44 @@ fn values(method: &str, body: &Value) -> Values {
         ..at_all()
     };
     inputs(&request, false, &HashSet::new())
+}
+
+/// Where a request has the hash of a query alone, or where the query has no such variable.
+#[test]
+fn a_variable_that_no_query_gives_to_anything_is_told() {
+    let extensions = json!({ "persistedQuery": { "version": 1, "sha256Hash": "ab12" } });
+    let variables = json!({ "m": "bob", "p": "sunshine", "password": "good1" });
+    let hash = json!({ "extensions": extensions, "variables": variables });
+    let query = "mutation($m: ID) { enter(name: $m) { id } }";
+    let text = json!({ "query": query, "variables": { "m": "bob", "p": "sunshine" } });
+    for (body, is_graphql, tried, unnamed) in [
+        (
+            &hash,
+            true,
+            "variables.m variables.p",
+            "variables.m variables.p",
+        ),
+        (&text, true, "variables.m variables.p", "variables.p"),
+        // Nobody says that this one is GraphQL.
+        (
+            &json!({ "variables": { "m": "bob" } }),
+            false,
+            "variables.m",
+            "",
+        ),
+    ] {
+        let request = EditableRequest {
+            body: body.to_string(),
+            ..at_all()
+        };
+        let found = inputs(&request, is_graphql, &HashSet::new());
+        let names: Vec<_> = found.inputs.iter().map(|it| &*it.name).collect();
+        assert_eq!(
+            (&*names.join(" "), &*found.unnamed.join(" ")),
+            (tried, unnamed),
+            "{body}"
+        );
+    }
 }
 
 #[test]

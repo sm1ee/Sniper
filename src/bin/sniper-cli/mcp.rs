@@ -3387,6 +3387,14 @@ mod tests {
                 ),
                 false,
             ),
+            (
+                graphql,
+                &graphql.replace(
+                    ",\"var",
+                    r#","document":"mutation($p:ID){post(text:$p)}","var"#,
+                ),
+                false,
+            ),
             // To no other request of a batch, also where the batch had it, and a batch
             // that uses a name twice tells nobody which is which.
             (

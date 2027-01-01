@@ -1881,6 +1881,7 @@ mod tests {
             let query = serde_json::json!(query);
             for text in [
                 format!(r#"{{"query":{query},"variables":{variables}}}"#),
+                format!(r#"{{"document":{query},"variables":{variables}}}"#),
                 format!(r#"[{{"variables" : {variables}, "operationName":"L","query" : {query}}}]"#),
                 format!("POST /graphql HTTP/1.1\nhost: example.com\n\n{{\"variables\":{variables},\"query\":{query}}}\n"),
             ] {

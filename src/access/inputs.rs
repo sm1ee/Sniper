@@ -483,7 +483,12 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         ..it
     };
     let raw = raw.into_iter().map(|it| shown(it).name);
-    let is_unnamed = |it: &&Input| it.stands_in_the_body() && unnamed.contains(&it.at.start);
+    let is_unnamed = |it: &&Input| {
+        // Of a hash only the server has the text.
+        let is_a_variable = is_graphql && it.name.contains("variables.");
+        is_a_variable && given.named(it).nth(1).is_none()
+            || it.stands_in_the_body() && unnamed.contains(&it.at.start)
+    };
     let unnamed = found
         .iter()
         .filter(is_unnamed)
@@ -518,7 +523,8 @@ impl Given {
 
     fn read(&mut self, found: &[Input], deep: usize) {
         for it in found {
-            if it.name.rsplit('.').next() == Some("query") {
+            // Some apps call the text of a query a document.
+            if matches!(it.name.rsplit('.').next(), Some("query" | "document")) {
                 gives(&it.value, &mut self.names);
                 let defaults = graphql::defaults(&it.value).into_iter();
                 self.defaults
@@ -528,7 +534,11 @@ impl Given {
                         at: 0..0,
                         value: from_str(value).unwrap_or_else(|_| value.trim_matches('"').into()),
                     }));
-            } else if deep > 0 && it.value.contains("query") {
+            } else if deep > 0
+                && ["query", "document"]
+                    .iter()
+                    .any(|name| it.value.contains(name))
+            {
                 self.read(&read(&it.value, false), deep - 1);
             }
         }
@@ -843,14 +853,18 @@ impl OfGraphql {
         const VARIABLES: usize = 1;
         static FIELD: LazyLock<Regex> = LazyLock::new(|| {
             // A server reads `"quer\u0079"` and `quer%79=` as the same name.
-            let written = |name: &str, begins: &str, escape: &str| {
-                let letters = name.bytes().enumerate().map(|(at, it)| {
-                    let begins = if at == 0 { begins } else { "" };
-                    format!("(?:{begins}{}|{escape}(?i:{it:02x}))", char::from(it))
-                });
-                format!("({})", letters.collect::<String>())
+            let written = |names: &str, begins: &str, escape: &str| {
+                let of_one = |name: &str| {
+                    let letters = name.bytes().enumerate().map(|(at, it)| {
+                        let begins = if at == 0 { begins } else { "" };
+                        format!("(?:{begins}{}|{escape}(?i:{it:02x}))", char::from(it))
+                    });
+                    letters.collect::<String>()
+                };
+                let all: Vec<_> = names.split(' ').map(of_one).collect();
+                format!("({})", all.join("|"))
             };
-            let names = ["query", "variables", "operationName", "extensions"];
+            let names = ["query document", "variables", "operationName", "extensions"];
             let json = names.map(|it| written(it, "", r"\\u00")).join("|");
             let pairs = names.map(|it| written(it, r"(?-u:\b)", "%")).join("|");
             Regex::new(&format!(r#""(?:{json})"\s*:\s*|(?:{pairs})="#)).expect("valid")
