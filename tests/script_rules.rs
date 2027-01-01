@@ -721,6 +721,29 @@ async fn a_script_that_changes_the_path_gets_the_answer_too() {
     bench.end();
 }
 
+// A browser sends its cookies one by one over HTTP/2, and the row has one header.
+#[tokio::test]
+async fn a_script_reads_the_cookies_of_http2_as_one_header() {
+    let (bench, site) = (Bench::start().await, Site::start(Some("h2")).await);
+    let code = "
+        function onRequest(request) {
+            request.headers['X-Saw'] = request.headers.cookie;
+            request.headers.cookie = request.headers.cookie.replace('b=2', 'b=9');
+        }";
+    bench.rules(&[script("", code)]).await;
+    let asked = (bench
+        .http2
+        .get(format!("https://localhost:{}/plain", site.addr.port())))
+    .header("cookie", "a=1")
+    .header("cookie", "b=2")
+    .header("cookie", "c=3");
+    soon(asked.send()).await.unwrap();
+    let sent = site.came().pop().unwrap();
+    assert_eq!(sent.header("x-saw"), Some("a=1; b=2; c=3"));
+    assert_eq!(sent.header("cookie"), Some("a=1; b=9; c=3"));
+    bench.end();
+}
+
 // The length of a body that the client never gets breaks its HTTP/2 stream.
 #[tokio::test]
 async fn a_client_that_asked_for_a_body_gets_a_whole_answer_where_a_script_asked_for_the_head() {

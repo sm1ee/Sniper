@@ -10278,11 +10278,16 @@ async fn apply_request_match_replace(
     ),
     Box<AnsweredByRule>,
 > {
-    if let Some(client) = client.filter(|client| client.version != Version::HTTP_2) {
+    if let Some(client) = client {
         let rules = session
             .match_replace
             .applying_to(used_in, &request.host, &request.path);
-        if rules.await.iter().any(MatchReplaceRule::is_enabled) {
+        // Over HTTP/2 a browser sends its cookies one by one. A script reads one
+        // header, as its row shows it; a rule that finds has always had each.
+        let is_http2 = client.version == Version::HTTP_2;
+        let reads_names =
+            |rule: &MatchReplaceRule| rule.is_enabled() && (!is_http2 || rule.script.is_some());
+        if rules.await.iter().any(reads_names) {
             name_headers_as_the_client(&mut request.headers, client).await;
         }
     }
