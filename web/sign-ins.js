@@ -45,10 +45,10 @@
         const { signs_in, owner } = await carriedBy(id, session);
         if (!signs_in) throw new Error(NOTHING_TO_SAVE);
         const own = (await call("/api/sign-ins")).filter((it) => it.session_id === session);
-        own.sort((a, b) => Date.parse(b.saved_at) - Date.parse(a.saved_at));
-        // Under another's name it would take the place of that account.
-        const offered = owner ? own.find((it) => it.name === owner) : own[0];
-        app.askName(at, offered?.name || "", (name) =>
+        // Under another's name it would take the place of that account, so where
+        // nothing says whose it is, as with a cookie that is new, none is offered.
+        const offered = own.some((it) => it.name === owner) ? owner : "";
+        app.askName(at, offered, (name) =>
           tell(call("/api/sign-ins", { session_id: session, request: id, name }), `Saved ${name}`));
       } catch (error) {
         app.fail(error);
