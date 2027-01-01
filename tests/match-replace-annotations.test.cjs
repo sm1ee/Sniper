@@ -29,7 +29,7 @@ function fixture(rules = [rule()], pending = false) {
   const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'matchReplaceRulePlace', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
     'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'rulesWithTheOneShown', 'loadMatchReplaceRules', 'jsonArray',
-    'followMatchReplaceChange', 'readMatchReplaceRules',
+    'followMatchReplaceChange', 'readMatchReplaceRules', 'putRulesUnderEdits',
     ...helpers.filter(name => appSource.includes(`function ${name}(`))], {
     state, els, TextEncoder, workspaceStateGeneration: 0,
     HTTP_COLOR_TAG_OPTIONS: new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']),
@@ -540,5 +540,31 @@ test('the window follows rules saved elsewhere, but not over a new rule', async 
   // New rule is clicked while the rules are being read.
   f.c.followMatchReplaceChange(event('Rules updated')); f.c.createNewMatchReplaceRule(); f.respond(1, [rule()]); await tick();
   assert.equal(f.state.matchReplaceRules[0].id, 'new-rule');
-  f.c.followMatchReplaceChange(event('Rules updated')); assert.equal(f.requests.length, 2);
+  f.c.followMatchReplaceChange(event('Rules updated')); f.respond(2, [rule({ enabled: false })]); await tick();
+  assert.deepEqual(plain(f.state.matchReplaceRules.map(r => [r.id, r.enabled])), [['new-rule', true], ['rule-a', false]]);
+});
+// With a draft in the editor, the list went on showing the rules of before: a script
+// that sniper-cli had switched on stood there as off.
+test('the list follows rules saved elsewhere under what is typed', async () => {
+  const f = fixture(['a', 'b'].map(id => rule({ id, enabled: false })), true); f.edit('AnnotationNote', 'draft');
+  f.c.followMatchReplaceChange({ data: '"Rules updated"' });
+  f.respond(0, [rule({ id: 'a', path_pattern: '/me' }), rule({ id: 'b' }), rule({ id: 'c' })]); await tick();
+  assert.deepEqual(plain(f.state.matchReplaceRules.map(r => [r.id, r.enabled, r.annotation_note ?? '', r.path_pattern ?? ''])),
+    [['a', true, 'draft', '/me'], ['b', true, '', ''], ['c', true, '', '']]);
+  assert.equal(f.state.matchReplaceDirty, true); assert.equal(f.toasts.length, 0);
+  const saving = f.c.saveMatchReplaceRules(); f.respond(1); assert.equal(await saving, true, 'nothing of theirs is lost by it');
+  assert.equal(f.requests[1].body.expected_rules[0][0].path_pattern, '/me');
+});
+// What they wrote there would be gone without a word.
+test('a save over a field that changed elsewhere too is refused first', async () => {
+  const f = fixture([rule({ enabled: false })], true); f.edit('Replace', 'mine');
+  const theirs = [rule({ replace: 'theirs' })];
+  f.c.followMatchReplaceChange({ data: '"Rules updated"' }); f.respond(0, theirs); await tick();
+  const [shown] = f.state.matchReplaceRules; assert.equal(shown.replace, 'mine'); assert.equal(shown.enabled, true, 'it runs');
+  const saving = f.c.saveMatchReplaceRules();
+  assert.equal(f.requests[1].body.expected_rules[0][0].replace, 'replacement.example.com', 'the server has another one');
+  refuse(f, 1); await tick(); f.respond(2, theirs); assert.equal(await saving, false);
+  assert.match(f.toasts[0][0], /changed elsewhere/);
+  const again = f.c.saveMatchReplaceRules(); assert.equal(f.requests[3].body.expected_rules[0][0].replace, 'theirs');
+  f.respond(3); assert.equal(await again, true);
 });

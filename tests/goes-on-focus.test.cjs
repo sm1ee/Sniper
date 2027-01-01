@@ -292,7 +292,7 @@ test("a rule that is deleted elsewhere leaves the keys to no other rule", async 
   let lost = 0;
   const editor = {}, rules = [{ id: "b" }];
   const state = { matchReplaceRules: [], selectedMatchReplaceRuleId: "a", activeTool: "proxy" };
-  const { loadMatchReplaceRules } = loadFunctions(["loadMatchReplaceRules", "readMatchReplaceRules", "jsonArray"], {
+  const { loadMatchReplaceRules } = loadFunctions(["loadMatchReplaceRules", "readMatchReplaceRules", "jsonArray", "matchReplaceRuleUnsaved", "canonicalMatchReplaceRule"], {
     state, workspaceStateGeneration: 0, currentSessionId: () => "s", getMatchReplaceSaveOwner: () => ({}), sessionQueryPath: (path) => path,
     fetch: async () => ({ ok: true, json: async () => rules }), requireOkResponse: async () => {}, renderMatchReplaceRules() {},
     document: { getElementById: () => ({ parentElement: editor }) },

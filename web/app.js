@@ -9917,41 +9917,50 @@ async function loadMatchReplaceRules() {
   const owner = getMatchReplaceSaveOwner();
   const saveToken = state.matchReplaceSaveToken || 0;
   const acknowledgedToken = owner.acknowledgedToken;
-  const draftVersion = state.matchReplaceDraftVersion || 0;
   if (owner.pendingWriteCount) return;
-  if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
-    return;
-  }
   const response = await fetch(sessionQueryPath("/api/match-replace", sessionId));
   await requireOkResponse(response, "Could not load the Replace rules.");
   const rules = readMatchReplaceRules(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
-    || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
-    || draftVersion !== (state.matchReplaceDraftVersion || 0)) {
-    return;
-  }
-  if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
+    || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken) {
     return;
   }
   // The Fuzzer says when a rule applies to what it sends.
   if (state.activeTool === "fuzzer") scheduleFuzzerSetupRender();
-  state.matchReplaceRules = rules;
-  state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
+  if (state.matchReplaceRules.some((rule) => matchReplaceRuleUnsaved(rule))) putRulesUnderEdits(rules);
+  else {
+    state.matchReplaceRules = rules;
+    state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
+    state.matchReplaceDirty = false;
+  }
   if (!state.matchReplaceRules.some((rule) => rule.id === state.selectedMatchReplaceRuleId)) {
     letGoOfKeys(document.getElementById("matchReplaceEditorHeader").parentElement);
     state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   }
-  state.matchReplaceDirty = false;
   state.matchReplaceEditorSessionId = sessionId;
   renderMatchReplaceRules();
 }
 
+// The rules as the server has them now, under what is typed here: the list says
+// which of them run. Where a field changed in both places, the rule counts as saved
+// as it was, so that the server refuses the next save and the person hears of it.
+function putRulesUnderEdits(rules) {
+  const { matchReplaceRules: edited, matchReplaceSavedRules: before } = state;
+  const isSame = SniperScriptRule.isSameValue;
+  putRuleEditsOnTop(edited, before, rules);
+  state.matchReplaceSavedRules = rules.map((rule) => {
+    const [edit, was] = [edited, before].map((list) => list.find((item) => item.id === rule.id) || {});
+    const isBoth = was.id && Object.keys(edit).some((field) => !isSame(edit[field], was[field])
+      && !isSame(rule[field], was[field]) && !isSame(edit[field], rule[field]));
+    return isBoth ? { ...was, enabled: rule.enabled, annotation_only_enabled: rule.annotation_only_enabled } : { ...rule };
+  });
+}
+
 // sniper-cli, an agent or another window saved rules. Replace shows them, and
-// the Fuzzer says whether one applies to what it sends. An edit or a new rule
-// here stays: its save is refused, and reads them then.
+// the Fuzzer says whether one applies to what it sends.
 function followMatchReplaceChange(event) {
   // "Rules applied" has the same source, for each request a rule changes.
-  if (!String(event.data).includes('"Rules updated"') || untouchedNewMatchReplaceRule()) return;
+  if (!String(event.data).includes('"Rules updated"')) return;
   loadMatchReplaceRules().catch((error) => console.error(error));
 }
 
