@@ -2683,8 +2683,12 @@ async fn a_request_that_a_rule_makes_unsendable_is_listed() {
     assert_eq!(records.len(), 2);
     for record in records {
         assert_eq!((record.status, &*record.path), (Some(400), "/or ders"));
+        assert_eq!(
+            record.notes[0],
+            "Replace rule applied to the request: /orders"
+        );
         assert!(
-            record.notes[0].contains("Proxy rejected request"),
+            record.notes[1].contains("Proxy rejected request"),
             "{:?}",
             record.notes
         );
