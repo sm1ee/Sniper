@@ -24631,7 +24631,8 @@ async function saveTargetScopeBlock() {
 }
 
 // The scope saved elsewhere, with the lines that were added and removed here.
-async function reloadScopeUnderDraft() {
+// `typed` stays here as one that was added, whatever was saved since.
+async function reloadScopeUnderDraft(typed) {
   if (await loadTargetSiteMap() === false) return;
   const [began] = state.targetScopeBegan;
   const saved = scopeLists(state.runtime);
@@ -24639,7 +24640,7 @@ async function reloadScopeUnderDraft() {
     const mine = scopePatternLines(editor.value);
     return formatScopePatternsText([
       ...saved[list].filter((line) => mine.includes(line) || !began[list].includes(line)),
-      ...mine.filter((line) => !began[list].includes(line) && !saved[list].includes(line)),
+      ...mine.filter((line) => (line === typed || !began[list].includes(line)) && !saved[list].includes(line)),
     ]);
   };
   state.targetScopeDraft = els.targetScopeEditor.value = merged("scope_patterns", els.targetScopeEditor);
@@ -24652,8 +24653,8 @@ async function reloadScopeUnderDraft() {
 }
 
 // Saves what `change` makes of the saved lists. What is typed on the Scope page
-// stays there, over them.
-async function changeSavedScope(change) {
+// stays there, over them, and so does the line `typed`.
+async function changeSavedScope(change, typed) {
   const sessionId = currentSessionId();
   const read = await fetch(sessionQueryPath("/api/runtime", sessionId));
   await requireOkResponse(read, "Could not read the scope.");
@@ -24666,8 +24667,9 @@ async function changeSavedScope(change) {
   });
   await requireOkResponse(response, "Could not save the scope.");
   if (sessionId === currentSessionId()) {
+    if (scopePatternLines(els.targetScopeEditor.value).includes(typed)) state.targetScopeDirty = true;
     // A field with the caret is filled by a forced one alone.
-    await (state.targetScopeDirty ? reloadScopeUnderDraft() : loadTargetSiteMap(true));
+    await (state.targetScopeDirty ? reloadScopeUnderDraft(typed) : loadTargetSiteMap(true));
     invalidateVisibleEntriesCache();
     scheduleRefresh();
   }
@@ -24676,12 +24678,13 @@ async function changeSavedScope(change) {
 
 async function addHostToScope(host) {
   const sessionId = currentSessionId();
+  const typed = state.targetScopeDirty && scopePatternLines(els.targetScopeEditor.value).includes(host) ? host : undefined;
   const before = await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: [...hosts, host] }));
   // With none in it every host was in Scope.
   const blocks = before.block_out_of_scope && !before.scope_patterns.length;
   showActionToast(`Added ${host} to Scope${blocks ? ". Requests to other hosts are blocked now." : ""}`, "Undo", async () => {
     if (sessionId !== currentSessionId()) throw new Error("Not undone: the host is in another session.");
-    await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: hosts.filter((it) => it !== host) }));
+    await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: hosts.filter((it) => it !== host) }), typed);
   }, "toast-success", 8000);
 }
 

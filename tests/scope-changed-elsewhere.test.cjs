@@ -163,6 +163,30 @@ test("Undo fills the Scope page too while the caret is in it", async () => {
   assert.equal(f.unsaved(), false);
 });
 
+test("Undo leaves the same host where it was typed on the Scope page, not saved", async () => {
+  const f = fixture();
+  await f.context.loadTargetSiteMap();
+  f.type("a.example.com\napi.example.com");
+  await f.context.addHostToScope("api.example.com");
+  assert.equal(f.unsaved(), false);
+  await f.actions[0][2]();
+  assert.deepEqual(f.server.scope_patterns, ["a.example.com"]);
+  assert.equal(f.els.targetScopeEditor.value, "a.example.com\napi.example.com");
+  assert.equal(f.unsaved(), true);
+  assert.equal(await f.context.saveTargetScope({ skipReload: true }), true);
+  assert.deepEqual(f.server.scope_patterns, ["a.example.com", "api.example.com"]);
+});
+
+test("a typed host that was taken out again before Undo does not come back", async () => {
+  const f = fixture();
+  await f.context.loadTargetSiteMap();
+  f.type("a.example.com\napi.example.com");
+  await f.context.addHostToScope("api.example.com");
+  f.type("a.example.com");
+  await f.actions[0][2]();
+  assert.deepEqual([f.server.scope_patterns, f.els.targetScopeEditor.value, f.unsaved()], [["a.example.com"], "a.example.com", false]);
+});
+
 test("the first host says when requests to the others are blocked from then on", async () => {
   const f = fixture();
   Object.assign(f.server, { scope_patterns: [], block_out_of_scope: true });
