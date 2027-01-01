@@ -15156,15 +15156,18 @@ function showFindingCheck(finding, record, compared = null) {
   els.findingsDetailCheck.hidden = !check;
   // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
   els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length && !findingNote(finding);
-  // Somebody can delete its sequence, and then there is nothing to send.
-  const isDeleted = Boolean(steps && state.sequencesRead && !state.sequenceDefinitions.some((it) => it.id === steps.sequence_id));
-  const canCheck = Boolean(steps ? steps.shows?.length && !isDeleted : check);
+  // Somebody can delete its sequence, or its step there, and then there is nothing to send.
+  const sequence = steps && state.sequencesRead && state.sequenceDefinitions.find((it) => it.id === steps.sequence_id);
+  const isDeleted = Boolean(steps && state.sequencesRead && !sequence);
+  const isRemoved = Boolean(sequence && !sequence.steps.some((it) => it.id === steps.step_id));
+  const canCheck = Boolean(steps ? steps.shows?.length && !isDeleted && !isRemoved : check);
   els.findingsDetailRetest.hidden = !canCheck;
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;
   line.textContent = [
     ...(last ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)] : [canCheck && "Not checked"]),
-    steps && (isDeleted ? `Sequence “${steps.sequence}” was deleted` : requestsOf(steps.before.length + 1, steps.sequence)),
+    steps && (isDeleted ? `Sequence “${steps.sequence}” was deleted`
+      : isRemoved ? `Step was removed from sequence “${steps.sequence}”` : requestsOf(steps.before.length + 1, steps.sequence)),
   ].filter(Boolean).join(" · ");
   line.disabled = isDeleted;
   // Retest sends the control too, and only the request of the finding is on screen.

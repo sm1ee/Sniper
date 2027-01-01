@@ -155,7 +155,7 @@ test("a finding whose sequence was deleted says so in place of Retest", () => {
   for (const [more, read, says, isThere] of [
     [{}, [], "Sequence “Checkout” was deleted", false],
     [{ last: { ...reproduced, says: "Still there" } }, [{ id: "other" }], "Still there · Dec 24, 07:12 · Sequence “Checkout” was deleted", false],
-    [{}, [{ id: "sequence" }], "Not checked · 3 requests of Checkout", true],
+    [{}, [{ id: "sequence", steps: [{ id: "visit" }, { id: "pay" }] }], "Not checked · 3 requests of Checkout", true],
     // The list is on its way, or could not be read.
     [{}, null, "Not checked · 3 requests of Checkout", true],
   ]) {
@@ -171,6 +171,19 @@ test("a finding whose sequence was deleted says so in place of Retest", () => {
   f.c.showFindingCheck(f.finding, f.record);
   f.c.showFindingCheck({ ...f.finding, steps: undefined, check: check() }, f.record);
   assert.deepEqual([f.els.findingsDetailRetest.hidden, f.line.button.disabled], [false, false], "the next finding has both");
+});
+
+test("a finding whose step was removed from its sequence says so, and a press opens the sequence", () => {
+  for (const [more, says] of [
+    [{}, "Step was removed from sequence “Checkout”"],
+    [{ last: { ...reproduced, says: "Still there" } }, "Still there · Dec 24, 07:12 · Step was removed from sequence “Checkout”"],
+  ]) {
+    const f = fixture({ steps: steps(more) });
+    Object.assign(f.state, { sequencesRead: true, sequenceDefinitions: [{ id: "sequence", steps: [{ id: "visit" }] }] });
+    f.c.showFindingCheck(f.finding, f.record);
+    assert.equal(f.line.button.textContent, says);
+    assert.deepEqual([f.els.findingsDetailRetest.hidden, f.line.button.disabled, f.line.button.title], [true, false, "Open the sequence"]);
+  }
 });
 
 test("Retest of steps asks first where one of them can change something", async () => {
