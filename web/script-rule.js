@@ -132,7 +132,7 @@ function onRequest(request) {
   // What a test gave, for the window that compares two messages: each pair is the
   // text before the rule and the one after it. `app` makes the text of a message.
   function testView(tested, app) {
-    const { row, request, response, answered, error, output } = tested;
+    const { row, request, response, answered, error, notes, output } = tested;
     // JSON on one line shows nobody what changed in it, unless that is its spaces.
     const pair = (messages, textOf) => {
       const raw = messages.map((message) => message && textOf(message).replace(/\r\n/g, "\n"));
@@ -148,7 +148,7 @@ function onRequest(request) {
     const isChanged = ([before, after]) => before !== after;
     const isSame = !isChanged(view.request) && !isChanged(view.response);
     return {
-      ...view, output, error: error && refusal(error, {}, 0),
+      ...view, notes, output, error: error && refusal(error, {}, 0),
       title: `Test on ${row.method} ${row.host}${row.path} #${row.number}`,
       first: !isChanged(view.request) && isChanged(view.response) ? "response" : "request",
       says: { reply: "Answered by the rule: nothing is sent", drop: "Dropped by the rule: nothing is sent" }[answered]

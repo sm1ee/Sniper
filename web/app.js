@@ -39738,7 +39738,7 @@ function openRuleTest(tested) {
     responseText: (message) => buildEditableRawResponse(message, { bytes: true }),
     pretty: prettyFormat,
   });
-  const { first, error, says, output } = compareTest, lines = [];
+  const { first, error, notes, says, output } = compareTest, lines = [];
   const add = (tag, className = "") => {
     const line = document.createElement(tag);
     line.className = className;
@@ -39751,7 +39751,7 @@ function openRuleTest(tested) {
       goToRuleLine(error.line);
     });
   }
-  if (says) add("p").textContent = says;
+  for (const line of [...notes, says].filter(Boolean)) add("p").textContent = line;
   if (output.length) {
     const wrote = add("pre");
     wrote.textContent = output.join("\n");

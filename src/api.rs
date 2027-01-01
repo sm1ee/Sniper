@@ -6850,6 +6850,8 @@ struct MatchReplaceTested {
     /// What a script replies has nothing before it.
     response: Option<BeforeAfter<Option<EditableResponse>>>,
     answered: Option<&'static str>,
+    /// What the row would say beside that, such as why a rule did not run.
+    notes: Vec<String>,
     /// What a script wrote with `console.log`, by lines.
     output: Vec<String>,
     error: Option<String>,
@@ -6868,6 +6870,9 @@ async fn test_match_replace_rule(
         Some(on) => *on = true,
         None => rule.enabled = true,
     }
+    let places = payload.place.map(|place| vec![place]);
+    let places = places.or_else(|| rule.used_in.clone());
+    let in_proxy = places.is_none_or(|places| places.contains(&UsedIn::Proxy));
     if payload.place.is_none() {
         rule.used_in = None;
     }
@@ -6888,7 +6893,7 @@ async fn test_match_replace_rule(
                    Send one through the proxy, then test again.";
         return (StatusCode::BAD_REQUEST, why).into_response();
     };
-    Json(test_rule(rule, row, payload.place).await).into_response()
+    Json(test_rule(rule, row, payload.place, in_proxy).await).into_response()
 }
 
 /// A row of HTTP by its ID or its number, where a rule can change it.
@@ -6935,6 +6940,7 @@ async fn test_rule(
     rule: MatchReplaceRule,
     mut row: crate::model::TransactionRecord,
     place: Option<UsedIn>,
+    in_proxy: bool,
 ) -> MatchReplaceTested {
     // As they came, before a rule or an edit changed them.
     row.request = row.original_request.take().unwrap_or(row.request);
@@ -6966,9 +6972,18 @@ async fn test_rule(
         },
         response: None,
         answered: None,
+        notes: Vec::new(),
         output: Vec::new(),
         error: not_for_it,
     };
+    // What the script wrote and why it failed come first, and have fields of their own.
+    let notes_of = |annotations: &match_replace::RuleAnnotations| {
+        let of_runs = (annotations.scripts.iter())
+            .map(|run| usize::from(!run.output.is_empty()) + usize::from(run.error.is_some()));
+        let notes = annotations.notes.iter().skip(of_runs.sum());
+        notes.cloned().collect::<Vec<_>>()
+    };
+    tested.notes = notes_of(&applied.annotations);
     let mut ran = applied.annotations.scripts;
     let as_shown = |status: StatusCode, headers: &HeaderMap, body: &[u8]| {
         Some(EditableResponse::from_status_headers_body(
@@ -6993,6 +7008,8 @@ async fn test_rule(
         let body = bytes::Bytes::from(came.body_bytes());
         let before = as_shown(status, &headers, &body);
         let method = &tested.request.after.method;
+        // The proxy passes one without an end on as it comes: no script sees it.
+        let passes = in_proxy && proxy::is_event_stream(&headers);
         let whole = WholeResponse {
             status,
             headers,
@@ -7001,7 +7018,23 @@ async fn test_rule(
             request: Some(asked),
             is_bodyless: &|status| proxy::response_must_not_include_body(status, method),
         };
-        let applied = match_replace::apply_to_response(whole, rules).await;
+        let applied = if passes {
+            let scripts = match_replace::scripts_for_responses(&rules).await;
+            let left_out = |name| match_replace::script_left_out_note(name, None);
+            tested.notes.extend(scripts.into_iter().map(left_out));
+            if match_replace::replaces_in_response_body(&rules) {
+                let note = proxy::BODY_RULES_DID_NOT_RUN_NOTE.to_string();
+                tested.notes.push(note);
+            }
+            let applied = match_replace::apply_response_header_rules(whole.headers, &rules);
+            match_replace::AppliedResponse {
+                body: whole.body,
+                ..applied
+            }
+        } else {
+            match_replace::apply_to_response(whole, rules).await
+        };
+        tested.notes.extend(notes_of(&applied.annotations));
         ran.extend(applied.annotations.scripts);
         let status = applied.status.unwrap_or(status);
         tested.response = Some(BeforeAfter {

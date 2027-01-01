@@ -412,6 +412,7 @@ async fn a_test_shows_what_a_rule_changes_and_sends_nothing() {
         assert_eq!(response["after"]["body"], "hello price=1");
         assert_eq!(response["after"]["status"], 201);
         assert_eq!(tested["output"], json!(["loaded", "price=5"]));
+        assert_eq!(tested["notes"], json!([]), "what it wrote is told once");
         assert_eq!(
             (&tested["answered"], &tested["error"]),
             (&Value::Null, &Value::Null)
@@ -440,6 +441,7 @@ async fn a_test_shows_what_a_rule_changes_and_sends_nothing() {
     let tested = test(script("", fails), json!({})).await.unwrap();
     let error = tested["error"].as_str().unwrap();
     assert!(error.starts_with("line 3: SyntaxError"), "{error}");
+    assert_eq!(tested["notes"], json!([]));
     assert_eq!(tested["request"]["after"]["body"], "price=5");
 
     // A rule without a script, and one that is not for this request.
@@ -485,6 +487,52 @@ async fn a_test_shows_what_a_rule_changes_and_sends_nothing() {
     assert!(site.came().is_empty());
     assert_eq!(bench.rows().await.len(), 1);
     assert_eq!(bench.saved().await.len(), 1);
+    bench.end();
+}
+
+// The proxy runs no script on an answer without an end, nor on gRPC. A test showed the
+// one as changed, and said of the other that nothing changes, without the reason.
+#[tokio::test]
+async fn a_test_leaves_out_what_the_proxy_leaves_out() {
+    let (bench, site) = (Bench::start().await, Site::start(None).await);
+    let code = "function onRequest(r) { r.headers['X-A'] = '1'; }";
+    let both = format!("{code} function onResponse(r) {{ r.body = 'changed'; }}");
+    for (path, kind, code, note) in [
+        (
+            "/events",
+            "text/plain",
+            &*both,
+            "Both did not run on the response: it was passed on as it arrived.",
+        ),
+        (
+            "/raw",
+            "application/grpc",
+            code,
+            "Both did not run: a script leaves WebSocket and gRPC alone.",
+        ),
+    ] {
+        let asked = bench.browser.post(format!("http://{}{path}", site.addr));
+        let asked = asked.header("content-type", kind).body("price=5");
+        drop(asked.send().await.unwrap());
+        let row = soon(async {
+            loop {
+                let row = bench.row().await;
+                if row.path == path && row.response.is_some() {
+                    return row.id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let request = json!({ "rule": script("Both", code), "request": row.await });
+        let test = |payload| bench.post("/api/match-replace/test", payload);
+        let tested = test(request.clone()).await.unwrap();
+        assert_eq!(tested["response"]["after"], tested["response"]["before"]);
+        assert_eq!(tested["notes"], json!([note]));
+        let replayed = with(request, "place", json!("replay"));
+        let tested = test(replayed).await.unwrap();
+        let changes = tested["response"]["after"]["body"] == "changed";
+        assert_eq!(changes, path == "/events", "Replay waits for it");
+    }
     bench.end();
 }
 

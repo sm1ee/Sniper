@@ -7583,7 +7583,7 @@ impl Drop for KeepsHeldAnswerRecord {
     }
 }
 
-const BODY_RULES_DID_NOT_RUN_NOTE: &str =
+pub(crate) const BODY_RULES_DID_NOT_RUN_NOTE: &str =
     "The response was passed on as it arrived, so rules for the body did not run.";
 
 const INTERCEPT_DID_NOT_HOLD_NOTE: &str =
@@ -8349,7 +8349,7 @@ fn waits_for_the_whole_body(response: &reqwest::Response, holds: bool, for_rules
             .is_none_or(|length| length <= MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES as u64)
 }
 
-fn is_event_stream(headers: &HeaderMap) -> bool {
+pub(crate) fn is_event_stream(headers: &HeaderMap) -> bool {
     headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())

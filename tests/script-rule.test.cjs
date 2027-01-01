@@ -129,7 +129,7 @@ const app = { requestText: (m) => `${m.path}\r\n\r\n${m.body}`, responseText: (m
   pretty: (text) => text.replace(/\{(.*)\}/, (all) => JSON.stringify(JSON.parse(all), null, 1)) };
 const tested = (extra) => ({ row, request: { before: { path: "/", body: "" }, after: { path: "/", body: "" } },
   response: { before: { status: 200, body: '{"a":1,"b":2}' }, after: { status: 200, body: '{"a":1,"b":2}' } },
-  answered: null, error: null, output: [], ...extra });
+  answered: null, notes: [], error: null, output: [], ...extra });
 
 test("a test shows the message that changed, JSON line by line", () => {
   const view = script.testView(tested({ response: { before: { status: 200, body: '{"a":1,"b":2}' }, after: { status: 200, body: '{"a":1,"b":3}' } } }), app);
@@ -152,6 +152,9 @@ test("a test tells in words what no message shows", () => {
   const answered = script.testView(tested({ answered: "reply", response: { before: null, after: { status: 204, body: "" } } }), app);
   assert.equal(answered.says, "Answered by the rule: nothing is sent");
   assert.deepEqual([answered.first, answered.response[0]], ["response", null]);
+  // "Nothing changes" alone read as if the script had looked at the answer.
+  const note = "Sign did not run on the response: it was passed on as it arrived.";
+  assert.deepEqual(script.testView(tested({ notes: [note] }), app).notes, [note]);
   const dropped = script.testView(tested({ answered: "drop", response: null }), app);
   assert.equal(dropped.says, "Dropped by the rule: nothing is sent");
   assert.equal(dropped.response[0], "No response: the rule dropped the request.");
