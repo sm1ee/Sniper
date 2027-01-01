@@ -13573,7 +13573,9 @@ function openOneUseDialog(backdrop, apply, onClose) {
     setTimeout(() => backdrop.remove(), MOTION.duration);
   };
   const dialog = activeConfirmDialog = { modal: backdrop, close, hide, apply, returnFocus };
-  // The second half of a double click on what opened it is no press beside it.
+  // The second half of a double click on what opened it is no press beside it, and
+  // takes no focus from it.
+  backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop && e.detail > 1) e.preventDefault(); });
   backdrop.addEventListener("click", (e) => { if (e.target === backdrop && !(e.detail > 1)) close(); });
   return close;
 }

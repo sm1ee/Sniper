@@ -267,6 +267,17 @@ test("the second half of a double click on the way back does not close the resul
   assert.deepEqual(it.page, []);
 });
 
+test("the second half of a double click leaves the focus in the window that the first one opened", async () => {
+  const it = windows(), dialog = await it.window();
+  const keeps = (target, detail) => {
+    let kept = false;
+    dialog.page.listeners.mousedown?.({ target, detail, preventDefault: () => { kept = true; } });
+    return kept;
+  };
+  // A press beside it closes it, and two in a text of it mark a word.
+  assert.deepEqual([keeps(dialog.page, 2), keeps(dialog.page, 1), keeps(dialog.body, 2)], [true, false, false]);
+});
+
 test("the second half of a double click on a row stops there, and what comes after does not", async () => {
   const it = windows(), dialog = await it.window();
   await dialog.run();
