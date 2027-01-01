@@ -34,6 +34,7 @@ use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 const RAW: &[u8] = &[0xff, 0, 1, 0xfe];
+const ME: &str = r#"{"price":5,"role":"user","access_token":"abc"}"#;
 
 /// Ends a hang. No test waits for it otherwise.
 async fn soon<T>(of: impl Future<Output = T>) -> T {
@@ -137,6 +138,7 @@ async fn serve(
                     .header("content-encoding", "gzip")
                     .body(Body::from(gzip(b"hello"))),
                 "/raw" => answer.body(Body::from(RAW)),
+                "/api/me" => answer.body(Body::from(ME)),
                 "/denied" => answer.status(403).body(Body::from("denied")),
                 "/events" => {
                     let first = futures_util::stream::iter([Ok::<_, Infallible>("data: 1\n\n")]);
@@ -483,6 +485,148 @@ async fn a_test_shows_what_a_rule_changes_and_sends_nothing() {
     assert!(site.came().is_empty());
     assert_eq!(bench.rows().await.len(), 1);
     assert_eq!(bench.saved().await.len(), 1);
+    bench.end();
+}
+
+#[tokio::test]
+async fn a_test_finds_the_newest_row_that_the_rule_is_for() {
+    let (bench, site) = (Bench::start().await, Site::start(None).await);
+    let port = site.addr.port();
+    for (host, path) in [
+        ("localhost", "/old"),
+        ("localhost", "/raw"),
+        ("127.0.0.1", "/other"),
+    ] {
+        let url = format!("http://{host}:{port}{path}");
+        bench.browser.get(url).send().await.unwrap();
+    }
+    let rows = soon(async {
+        while bench.rows().await.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bench.rows().await
+    });
+    let rows = rows.await;
+    let here = |rule: Value| with(rule, "host_pattern", json!("localhost"));
+    let rule = here(script(
+        "",
+        "function onRequest(request) { request.path = '/new'; }",
+    ));
+    let old = with(rule.clone(), "path_pattern", json!("/old"));
+    for (rule, more, at) in [
+        (rule.clone(), json!({}), 1),
+        (old.clone(), json!({}), 0),
+        // The one that is marked, and another where the rule is not for it or it is gone.
+        (
+            rule.clone(),
+            json!({ "request": rows[0].id, "or_newest": true }),
+            0,
+        ),
+        (
+            rule.clone(),
+            json!({ "request": rows[2].id, "or_newest": true }),
+            1,
+        ),
+        (
+            rule.clone(),
+            json!({ "request": Uuid::new_v4(), "or_newest": true }),
+            1,
+        ),
+    ] {
+        let mut payload = json!({ "rule": rule });
+        for (field, value) in more.as_object().unwrap() {
+            payload[field] = value.clone();
+        }
+        let tested = bench
+            .post("/api/match-replace/test", payload)
+            .await
+            .unwrap();
+        let row = json!({
+            "id": rows[at].id, "number": rows[at].sequence, "method": "GET",
+            "host": rows[at].host, "path": rows[at].path, "http_version": "HTTP/1.1",
+        });
+        assert_eq!(tested["row"], row, "{more}");
+        assert_eq!(tested["request"]["after"]["path"], "/new");
+    }
+    let nowhere = with(rule, "host_pattern", json!("example.com"));
+    let test = bench.post("/api/match-replace/test", json!({ "rule": nowhere }));
+    let (status, said) = test.await.unwrap_err();
+    assert_eq!(status, 400);
+    assert!(
+        said.starts_with("HTTP has no request that this rule is for."),
+        "{said}"
+    );
+    bench.end();
+}
+
+/// The examples of the editor, each by its label.
+fn examples() -> Vec<(String, String)> {
+    let all = include_str!("../web/script-rule.js").replace("\r\n", "\n");
+    let (_, all) = all.split_once("const EXAMPLES = [").unwrap();
+    let (all, _) = all.split_once("}];").unwrap();
+    let parts = all.split("label: \"").skip(1).map(|one| {
+        let (label, rest) = one.split_once('"').unwrap();
+        let code = rest.split('`').nth(1).unwrap();
+        (label.to_string(), code.replace("\\\\", "\\"))
+    });
+    parts.collect()
+}
+
+#[tokio::test]
+async fn each_example_of_the_editor_runs_as_it_stands() {
+    let (bench, site) = (Bench::start().await, Site::start(None).await);
+    let url = format!("http://{}/api/me", site.addr);
+    let asked = bench.browser.post(url).body(ME).send().await.unwrap();
+    assert_eq!(asked.text().await.unwrap(), ME);
+    bench.row().await;
+    let examples = examples();
+    let labels: Vec<_> = examples.iter().map(|(label, _)| &**label).collect();
+    let all = [
+        "Change a JSON value",
+        "Sign the body",
+        "Answer without sending",
+        "Change a response",
+        "Carry a token over",
+    ];
+    assert_eq!(labels, all);
+    for (label, code) in &examples {
+        let payload = json!({ "rule": script(label, code) });
+        let tested = bench
+            .post("/api/match-replace/test", payload)
+            .await
+            .unwrap();
+        assert_eq!(tested["error"], Value::Null, "{label}");
+        let (request, response) = (&tested["request"]["after"], &tested["response"]["after"]);
+        let header = |name: &str| {
+            let headers = request["headers"].as_array().unwrap();
+            let named = headers.iter().find(|it| it["name"] == name);
+            named.map(|it| it["value"].as_str().unwrap().to_string())
+        };
+        match &**label {
+            "Change a JSON value" => {
+                let body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+                assert_eq!(body["price"], 1);
+            }
+            "Sign the body" => assert_eq!(header("X-Signature").unwrap().len(), 64),
+            "Answer without sending" => {
+                assert_eq!(tested["answered"], "reply");
+                assert_eq!(response["body"], r#"{"role":"admin"}"#);
+            }
+            "Change a response" => assert!(response["body"].as_str().unwrap().contains("admin")),
+            // Its first request has none, and the next one has that of the answer.
+            _ => {
+                assert_eq!(header("Authorization"), None);
+                bench.rules(&[script(label, code)]).await;
+                for _ in 0..2 {
+                    let url = format!("http://{}/api/me", site.addr);
+                    let asked = bench.browser.post(url).body(ME).send().await.unwrap();
+                    asked.text().await.unwrap();
+                }
+                let signed = site.came().pop().unwrap();
+                assert_eq!(signed.header("authorization"), Some("Bearer abc"));
+            }
+        }
+    }
     bench.end();
 }
 

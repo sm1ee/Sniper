@@ -204,6 +204,16 @@ impl MatchReplaceRule {
         !self.host_pattern.is_empty() || !self.path_pattern.is_empty()
     }
 
+    /// Whether it is for a request to this host and path.
+    pub(crate) fn is_at(&self, host: &str, path: &str) -> bool {
+        let part = &self.path_pattern;
+        // `/login?next=/api/me` does not go to `/api/me`. An Intercept rule still
+        // reads the query, as one for `id=5` has to.
+        let alone = path.split('?').next().unwrap_or(path);
+        let path = if part.contains('?') { path } else { alone };
+        crate::scope::is_at(host, path, &self.host_pattern, part)
+    }
+
     fn is_used_everywhere(&self) -> bool {
         let places = self.used_in.as_ref();
         places.is_none_or(|places| UsedIn::ALL.iter().all(|place| places.contains(place)))
@@ -685,18 +695,10 @@ impl MatchReplaceStore {
         came: &str,
     ) -> Vec<MatchReplaceRule> {
         let rules = self.rules.read().await;
-        let is_at = |rule: &MatchReplaceRule, path: &str| {
-            let part = &rule.path_pattern;
-            // `/login?next=/api/me` does not go to `/api/me`. An Intercept rule still
-            // reads the query, as one for `id=5` has to.
-            let alone = path.split('?').next().unwrap_or(path);
-            let path = if part.contains('?') { path } else { alone };
-            crate::scope::is_at(host, path, &rule.host_pattern, part)
-        };
         let there = |rule: &&MatchReplaceRule| {
             let places = rule.used_in.as_ref();
             places.is_none_or(|places| places.contains(&place))
-                && (is_at(rule, path) || rule.script.is_some() && is_at(rule, came))
+                && (rule.is_at(host, path) || rule.script.is_some() && rule.is_at(host, came))
         };
         rules.iter().filter(there).cloned().collect()
     }

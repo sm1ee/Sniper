@@ -6815,8 +6815,12 @@ struct MatchReplaceTest {
     session_id: Option<Uuid>,
     /// It runs whether it is on or off, saved or not.
     rule: MatchReplaceRule,
-    /// A row of HTTP by its ID or its number.
-    request: serde_json::Value,
+    /// A row of HTTP by its ID or its number. Left out, it is the newest one that
+    /// the rule is for.
+    request: Option<serde_json::Value>,
+    /// Takes the newest one too where the rule is not for `request`.
+    #[serde(default)]
+    or_newest: bool,
     /// Left out, the rule is asked as if it were used everywhere.
     place: Option<UsedIn>,
 }
@@ -6827,8 +6831,20 @@ struct BeforeAfter<T> {
     after: T,
 }
 
+/// Which row a rule was tested on.
+#[derive(Serialize)]
+struct TestedRow {
+    id: Uuid,
+    number: u64,
+    method: String,
+    host: String,
+    path: String,
+    http_version: Option<String>,
+}
+
 #[derive(Serialize)]
 struct MatchReplaceTested {
+    row: TestedRow,
     request: BeforeAfter<EditableRequest>,
     /// None where the row has no answer, and for a request that is dropped.
     /// What a script replies has nothing before it.
@@ -6858,19 +6874,61 @@ async fn test_match_replace_rule(
     if let Err(error) = validate_match_replace_rules(std::slice::from_ref(&rule)) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
-    let named = match payload.request.as_str() {
-        Some(id) => id.to_string(),
-        None => payload.request.to_string(),
+    let named = match &payload.request {
+        Some(request) => http_row(&session, request).await.map(Some),
+        None => Ok(None),
     };
-    let row = match crate::access::named(&session, &named).await {
-        Ok(id) => session.store.get(id).await,
-        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    let row = match named {
+        Ok(Some(row)) if !payload.or_newest || is_rule_for(&rule, &row) => Some(row),
+        Err(why) if !payload.or_newest => return (StatusCode::BAD_REQUEST, why).into_response(),
+        _ => newest_row_for(&session, &rule).await,
     };
-    let Some(row) = row.filter(|row| matches!(row.kind, crate::model::TrafficKind::Http)) else {
-        let why = "HTTP has no such request, or it is a tunnel, which no rule changes.";
+    let Some(row) = row else {
+        let why = "HTTP has no request that this rule is for. \
+                   Send one through the proxy, then test again.";
         return (StatusCode::BAD_REQUEST, why).into_response();
     };
     Json(test_rule(rule, row, payload.place).await).into_response()
+}
+
+/// A row of HTTP by its ID or its number, where a rule can change it.
+async fn http_row(
+    session: &SessionContext,
+    request: &serde_json::Value,
+) -> std::result::Result<crate::model::TransactionRecord, String> {
+    let named = match request.as_str() {
+        Some(id) => id.to_string(),
+        None => request.to_string(),
+    };
+    let row = session
+        .store
+        .get(crate::access::named(session, &named).await?)
+        .await;
+    row.filter(|row| matches!(row.kind, crate::model::TrafficKind::Http))
+        .ok_or_else(|| "HTTP has no such request, or it is a tunnel, which no rule changes.".into())
+}
+
+/// Whether the address of a row, as it came, is one that the rule is for.
+fn is_rule_for(rule: &MatchReplaceRule, row: &crate::model::TransactionRecord) -> bool {
+    rule.is_at(&row.host, row.original_path.as_ref().unwrap_or(&row.path))
+}
+
+/// The newest row that a rule is for. What a browser sends by itself all day is
+/// not in the list, so it is not what a person means.
+async fn newest_row_for(
+    session: &SessionContext,
+    rule: &MatchReplaceRule,
+) -> Option<crate::model::TransactionRecord> {
+    let scope = session.runtime.snapshot().await;
+    let (include, exclude) = (&scope.scope_patterns, &scope.excluded_scope_patterns);
+    let is_it = |row: &crate::model::TransactionRecord| {
+        let in_scope = || crate::scope::is_host_in_scope(&row.host, include, exclude);
+        matches!(row.kind, crate::model::TrafficKind::Http)
+            && is_rule_for(rule, row)
+            && !crate::scope::is_the_browsers_own(row.is_a_browser_request(), include, in_scope)
+    };
+    let row = session.store.newest(is_it).await?;
+    session.store.get(row.id).await
 }
 
 async fn test_rule(
@@ -6894,6 +6952,14 @@ async fn test_rule(
     let applied = match_replace::apply_to_request(before.clone(), rules.clone()).await;
     let (asked, _) = match_replace::as_a_script_reads_it(&applied.request);
     let mut tested = MatchReplaceTested {
+        row: TestedRow {
+            id: row.id,
+            number: row.sequence,
+            method: row.method.clone(),
+            host: row.host.clone(),
+            path: row.path.clone(),
+            http_version: row.http_version.clone(),
+        },
         request: BeforeAfter {
             before,
             after: applied.request,
