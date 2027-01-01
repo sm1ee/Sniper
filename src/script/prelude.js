@@ -125,7 +125,8 @@
       },
     };
     Object.defineProperty(message, "bytes", {
-      get: () => (bytes ??= text === null ? came(false) : bytesOf(text)),
+      // Not of the text that was read: bytes that are no text are lost in it.
+      get: () => (bytes ??= outcome.hasText ? bytesOf(text) : came(false)),
       set(data) {
         toWrite();
         bytes = isBytes(data) ? bytesOf(data) : fail("bytes is a Uint8Array");

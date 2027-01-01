@@ -111,9 +111,12 @@ async fn what_a_script_leaves_alone_stays_byte_for_byte() {
         "function onRequest(request) {}",
         "function onRequest(request) { request.body; request.headers.host; return request; }",
         "function onRequest(request) { request.body = request.body.replace('nothing', ''); }",
+        "function onRequest(request) { request.body; request.bytes; }",
+        "function onRequest(request) { request.body; request.bytes = request.bytes; }",
     ] {
         let message = goes(on_request(code, asked(binary)).await);
-        assert_eq!(message.body, None, "{code}");
+        let body = message.body.as_deref().unwrap_or(binary);
+        assert_eq!(body, binary, "{code}");
         assert_eq!(message.headers, asked(b"").headers, "{code}");
     }
     let code = "function onRequest(request) { request.bytes[0] = 65; }";
