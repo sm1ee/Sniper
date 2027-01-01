@@ -17,14 +17,14 @@ function fixture(rules = [rule()], pending = false) {
   const classes = () => ({ toggle() {} });
   const field = () => ({ value: '', checked: false, disabled: false, listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; } });
   const els = Object.fromEntries(['Scope', 'Target', 'Search', 'Replace', 'ReplaceLabel', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor',
-    'Annotation', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Address'].map(name => [`matchReplace${name}`, field()]));
+    'Annotation', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Address', 'Description'].map(name => [`matchReplace${name}`, field()]));
   const toggles = new Map();
   const toggle = id => { if (!toggles.has(id)) toggles.set(id, { ...field(), dataset: { ruleToggle: id } }); return toggles.get(id); };
   Object.assign(els, { matchReplaceTableBody: { innerHTML: '', querySelectorAll(selector) {
     if (selector === '[data-rule-toggle]') return state.matchReplaceRules.map(r => toggle(r.id));
     return [];
   } }, matchReplaceEditorHeader: { classList: classes() }, matchReplaceForm: { classList: classes() },
-  matchReplaceEditorPath: {}, matchReplaceEditorTitle: {}, saveMatchReplaceRuleButton: {} });
+  matchReplaceEditorPath: {}, matchReplaceEditorTitle: {}, saveMatchReplaceRuleButton: {}, testMatchReplaceRuleButton: {} });
   const requests = [], toasts = [];
   const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'matchReplaceRulePlace', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',

@@ -602,16 +602,17 @@ function useLateMetadataEditor(f, editor) {
       response: () => ({ scope_patterns: [f.state.targetScopeDraft], excluded_scope_patterns: [] }) };
   }
   f.context.SniperScriptRule = require('../web/script-rule.js');
-  for (const name of ['saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'putRuleEditsOnTop', 'matchReplaceRuleUnsaved',  'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
+  for (const name of ['saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'putRuleEditsOnTop', 'matchReplaceRuleUnsaved',  'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'syncRuleFields', 'noteMatchReplaceEdit', 'editMatchReplaceRule', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
   f.context.URLSearchParams = URLSearchParams; f.context.TextEncoder = TextEncoder;
   f.context.HTTP_COLOR_TAG_OPTIONS = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']);
+  f.context.showRuleError = () => {};
   f.context.updateMatchReplaceSaveState = () => {}; // the Save button is not under test here
   f.state.matchReplaceRules = [{ id: 'disabled-late-metadata', enabled: false, description: '', scope: 'request', target: 'any', search: '', replace: '', regex: false, case_sensitive: false }];
   f.state.selectedMatchReplaceRuleId = 'disabled-late-metadata'; f.state.matchReplaceEditorSessionId = 'session-a'; f.state.matchReplaceDirty = false;
-  for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '', Host: '', Path: '' })) f.els[`matchReplace${key}`] = { value };
+  for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '', Host: '', Path: '', Description: '' })) f.els[`matchReplace${key}`] = { value };
   f.els.matchReplaceRegex = { checked: false }; f.els.matchReplaceCaseSensitive = { checked: false };
   f.els.matchReplaceReplaceEnabled = { checked: true }; f.els.matchReplaceAnnotationNote = { value: '' }; f.els.matchReplaceAnnotationColor = { value: '' };
-  for (const key of ['Scope', 'Target', 'Search', 'Replace', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor', 'Regex', 'CaseSensitive', 'Host', 'Path']) {
+  for (const key of ['Scope', 'Target', 'Search', 'Replace', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Description']) {
     const element = f.els[`matchReplace${key}`]; element.listeners = {};
     element.addEventListener = (name, handler) => { element.listeners[name] = handler; };
   }

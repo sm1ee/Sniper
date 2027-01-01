@@ -32,7 +32,7 @@ function fixture(saved = []) {
     matchReplaceAnnotationNote: field(), matchReplaceAnnotationColor: field(), matchReplaceAnnotation: { open: false },
     matchReplaceRegex: field(), matchReplaceCaseSensitive: field(),
     matchReplaceHost: field(), matchReplacePath: field(), matchReplaceAddress: { open: false },
-    saveMatchReplaceRuleButton: { disabled: false, hidden: true },
+    saveMatchReplaceRuleButton: { disabled: false, hidden: true }, testMatchReplaceRuleButton: {},
   };
   const requests = [];
   const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "matchReplaceRuleAddsHeader", "matchReplaceRulePlace", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleAddress", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
@@ -379,7 +379,7 @@ test("search options sit next to Find before replacement and annotation actions"
     assert.ok(index > previous, `${id} must follow the prior control`);
     previous = index;
   }
-  assert.match(form, /class="match-replace-search-group"[\s\S]*?<label class="settings-field">\s*<span>Find<\/span>\s*<input id="matchReplaceSearch"/);
+  assert.match(form, /class="match-replace-search-group not-for-a-script"[\s\S]*?<label class="settings-field">\s*<span>Find<\/span>\s*<input id="matchReplaceSearch"/);
   assert.match(form, /class="match-replace-search-options">\s*<label class="settings-toggle">\s*<input id="matchReplaceRegex" type="checkbox" \/>\s*<span>Regex<\/span>\s*<\/label>\s*<label class="settings-toggle">\s*<input id="matchReplaceCaseSensitive" type="checkbox" \/>\s*<span>Case sensitive<\/span>/);
 });
 
@@ -395,7 +395,7 @@ test("search options wrap without imposing fixed widths", () => {
 });
 
 
-test("the rule editor has seven single-line fields, as tall as every other control", () => {
+test("the rule editor has eight single-line fields, as tall as every other control", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
@@ -404,7 +404,7 @@ test("the rule editor has seven single-line fields, as tall as every other contr
   const fields = [...form.matchAll(/<(input|select)\b([^>]+)>/g)]
     .filter(([, tag, attrs]) => tag === "select" || /type="text"/.test(attrs))
     .map(([, , attrs]) => attrs.match(/id="([^"]+)"/)[1]);
-  assert.deepEqual(fields, ["matchReplaceScope", "matchReplaceTarget", "matchReplaceSearch", "matchReplaceReplace",
+  assert.deepEqual(fields, ["matchReplaceScope", "matchReplaceTarget", "matchReplaceDescription", "matchReplaceSearch", "matchReplaceReplace",
     "matchReplaceHost", "matchReplacePath", "matchReplaceAnnotationColor"]);
   assert.match(css, /\.settings-field select \{[^}]*min-height: var\(--control-h\);\s*padding: 4px 10px;/);
   assert.match(css, /--control-h: max\(22px, calc\(var\(--ui-root-size\) \+ 14px\)\);/);
@@ -426,4 +426,64 @@ test("Replace categorical columns scale with text while long-content columns sha
   }
   assert.match(appSource, /<td class="text-truncate" title="\$\{escapeHtml\(rule\.search/);
   assert.match(appSource, /<td class="text-truncate" title="\$\{escapeHtml\(matchReplaceRuleActions/);
+});
+
+// The form of a script: its code is in an editor, which the fixture stands in for.
+function scriptFixture(saved) {
+  const f = fixture(saved), code = { text: "" };
+  f.els.matchReplaceDescription = { value: "" };
+  Object.assign(f.c, { showRuleError: () => {}, getCMView: () => ({ getText: () => code.text }),
+    renderRuleCode: (shown) => { f.els.matchReplaceDescription.value = shown.description; if (shown.script) code.text = shown.replace; } });
+  const choose = (value) => { f.els.matchReplaceTarget.value = value; f.c.syncMatchReplaceEditor(); f.c.updateMatchReplaceSaveState(); };
+  return { ...f, code, choose, shown: () => f.state.matchReplaceRules[0] };
+}
+
+test("Target turns a rule into a script, and back into what it was", () => {
+  for (const extra of [{ target: "body", regex: true }, { target: "header", search: "(?m)\\z", replace: "X-Test: 1", regex: true }]) {
+    const f = scriptFixture([rule(`turned-${extra.target}`, extra)]);
+    f.c.renderMatchReplaceRules();
+    const target = f.els.matchReplaceTarget.value, fields = [f.els.matchReplaceSearch.value, f.els.matchReplaceReplace.value];
+    f.choose("script");
+    assert.equal(f.shown().script, true);
+    assert.match(f.code.text, /^function onRequest/);
+    assert.equal(f.els.saveMatchReplaceRuleButton.disabled, false);
+    f.code.text = "function onResponse() {}"; f.c.syncMatchReplaceEditor();
+    assert.equal(f.shown().replace, "function onResponse() {}");
+    f.choose(target);
+    assert.deepEqual([f.els.matchReplaceSearch.value, f.els.matchReplaceReplace.value], fields);
+    assert.equal(f.els.saveMatchReplaceRuleButton.disabled, true, "nothing is left to save");
+  }
+});
+
+test("a script needs code, and a new one that nobody typed in is no edit", () => {
+  const f = scriptFixture();
+  f.c.createNewMatchReplaceRule();
+  f.choose("script");
+  assert.ok(f.c.untouchedNewMatchReplaceRule());
+  f.code.text = " "; f.c.syncMatchReplaceEditor(); f.c.updateMatchReplaceSaveState();
+  assert.equal(f.els.saveMatchReplaceRuleButton.disabled, true);
+  assert.equal(f.els.testMatchReplaceRuleButton.disabled, true);
+  f.code.text = "function onRequest() {}"; f.c.syncMatchReplaceEditor();
+  assert.ok(!f.c.untouchedNewMatchReplaceRule());
+});
+
+test("the row of a script has its name in the place of Find and Replace, and where it is used", () => {
+  const f = scriptFixture([rule("a", { script: true, search: "", description: "Sign <it>", replace: "function onRequest() {}", used_in: ["proxy", "replay"] }), rule("b")]);
+  f.c.renderMatchReplaceRules();
+  const [script, other] = f.els.matchReplaceTableBody.innerHTML.split("</tr>");
+  assert.match(script, /colspan="2"[^]*>Script<\/span> Sign &#60;it&#62;<\/td>/);
+  assert.match(script, />Proxy, Replay<\/small>/);
+  assert.doesNotMatch(script, /function onRequest/);
+  assert.doesNotMatch(other, /colspan|Proxy/);
+});
+
+test("the form of a script has its own fields, and no field of a plain rule", () => {
+  const fs = require("node:fs"), path = require("node:path");
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /<option value="new_header">New header<\/option>\s*<option value="script">Script<\/option>\s*<\/select>/);
+  assert.match(html, /id="saveMatchReplaceRuleButton"[^]{0,200}id="testMatchReplaceRuleButton"[^]{0,200}id="deleteMatchReplaceRuleButton"/);
+  assert.match(html, /id="matchReplaceError" role="alert" hidden/);
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  // A footer is a flex row, which the attribute alone would not hide.
+  assert.match(css, /\.match-replace-code-box > \.pane-footer\[hidden\]\s*\{\s*display: none;/);
 });

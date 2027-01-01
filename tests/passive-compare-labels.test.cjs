@@ -6,7 +6,8 @@ const record = (id, sequence) => ({ id, sequence, method: "GET", host: "example.
 function fixture(items = []) {
   const nodes = new Map();
   const itemMap = new Map(items.map(item => [item.id, item]));
-  const c = loadFunctions(["setCompareBase", "renderCompareModal"], {
+  const c = loadFunctions(["setCompareBase", "comparedRows", "renderCompareModal"], {
+    compareTest: null,
     compareLoadGeneration: 0, compareBaseId: null, compareBaseSessionId: null,
     compareBaseRecord: record("base", 1201), compareTargetRecord: record("target", 1302), compareActiveTab: "request",
     currentSessionId: () => "saved-session", getHistoryItem: id => itemMap.get(id),

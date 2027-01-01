@@ -132,6 +132,7 @@ test("Capture search labels stay unchanged and editor metadata does not spread t
     websocketHandshakeCM: "Captured WebSocket handshake",
     replayRequestCM: "Replay request", replayResponseCM: "Replay response",
     fuzzerDetailReqCM: "Fuzzer result request", fuzzerDetailResCM: "Fuzzer result response",
+    matchReplaceCodeCM: "Code",
   };
   for (const match of html.matchAll(/<div id="([^"]+)" class="cm-container"[^>]*>/g)) {
     assert.equal(elementFromHtml(match[1]).getAttribute("data-editor-label"), labels[match[1]] ?? null, match[1]);

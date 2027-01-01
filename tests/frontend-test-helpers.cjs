@@ -93,6 +93,15 @@ function loadFunctions(names, globals = {}) {
   }
   if (names.some(name => ["tableArrowStep", "isEditableTarget"].includes(name))) names = [...new Set([...names, "keepsArrows"])];
   if (names.includes("loadTransactions")) names = [...new Set([...names, "heldHistoryRows"])];
+  // The editor of Replace rules. A fixture without a code editor has no scripts.
+  if (names.includes("syncMatchReplaceEditor")) {
+    names = [...new Set([...names, "syncRuleFields", "noteMatchReplaceEdit", "editMatchReplaceRule"])];
+    if (!names.includes("showRuleError")) context.showRuleError ??= () => {};
+  }
+  if (names.includes("renderMatchReplaceRules")) {
+    names = [...new Set([...names, "focusRuleEditor", "ruleErrorText"])];
+    if (!names.includes("renderRuleCode")) context.renderRuleCode ??= () => {};
+  }
   // A button that is still there after its work has the focus again. What the
   // focus goes to otherwise is in goes-on-focus.test.cjs.
   if (!names.includes("goOnHere")) {

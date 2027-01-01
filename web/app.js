@@ -1176,8 +1176,9 @@ for (const id of `
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceLabel matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
-  matchReplaceAddress matchReplaceHost matchReplacePath
-  saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
+  matchReplaceAddress matchReplaceHost matchReplacePath matchReplacePlaces matchReplaceError
+  matchReplaceCodeCM matchReplaceCodeFooter matchReplaceCodeSearch matchReplaceCodeSearchMeta matchReplaceExamplesButton
+  saveMatchReplaceRuleButton testMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
   targetScopeEditor targetScopeExcludeEditor targetScopeBlock saveTargetScopeButton targetTree
   fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
   fuzzerRetryWorkspaceButton fuzzerResultStatus fuzzerResultMinBytes fuzzerResultMaxBytes
@@ -2763,21 +2764,47 @@ function bindEvents() {
   });
   onClickWithProgress(els.saveMatchReplaceRuleButton, () => {
     syncMatchReplaceEditor();
+    const { id } = getSelectedMatchReplaceRule();
+    showRuleError();
     return saveMatchReplaceRules(rulesWithTheOneShown())
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
-      .catch((error) => { console.error(error); showToast(error?.message || "Could not save the rule.", "error"); });
+      .catch((error) => { console.error(error); showRuleError(error?.message || "Could not save the rule.", id); });
   }, updateMatchReplaceSaveState);
+  onClickWithProgress(els.testMatchReplaceRuleButton, () => testMatchReplaceRule(), updateMatchReplaceSaveState);
+  els.matchReplacePlaces.addEventListener("change", ({ target }) => {
+    const rule = getSelectedMatchReplaceRule(), used_in = SniperScriptRule.choose(rule, target.value, target.checked);
+    if (!SniperScriptRule.isSameValue(used_in, rule.used_in)) noteMatchReplaceEdit(rule, { used_in });
+    renderRulePlaces(rule);
+    updateMatchReplaceSaveState();
+  });
+  els.matchReplaceExamplesButton.addEventListener("click", (event) => {
+    // The document closes a menu on a click that reaches it.
+    event.stopPropagation();
+    showChoiceMenu(els.matchReplaceExamplesButton, [{ rows: SniperScriptRule.EXAMPLES.map(({ label, code }) => ({ label, pick: () => putRuleCode(code) })) }]);
+  });
+  els.matchReplaceCodeSearch.addEventListener("input", updateRuleCodeSearch);
+  els.matchReplaceCodeSearch.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    els.matchReplaceCodeSearch.value = "";
+    updateRuleCodeSearch();
+    els.matchReplaceCodeFooter.hidden = true;
+    focusRuleEditor();
+  });
+  bindSearchInputMatchNav(els.matchReplaceCodeSearch, () => getCMView("ruleCode"));
+  initCMSearchNavigation(els.matchReplaceCodeSearchMeta, "ruleCode");
   els.addMatchReplaceRuleButton.addEventListener("click", () => {
     syncMatchReplaceEditor();
     // Don't save immediately — let user fill in fields first. A new rule still
     // empty is reused rather than stacked.
     if (!untouchedNewMatchReplaceRule()) createNewMatchReplaceRule();
-    els.matchReplaceSearch.focus();
+    focusRuleEditor();
   });
   onClickWithProgress(els.deleteMatchReplaceRuleButton, () =>
     deleteSelectedMatchReplaceRule().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Could not delete the rule.", "error");
+      showToast(error ? ruleErrorText(error) : "Could not delete the rule.", "error");
       loadMatchReplaceRules().catch(console.error);
     }));
   [
@@ -2792,13 +2819,10 @@ function bindEvents() {
     els.matchReplaceCaseSensitive,
     els.matchReplaceHost,
     els.matchReplacePath,
+    els.matchReplaceDescription,
   ].forEach((element) => {
-    const edit = () => {
-      syncMatchReplaceEditor();
-      updateMatchReplaceSaveState();
-    };
-    element.addEventListener("input", edit);
-    element.addEventListener("change", edit);
+    element.addEventListener("input", editMatchReplaceRule);
+    element.addEventListener("change", editMatchReplaceRule);
   });
   onClickWithProgress(els.saveTargetScopeButton, () =>
     saveTargetScope()
@@ -22466,14 +22490,16 @@ function renderMatchReplaceRules() {
           const place = matchReplaceRulePlace(rule);
           const controlContext = escapeHtml(`rule ${index + 1}: ${place}`);
           const address = matchReplaceRuleAddress(rule);
+          const places = SniperScriptRule.placesLine(rule);
           const marks = (rule.search ? [rule.regex && ["Regex", ".*"], rule.case_sensitive && ["Case sensitive", "Aa"]] : []).filter(Boolean)
             .map(([name, mark]) => ` <span class="match-replace-mark" title="${name}" aria-label="${name}" role="img">${mark}</span>`).join("");
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}"${active && " data-goes-on"}>${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
-              <td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
-              <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}"${active && " data-goes-on"}>${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}${places ? `<small class="match-replace-address" title="Used in ${places}">${places}</small>` : ""}</td>
+              ${rule.script ? `<td class="text-truncate" colspan="2" title="${escapeHtml(SniperScriptRule.nameOf(rule))}"><span class="match-replace-mark">Script</span> ${escapeHtml(SniperScriptRule.nameOf(rule))}</td>`
+    : `<td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
+              <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>`}
             </tr>
           `;
         })
@@ -22496,7 +22522,7 @@ function renderMatchReplaceRules() {
       state.selectedMatchReplaceRuleId = row.dataset.id;
       renderMatchReplaceRules();
       // The table button is replaced by rendering; continue in the stable editor.
-      if (editButton) els.matchReplaceSearch.focus();
+      if (editButton) focusRuleEditor();
     });
   });
 
@@ -22517,7 +22543,7 @@ function renderMatchReplaceRules() {
         saveMatchReplaceSwitch(rule.id, toggle.checked).catch((error) => {
           if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
           console.error(error);
-          showToast(error?.message || "Could not save the rule.", "error");
+          showToast(error ? ruleErrorText(error) : "Could not save the rule.", "error");
         });
       }
     });
@@ -22531,7 +22557,7 @@ function renderMatchReplaceRules() {
 
   els.matchReplaceEditorTitle.textContent = matchReplaceRuleTitle(selected);
   els.matchReplaceScope.value = selected.scope;
-  els.matchReplaceTarget.value = matchReplaceRuleAddsHeader(selected) ? "new_header" : selected.target;
+  els.matchReplaceTarget.value = selected.script ? "script" : matchReplaceRuleAddsHeader(selected) ? "new_header" : selected.target;
   els.matchReplaceSearch.value = selected.search;
   els.matchReplaceReplace.value = selected.replace;
   els.matchReplaceReplaceEnabled.checked = selected.annotation_only_enabled == null;
@@ -22547,6 +22573,103 @@ function renderMatchReplaceRules() {
   els.matchReplaceAddress.open = Boolean(matchReplaceRuleAddress(selected));
   els.matchReplaceRegex.checked = Boolean(selected.regex);
   els.matchReplaceCaseSensitive.checked = Boolean(selected.case_sensitive);
+  renderRuleCode(selected);
+}
+
+// What a script has in the editor, and the ticks that every rule has.
+function renderRuleCode(rule) {
+  renderRulePlaces(rule);
+  if (els.matchReplaceError.dataset.rule !== rule.id) showRuleError();
+  els.matchReplaceDescription.value = rule.description ?? "";
+  if (!rule.script) return;
+  updateCodePaneCM("ruleCode", els.matchReplaceCodeCM, rule.replace, {
+    mode: "script", readOnly: false, again: true, search: els.matchReplaceCodeSearch.value,
+    // Each rule has a history of its own, which outlives a save.
+    owner: `${currentSessionId()} ${rule.id}`, onChange: editMatchReplaceRule,
+  });
+}
+
+function renderRulePlaces(rule) {
+  const ticks = [...els.matchReplacePlaces.querySelectorAll("input")];
+  ticks.forEach((tick) => { tick.checked = SniperScriptRule.isUsedIn(rule, tick.value); });
+  // A rule is used somewhere, so the last one stays.
+  const on = ticks.filter((tick) => tick.checked);
+  ticks.forEach((tick) => { tick.disabled = on.length === 1 && tick.checked; });
+}
+
+function focusRuleEditor() {
+  if (getSelectedMatchReplaceRule()?.script) getCMView("ruleCode").view.focus();
+  else els.matchReplaceSearch.focus();
+}
+
+// An example in the place of the code: one step back brings that again.
+function putRuleCode(code) {
+  const { view } = getCMView("ruleCode");
+  view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: code }, selection: { anchor: 0 }, userEvent: "input.example", scrollIntoView: true });
+  view.focus();
+}
+
+function updateRuleCodeSearch() {
+  const code = getCMView("ruleCode"), { matchCount } = code.applySearch(els.matchReplaceCodeSearch.value);
+  els.matchReplaceCodeSearchMeta.innerHTML = buildSearchMeta(code.view.state.doc.lines, matchCount);
+}
+
+function ruleErrorText(error) {
+  const { line, text } = SniperScriptRule.refusal(error.message, {}, 0);
+  return line ? `Line ${line}: ${text}` : text;
+}
+
+// Why something failed, where the line of the code that it names is there to press.
+function putRuleError(place, { line, text }, goThere) {
+  place.textContent = line ? `: ${text}` : text;
+  if (!line) return;
+  const link = document.createElement("button");
+  link.type = "button";
+  link.className = "rule-error-line";
+  link.textContent = `Line ${line}`;
+  link.addEventListener("click", goThere);
+  place.prepend(link);
+}
+
+// Why the server took no save or test of the rule on screen, until the next edit.
+// Without words there is nothing to say.
+function showRuleError(message = "", id = state.selectedMatchReplaceRuleId) {
+  const place = els.matchReplaceError, at = state.matchReplaceRules.findIndex((rule) => rule.id === id);
+  if (message && id !== state.selectedMatchReplaceRuleId) return showToast(ruleErrorText({ message }), "error");
+  place.hidden = !message;
+  place.dataset.rule = id;
+  const said = SniperScriptRule.refusal(message, state.matchReplaceRules[at] || {}, at + 1);
+  putRuleError(place, said, () => goToRuleLine(said.line));
+}
+
+function goToRuleLine(number) {
+  const { view } = getCMView("ruleCode"), { doc } = view.state;
+  const line = doc.line(Math.min(number, doc.lines));
+  view.dispatch({ selection: { anchor: line.from + line.text.search(/\S|$/) }, scrollIntoView: true });
+  view.focus();
+}
+
+// Runs the rule as it stands in the editor on a captured request. Nothing is sent.
+async function testMatchReplaceRule() {
+  syncMatchReplaceEditor();
+  showRuleError();
+  const rule = getSelectedMatchReplaceRule(), sessionId = currentSessionId(), draft = state.matchReplaceDraftVersion;
+  const isCurrent = () => sessionId === currentSessionId() && rule.id === state.selectedMatchReplaceRuleId
+    && draft === state.matchReplaceDraftVersion && state.activeTool === "proxy";
+  try {
+    const response = await fetch("/api/match-replace/test", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId, rule: matchReplaceRulesPayload([rule])[0], request: state.selectedId || undefined, or_newest: true,
+      }),
+    });
+    await requireOkResponse(response, "Could not test the rule.");
+    const tested = await response.json();
+    if (isCurrent()) openRuleTest(tested);
+  } catch (error) {
+    if (isCurrent()) showRuleError(error.message);
+  }
 }
 
 function initializeTargetWorkspace() {
@@ -24306,6 +24429,7 @@ function matchReplaceRuleAddsHeader(rule) {
 
 // Which part of which message, in the form's words.
 function matchReplaceRulePlace(rule) {
+  if (rule.script) return SniperScriptRule.messagesLine(rule.replace);
   if (matchReplaceRuleAddsHeader(rule)) return `New ${rule.scope} header`;
   const message = rule.scope === "response" ? "Response" : "Request";
   return rule.target === "any" ? message : `${message} ${rule.target.replace("_", " ")}`;
@@ -24318,6 +24442,7 @@ function matchReplaceRuleAddress(rule) {
 
 function matchReplaceRuleTitle(rule) {
   if (!state.matchReplaceSavedRules.some((saved) => saved.id === rule.id)) return "New rule";
+  if (rule.script) return rule.description?.trim() || "Script";
   if (matchReplaceRuleAddsHeader(rule) && rule.replace) return rule.replace;
   if (!rule.search) return "Edit rule";
   return rule.annotation_only_enabled == null ? `${rule.search} → ${rule.replace || "∅"}` : rule.search;
@@ -24440,11 +24565,12 @@ function updateMatchReplaceSaveState() {
   const addsHeader = selected && matchReplaceRuleAddsHeader(selected);
   els.matchReplaceReplaceLabel.textContent = addsHeader ? "Header" : "Replace";
   els.matchReplaceReplace.placeholder = addsHeader ? "X-Test: 1" : "bar.example.com";
-  const ready = selected?.search
+  const ready = selected?.script ? selected.replace.trim() : selected?.search
     || (addsHeader && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
   const dirty = !!selected && matchReplaceRuleUnsaved(selected);
   els.saveMatchReplaceRuleButton.hidden = !dirty;
   els.saveMatchReplaceRuleButton.disabled = !ready || !dirty;
+  els.testMatchReplaceRuleButton.disabled = !ready;
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
     const rule = state.matchReplaceRules.find((item) => item.id === row.dataset.id);
     row.classList.toggle("unsaved", !!rule && matchReplaceRuleUnsaved(rule));
@@ -24454,7 +24580,7 @@ function updateMatchReplaceSaveState() {
 // The selected rule when it is new and nothing has been typed into it.
 function untouchedNewMatchReplaceRule() {
   const rule = getSelectedMatchReplaceRule();
-  return rule && !rule.search && !rule.replace && !rule.annotation_note && !rule.annotation_color
+  return rule && !rule.search && (rule.script ? SniperScriptRule.isBlank(rule) : !rule.replace) && !rule.annotation_note && !rule.annotation_color
     && !matchReplaceRuleAddress(rule)
     && rule.annotation_only_enabled == null
     && !state.matchReplaceSavedRules.some((item) => item.id === rule.id) ? rule : null;
@@ -24525,9 +24651,28 @@ function syncMatchReplaceEditor() {
 
   // A field that still shows the rule's value was not edited, and the rule keeps
   // the value itself: a one-line field shows no line breaks.
-  const oneLine = (text) => text.replace(/[\r\n]/g, "");
+  const oneLine = (text) => text.replace(/[\r\n]/g, ""), unixLines = (text) => text.replace(/\r\n?/g, "\n");
   const read = (field, value, shown = oneLine) => (field.value === shown(value ?? "") ? value : field.value);
-  const addsHeader = els.matchReplaceTarget.value === "new_header";
+  const chosen = els.matchReplaceTarget.value, asScript = chosen === "script";
+  if (asScript !== Boolean(rule.script)) {
+    // The other form of the rule, with what was in its fields before.
+    noteMatchReplaceEdit(rule, SniperScriptRule.turned(rule, asScript));
+    renderMatchReplaceRules();
+    if (asScript) return;
+    els.matchReplaceTarget.value = chosen;
+  }
+  if (asScript) {
+    syncRuleFields(rule, {
+      description: els.matchReplaceDescription.value,
+      replace: getCMView("ruleCode").getText(),
+      annotation_note: read(els.matchReplaceAnnotationNote, rule.annotation_note, unixLines) || null,
+      annotation_color: els.matchReplaceAnnotationColor.value || null,
+      host_pattern: read(els.matchReplaceHost, rule.host_pattern),
+      path_pattern: read(els.matchReplacePath, rule.path_pattern),
+    });
+    return;
+  }
+  const addsHeader = chosen === "new_header";
   const replaceEnabled = addsHeader || els.matchReplaceReplaceEnabled.checked;
   const activity = matchReplaceRuleActivity(rule);
   const next = {
@@ -24541,7 +24686,7 @@ function syncMatchReplaceEditor() {
   };
   if (!addsHeader) {
     Object.assign(next, {
-      annotation_note: read(els.matchReplaceAnnotationNote, rule.annotation_note, (text) => text.replace(/\r\n?/g, "\n")) || null,
+      annotation_note: read(els.matchReplaceAnnotationNote, rule.annotation_note, unixLines) || null,
       annotation_color: els.matchReplaceAnnotationColor.value || null,
       search: read(els.matchReplaceSearch, rule.search),
       regex: els.matchReplaceRegex.checked,
@@ -24551,19 +24696,30 @@ function syncMatchReplaceEditor() {
     // The fields New header hides keep what is in them, for the way back.
     Object.assign(next, { annotation_note: null, annotation_color: null, search: "", regex: false, case_sensitive: false });
   }
+  els.matchReplaceReplace.disabled = !replaceEnabled;
+  if (!replaceEnabled) els.matchReplaceAnnotation.open = true;
+  syncRuleFields(rule, next);
+}
+
+function syncRuleFields(rule, next) {
   // An absent mode is not the mode that is off; every other field reads empty.
   const same = (field) => (field === "annotation_only_enabled"
     ? (rule[field] ?? null) === next[field] : (rule[field] || null) === (next[field] || null));
-  const changed = !Object.keys(next).every(same);
-  els.matchReplaceReplace.disabled = !replaceEnabled;
-  if (!replaceEnabled) els.matchReplaceAnnotation.open = true;
-  if (changed) {
-    Object.assign(rule, next);
-    if (els.matchReplaceEditorTitle) els.matchReplaceEditorTitle.textContent = matchReplaceRuleTitle(rule);
-    state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
-    state.matchReplaceDirty = true;
-    state.matchReplaceEditorSessionId = currentSessionId();
-  }
+  if (!Object.keys(next).every(same)) noteMatchReplaceEdit(rule, next);
+}
+
+function noteMatchReplaceEdit(rule, next) {
+  Object.assign(rule, next);
+  if (els.matchReplaceEditorTitle) els.matchReplaceEditorTitle.textContent = matchReplaceRuleTitle(rule);
+  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+  state.matchReplaceDirty = true;
+  state.matchReplaceEditorSessionId = currentSessionId();
+}
+
+function editMatchReplaceRule() {
+  syncMatchReplaceEditor();
+  showRuleError();
+  updateMatchReplaceSaveState();
 }
 
 async function deleteSelectedMatchReplaceRule() {
@@ -39402,6 +39558,8 @@ let compareTargetRecord = null;
 // revive a comparison that was still loading when it opened.
 let compareLoadGeneration = 0;
 let compareReturnFocus = null;
+// What a test of a Replace rule gave, where the window shows that and no two rows.
+let compareTest = null;
 
 function computeUnifiedDiff(linesA, linesB) {
   const result = [];
@@ -39545,6 +39703,7 @@ async function openCompareModal(targetId, ownsOrigin = () => true) {
   }
   const wasVisible = isModalVisible(modal);
   if (!wasVisible) compareReturnFocus = document.activeElement;
+  compareTest = null;
   compareBaseRecord = baseRead.record;
   compareTargetRecord = targetRead.record;
   compareActiveTab = "request";
@@ -39555,35 +39714,73 @@ async function openCompareModal(targetId, ownsOrigin = () => true) {
   }
 }
 
+// The window of Compare, with the messages before a Replace rule and after it, and
+// below what the rule said.
+function openRuleTest(tested) {
+  compareLoadGeneration += 1;
+  compareTest = SniperScriptRule.testView(tested, {
+    requestText: (message) => buildEditableRawRequest(message, false, { bytes: true }),
+    responseText: (message) => buildEditableRawResponse(message, { bytes: true }),
+    pretty: prettyFormat,
+  });
+  const { first, error, says, output } = compareTest, lines = [];
+  const add = (tag, className = "") => {
+    const line = document.createElement(tag);
+    line.className = className;
+    lines.push(line);
+    return line;
+  };
+  if (error) {
+    putRuleError(add("p", "match-replace-error"), error, () => {
+      closeCompareModal();
+      goToRuleLine(error.line);
+    });
+  }
+  if (says) add("p").textContent = says;
+  if (output.length) {
+    const wrote = add("pre");
+    wrote.textContent = output.join("\n");
+    wrote.setAttribute("aria-label", "Written with console.log");
+  }
+  document.getElementById("compareFoot").replaceChildren(...lines);
+  compareActiveTab = first;
+  compareReturnFocus = els.testMatchReplaceRuleButton;
+  renderCompareModal();
+  document.getElementById("compareModal").classList.remove("hidden");
+  document.querySelector("#compareDiffView :is(.diff-line-added, .diff-line-removed)")?.scrollIntoView({ block: "center" });
+  document.getElementById("closeCompareButton").focus();
+}
+
+// The two rows of Compare.
+function comparedRows() {
+  if (!compareBaseRecord || !compareTargetRecord) return null;
+  const rows = [compareBaseRecord, compareTargetRecord];
+  const label = (record) => {
+    const item = getHistoryItem(record.id);
+    return `#${record.sequence ?? item?.sequence ?? item?.index ?? "?"} ${record.method} ${record.host}${record.path}`;
+  };
+  return { title: rows.map(label).join("  vs  "), request: rows.map(buildRawRequest), response: rows.map((record) => buildRawResponse(record)) };
+}
+
 function renderCompareModal() {
-  if (!compareBaseRecord || !compareTargetRecord) return;
-  const baseItem = getHistoryItem(compareBaseRecord.id);
-  const targetItem = getHistoryItem(compareTargetRecord.id);
-  const baseSequence = compareBaseRecord.sequence ?? baseItem?.sequence ?? baseItem?.index ?? "?";
-  const targetSequence = compareTargetRecord.sequence ?? targetItem?.sequence ?? targetItem?.index ?? "?";
-  const baseLabel = `#${baseSequence} ${compareBaseRecord.method} ${compareBaseRecord.host}${compareBaseRecord.path}`;
-  const targetLabel = `#${targetSequence} ${compareTargetRecord.method} ${compareTargetRecord.host}${compareTargetRecord.path}`;
+  const shown = compareTest || comparedRows();
+  if (!shown) return;
   // The Request and Response tabs say which side is compared.
-  document.getElementById("compareTitle").textContent = `${baseLabel}  vs  ${targetLabel}`;
+  document.getElementById("compareTitle").textContent = shown.title;
   document.querySelectorAll("[data-compare-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.compareTab === compareActiveTab);
   });
-  let textA, textB;
-  if (compareActiveTab === "request") {
-    textA = buildRawRequest(compareBaseRecord);
-    textB = buildRawRequest(compareTargetRecord);
-  } else {
-    textA = buildRawResponse(compareBaseRecord);
-    textB = buildRawResponse(compareTargetRecord);
-  }
-  const linesA = textA.split("\n");
-  const linesB = textB.split("\n");
+  // What a rule answers itself has nothing before it.
+  const [linesA, linesB] = shown[compareActiveTab].map((text) => (text === null ? [] : text.split("\n")));
   const diff = computeUnifiedDiff(linesA, linesB);
   document.getElementById("compareDiffView").innerHTML = renderDiffHtml(diff);
+  const foot = document.getElementById("compareFoot");
+  foot.hidden = !compareTest || !foot.childElementCount;
 }
 
 function closeCompareModal() {
   compareLoadGeneration += 1;
+  compareTest = null;
   const modal = document.getElementById("compareModal");
   const restoreFocus = isModalVisible(modal) && getActiveModalAction()?.modal === modal;
   modal.classList.add("hidden");
@@ -39593,6 +39790,7 @@ function closeCompareModal() {
 
 function clearCompareState() {
   compareLoadGeneration += 1;
+  compareTest = null;
   compareBaseId = null;
   compareBaseSessionId = null;
   compareBaseRecord = null;
@@ -43491,6 +43689,24 @@ class EncodedPreviewController {
 
 const encodedPreviewPlugin = CM.ViewPlugin.fromClass(EncodedPreviewController);
 
+// The keys of code that somebody writes. Escape and then Tab leaves the editor,
+// which is CodeMirror's own.
+function scriptKeys() {
+  const command = (name) => CM.defaultKeymap.find(({ key }) => key === name).run;
+  const indent = (view) => {
+    if (!view.state.selection.main.empty) return command("Mod-]")(view);
+    view.dispatch(view.state.replaceSelection("  "), { userEvent: "input.type", scrollIntoView: true });
+    return true;
+  };
+  const search = () => {
+    els.matchReplaceCodeFooter.hidden = false;
+    els.matchReplaceCodeSearch.focus();
+    els.matchReplaceCodeSearch.select();
+    return true;
+  };
+  return CM.keymap.of([{ key: "Tab", run: indent, shift: command("Mod-[") }, { key: "Mod-f", run: search }]);
+}
+
 function createBaseExtensions(options = {}) {
   const exts = [
     sniperCMTheme,
@@ -43559,6 +43775,7 @@ function createBaseExtensions(options = {}) {
   if (options.httpHighlight) exts.push(httpDecoPlugin, encodedPreviewPlugin);
   if (options.messageHighlight) exts.push(bareMessageDecoPlugin, encodedPreviewPlugin);
   if (options.sourceName) exts.push(sourceDecoPlugin(options.sourceName), encodedPreviewPlugin);
+  if (options.script) exts.push(sourceDecoPlugin("script.js"), scriptKeys());
   if (options.hexHighlight) {
     exts.push(hexDecoPlugin);
     // Match non-CM hex font exactly
@@ -43995,6 +44212,7 @@ function updateCodePaneCM(key, container, text, options = {}) {
     else if (mode === "diff") cmOpts.diffHighlight = true;
     else if (mode === "message") cmOpts.messageHighlight = true;
     else if (mode === "source") cmOpts.sourceName = options.owner;
+    else if (mode === "script") cmOpts.script = true;
     if (options.placeholder) cmOpts.placeholder = options.placeholder;
     if (options.payloadHighlight) cmOpts.payloadHighlight = true;
     _cmViews[key] = new SniperCodeView(container, cmOpts, restoreState ? suspendedEditableState.state : null);
