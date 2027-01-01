@@ -181,7 +181,7 @@ after. It sends nothing and saves nothing. The rule is a saved one (`--rule`), a
 An error names the line of the script. In a capture, the `notes` of the row say which
 rule changed it, which script failed and why, and which one did not run on an answer
 that was passed on as it arrived. What a script can do is in
-[Debugging HTTP with Sniper](http-debugging.md).
+[Debugging HTTP with Sniper](http-debugging.md#a-rule-as-a-script).
 
 ## Reads, writes and the manifest
 

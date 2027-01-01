@@ -444,7 +444,7 @@ function onRequest(request) {
 | `response` | `status`、`headers`、`body` 和 `bytes`，可读可写。压缩的正文会先解压 |
 | `headers` | `headers["x-sign"]` 不区分大小写，不存在时为 `null`。还有 `delete headers["x-sign"]`、`headers.add(name, value)`、`headers.all(name)` 和 `for (const [name, value] of headers)` |
 | `return reply({ status, headers, body })` | 用于 `onRequest`：由 Sniper 响应，不发送任何内容 |
-| `return drop()` | 用于 `onRequest`：不发送任何内容，客户端从 Sniper 得到 403，与 Intercept 中的 **Drop** 相同 |
+| `return drop()` | 用于 `onRequest`：不发送任何内容，客户端从 Sniper 得到 403，与 Intercept 中的 **Drop** 相同。在 Replay 中，错误信息会写明规则名 |
 | `md5` `sha1` `sha256` `sha512` | `sha256(data)` 返回十六进制，也可用 `sha256(data, "base64")` 和 `"bytes"` |
 | `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`，第三个参数的取值与上面相同 |
 | `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`，也支持 `ecb` 和 `gcm`。GCM 的认证标签位于数据末尾 |

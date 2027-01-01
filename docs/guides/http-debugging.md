@@ -664,7 +664,7 @@ such flag; filter with `--host` instead.
 a text or a regex in one part of the request or of the response, and puts another
 in its place. **Host and path** narrows it to some addresses, and **Note and color**
 marks the rows that it changed. **Test** runs the rule as it stands in the editor,
-saved or not, on the request marked in HTTP, or else on the newest one that it is
+saved or not, on the request selected in HTTP, or else on the newest one that it is
 for, and shows what it changes. It sends nothing and adds no row.
 
 ### Where a rule is used
@@ -718,7 +718,7 @@ function onRequest(request) {
 | `response` | `status`, `headers`, `body` and `bytes`, to read and to write. A compressed body is opened first |
 | `headers` | `headers["x-sign"]` whatever its case, `null` where there is none. `delete headers["x-sign"]`, `headers.add(name, value)`, `headers.all(name)`, and `for (const [name, value] of headers)` |
 | `return reply({ status, headers, body })` | In `onRequest`: Sniper answers, and sends nothing |
-| `return drop()` | In `onRequest`: nothing is sent, and the client gets a 403 from Sniper, as with **Drop** in Intercept |
+| `return drop()` | In `onRequest`: nothing is sent, and the client gets a 403 from Sniper, as with **Drop** in Intercept. In Replay, an error names the rule |
 | `md5` `sha1` `sha256` `sha512` | `sha256(data)` in hex, or `sha256(data, "base64")` and `"bytes"` |
 | `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`, with the same third value |
 | `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`, with `ecb` and `gcm` too. GCM has its tag at the end of the data |
@@ -731,10 +731,10 @@ keep their values from one message to the next, until you save other code or clo
 the session.
 
 When a script fails, the message goes on as it was, and the row says why and in
-which line. The same is true where a script does not get to run:
+which line. The same is true where a script does not get to run. Its limits:
 
-- A call has 1 second and 64 MB. A message that waits more than 5 seconds for the
-  calls before it goes on without the script.
+- A call has 1 second and 64 MB. A message that has to wait more than 5 seconds
+  for earlier calls goes on without the script.
 - A body can have 16 MB, and a response has to end: one without a length that is not
   over after 10 seconds goes on without the script, as do server-sent events.
   WebSocket and gRPC are left out.

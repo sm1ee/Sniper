@@ -446,7 +446,7 @@ function onRequest(request) {
 | `response` | `status`、`headers`、`body`、`bytes` を読み書きできます。圧縮されたボディは、先に展開されます |
 | `headers` | `headers["x-sign"]` は大文字と小文字を区別せず、ヘッダーがなければ `null` です。`delete headers["x-sign"]`、`headers.add(name, value)`、`headers.all(name)`、`for (const [name, value] of headers)` も使えます |
 | `return reply({ status, headers, body })` | `onRequest` で使います。Sniperが応答し、何も送信しません |
-| `return drop()` | `onRequest` で使います。何も送信せず、Interceptの **Drop** と同じように、クライアントにはSniperが403を返します |
+| `return drop()` | `onRequest` で使います。何も送信せず、Interceptの **Drop** と同じように、クライアントにはSniperが403を返します。Replayではエラーにルール名が出ます |
 | `md5` `sha1` `sha256` `sha512` | `sha256(data)` は16進数を返します。`sha256(data, "base64")` や `"bytes"` も指定できます |
 | `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`。3つ目の値は上と同じです |
 | `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`。`ecb` と `gcm` も使えます。GCMのタグは、データの末尾に付きます |

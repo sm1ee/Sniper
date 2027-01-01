@@ -448,7 +448,7 @@ function onRequest(request) {
 | `response` | `status`, `headers`, `body`, `bytes`를 읽고 쓸 수 있습니다. 압축된 본문은 먼저 풉니다 |
 | `headers` | `headers["x-sign"]`은 대소문자를 가리지 않고, 없으면 `null`입니다. `delete headers["x-sign"]`, `headers.add(name, value)`, `headers.all(name)`, `for (const [name, value] of headers)`도 쓸 수 있습니다 |
 | `return reply({ status, headers, body })` | `onRequest`에서 씁니다. Sniper가 응답하고 아무것도 보내지 않습니다 |
-| `return drop()` | `onRequest`에서 씁니다. 아무것도 보내지 않고, 클라이언트는 Intercept의 **Drop**처럼 Sniper에서 403을 받습니다 |
+| `return drop()` | `onRequest`에서 씁니다. 아무것도 보내지 않고, 클라이언트는 Intercept의 **Drop**처럼 Sniper에서 403을 받습니다. Replay에서는 오류에 규칙 이름이 나옵니다 |
 | `md5` `sha1` `sha256` `sha512` | `sha256(data)`는 hex입니다. `sha256(data, "base64")`와 `"bytes"`도 됩니다 |
 | `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`이고, 세 번째 값은 위와 같습니다 |
 | `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`이고, `ecb`와 `gcm`도 됩니다. GCM의 태그는 데이터 끝에 있습니다 |

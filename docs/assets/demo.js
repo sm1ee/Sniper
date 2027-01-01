@@ -23,7 +23,7 @@
       notSimulated: "Not simulated in this demo. Available in the desktop app.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.5 · sample example.com traffic · runs entirely in your browser",
+      captionRight: "v0.5.6 · sample example.com traffic · runs entirely in your browser",
       toasts: {
         reset: "Demo workspace reset to initial sample traffic.",
         browserCaptured: "Simulated browser request captured in HTTP history.",
@@ -49,7 +49,7 @@
       notSimulated: "이 데모에서는 동작하지 않습니다. 데스크톱 앱에서 사용할 수 있습니다.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.5 · 더미 example.com 트래픽 · 브라우저 안에서만 동작",
+      captionRight: "v0.5.6 · 더미 example.com 트래픽 · 브라우저 안에서만 동작",
       toasts: {
         reset: "데모를 초기 상태로 되돌렸습니다.",
         browserCaptured: "브라우저 요청을 HTTP 히스토리에 캡처했습니다.",
@@ -75,7 +75,7 @@
       notSimulated: "このデモでは動作しません。デスクトップアプリで利用できます。",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.5 · サンプル example.com トラフィック · ブラウザ内のみで動作",
+      captionRight: "v0.5.6 · サンプル example.com トラフィック · ブラウザ内のみで動作",
       toasts: {
         reset: "デモを初期状態にリセットしました。",
         browserCaptured: "ブラウザリクエストを HTTP 履歴にキャプチャしました。",
@@ -101,7 +101,7 @@
       notSimulated: "此演示未模拟该功能，请在桌面应用中使用。",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.5 · 示例 example.com 流量 · 全部在浏览器本地运行",
+      captionRight: "v0.5.6 · 示例 example.com 流量 · 全部在浏览器本地运行",
       toasts: {
         reset: "演示工作区已重置为初始状态。",
         browserCaptured: "模拟浏览器请求已捕获到 HTTP 历史。",
@@ -127,7 +127,7 @@
       notSimulated: "No se simula en esta demo. Disponible en la app de escritorio.",
       reset: "Reset",
       captionLeft: "LIVE DEMO",
-      captionRight: "v0.5.5 · tráfico de ejemplo de example.com · todo corre en tu navegador",
+      captionRight: "v0.5.6 · tráfico de ejemplo de example.com · todo corre en tu navegador",
       toasts: {
         reset: "Demo restaurada al estado inicial.",
         browserCaptured: "Petición simulada capturada en el historial HTTP.",
@@ -786,7 +786,7 @@
           path: "/actuator/health",
           headers: [
             ["host", "admin.example.com"],
-            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.5)"],
+            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.6)"],
             ["accept", "*/*"],
             ["accept-language", "en"],
           ],
@@ -829,7 +829,7 @@
           path: "/actuator/env",
           headers: [
             ["host", "admin.example.com"],
-            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.5)"],
+            ["user-agent", "Mozilla/5.0 (compatible; Sniper/0.5.6)"],
             ["accept", "*/*"],
           ],
           body: "",

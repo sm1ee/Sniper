@@ -782,7 +782,7 @@ function onRequest(request) {
 | `response` | `status`, `headers`, `body` y `bytes`, para leer y escribir. Un cuerpo comprimido se descomprime antes |
 | `headers` | `headers["x-sign"]` sin distinguir mayúsculas de minúsculas, `null` si no existe. `delete headers["x-sign"]`, `headers.add(name, value)`, `headers.all(name)` y `for (const [name, value] of headers)` |
 | `return reply({ status, headers, body })` | En `onRequest`: responde Sniper y no envía nada |
-| `return drop()` | En `onRequest`: no se envía nada y el cliente recibe un 403 de Sniper, como con **Drop** en Intercept |
+| `return drop()` | En `onRequest`: no se envía nada y el cliente recibe un 403 de Sniper, como con **Drop** en Intercept. En Replay, un error nombra la regla |
 | `md5` `sha1` `sha256` `sha512` | `sha256(data)` en hexadecimal, o `sha256(data, "base64")` y `"bytes"` |
 | `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`, con el mismo tercer valor |
 | `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`, también con `ecb` y `gcm`. En GCM, la etiqueta va al final de los datos |

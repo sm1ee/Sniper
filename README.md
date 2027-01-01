@@ -159,14 +159,14 @@ to open.
 
 ## Screenshots
 
-All captured from Sniper v0.5.5 with synthetic example.com traffic.
+All captured from Sniper v0.5.6 with synthetic example.com traffic.
 
 ### Session
 
 A session's size, requests, findings, scope, pins, rules and scans on one page, with a table of every session on the tab beside it. The gear above the session list opens this screen.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-session.jpg" width="800" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, marked requests, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port" />
+  <img src="docs/assets/sniper-v0.5.6-session.jpg" width="800" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, marked requests, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port" />
 </p>
 
 ### Replay
@@ -174,7 +174,7 @@ A session's size, requests, findings, scope, pins, rules and scans on one page, 
 Edit a captured request, send it again and read the answer beside it. **Changes** marks what differs from the answer before.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-replay.jpg" width="800" alt="Replay with two tabs in a group named Orders and a tab that the agent opened: a POST /v1/cart request with another coupon on the left, and on the right its 201 JSON response with the two values that changed marked" />
+  <img src="docs/assets/sniper-v0.5.6-replay.jpg" width="800" alt="Replay with two tabs in a group named Orders and a tab that the agent opened: a POST /v1/cart request with another coupon on the left, and on the right its 201 JSON response with the two values that changed marked" />
 </p>
 
 ### Scan ▸ Active scan
@@ -182,7 +182,7 @@ Edit a captured request, send it again and read the answer beside it. **Changes*
 Run Nuclei templates against targets you name; a match opens with the exchange that proved it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-scan.jpg" width="800" alt="Scan, Active scan: a finished manual scan of admin.example.com with eight templates and four matches, and the matched /actuator/env request and response" />
+  <img src="docs/assets/sniper-v0.5.6-scan.jpg" width="800" alt="Scan, Active scan: a finished manual scan of admin.example.com with eight templates and four matches, and the matched /actuator/env request and response" />
 </p>
 
 ### Scan ▸ Access
@@ -190,7 +190,7 @@ Run Nuclei templates against targets you name; a match opens with the exchange t
 Send requests as your other accounts and signed out, and see who gets the same data.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-access.jpg" width="800" alt="Scan, Access: nine endpoints of Alice checked as Bob and signed out. Bob gets the same data for an order of Alice and its invoice, and both responses are open side by side" />
+  <img src="docs/assets/sniper-v0.5.6-access.jpg" width="800" alt="Scan, Access: nine endpoints of Alice checked as Bob and signed out. Bob gets the same data for an order of Alice and its invoice, and both responses are open side by side" />
 </p>
 
 ### Intercept
@@ -198,7 +198,7 @@ Send requests as your other accounts and signed out, and see who gets the same d
 Hold a request on its way out, edit it, then forward or drop it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-intercept.jpg" width="800" alt="Intercept holding three requests: POST /v1/cart is open with its headers and JSON body for editing, and Drop and Forward buttons" />
+  <img src="docs/assets/sniper-v0.5.6-intercept.jpg" width="800" alt="Intercept holding three requests: POST /v1/cart is open with its headers and JSON body for editing, and Drop and Forward buttons" />
 </p>
 
 ### Fuzzer
@@ -208,7 +208,7 @@ The [Fuzzer quick start (한국어)](docs/guides/fuzzer-assisted-workflow.ko.md)
 shows what to paste, how to mark a value and how to preview before sending.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-fuzzer.jpg" width="800" alt="The Fuzzer with a marked order number and its results sorted by Odd: an answer longer than the others first, then the 404s, with the customer of each order in a column" />
+  <img src="docs/assets/sniper-v0.5.6-fuzzer.jpg" width="800" alt="The Fuzzer with a marked order number and its results sorted by Odd: an answer longer than the others first, then the 404s, with the customer of each order in a column" />
 </p>
 
 ### Findings
@@ -218,7 +218,7 @@ of the agent can be sent again: **Retest** says whether it is still there
 ([how](docs/integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-findings.jpg" width="800" alt="Findings with the worst first: an issue found at three places is one row marked ×3, and a finding of the agent is open with “Reproduced 3 of 3” and the matched words highlighted in its response" />
+  <img src="docs/assets/sniper-v0.5.6-findings.jpg" width="800" alt="Findings with the worst first: an issue found at three places is one row marked ×3, and a finding of the agent is open with “Reproduced 3 of 3” and the matched words highlighted in its response" />
 </p>
 
 ### Map ▸ Flow
@@ -226,7 +226,7 @@ of the agent can be sent again: **Retest** says whether it is still there
 One origin's requests in time order, page load by page load.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-flow.jpg" width="800" alt="Map, Flow: the client, www.example.com, api.example.com, auth.example.org and static.example.net as lanes, with each page load's requests and redirects drawn in time order" />
+  <img src="docs/assets/sniper-v0.5.6-flow.jpg" width="800" alt="Map, Flow: the client, www.example.com, api.example.com, auth.example.org and static.example.net as lanes, with each page load's requests and redirects drawn in time order" />
 </p>
 
 ### Tools
@@ -234,7 +234,7 @@ One origin's requests in time order, page load by page load.
 A pasted JWT opens the JWT tool: header and claims decoded, the token signed with a key you enter, <code>alg: none</code> variants ready.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.5.5-tools.jpg" width="800" alt="Tools with a JWT pasted in: the decoded header and claims, the token signed with the key entered below, and alg none variants" />
+  <img src="docs/assets/sniper-v0.5.6-tools.jpg" width="800" alt="Tools with a JWT pasted in: the decoded header and claims, the token signed with the key entered below, and alg none variants" />
 </p>
 
 ## CLI and AI agents
