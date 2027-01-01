@@ -80,7 +80,8 @@ function fixture({ check, steps, method } = {}) {
     openAgentScreen(name, id) { f.opened = [name, id]; },
     markFindingChanges(changes, it) { f.marked = [changes, it.id]; },
     showFindingDetail(it, its) { f.shown.push(it); c.setFindingDetailActionsEnabled(true); c.showFindingCheck(it, its); },
-    showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options }; },
+    goOnHere(from) { f.goesOn = from; },
+    showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options, from: f.goesOn }; },
     showToast(message) { f.failed.push(message); },
   });
   c.showFindingCheck(finding, record);
@@ -159,6 +160,8 @@ test("Retest of steps asks first where one of them can change something", async 
   assert.deepEqual(f.sent, ["POST /api/findings/finding/retest?session_id=session-a"]);
   assert.deepEqual([f.dialog.message, f.failed], [`${asks}\nEach goes out once.`, []]);
   assert.equal(f.els.findingsDetailRetest.disabled, false);
+  // WebKit took the focus from it while it was off, and the window gives back what it finds.
+  assert.equal(f.dialog.from, f.els.findingsDetailRetest);
 
   // Somebody saved the sequence while the person read that.
   const now = asks.replace("GET", "DELETE");

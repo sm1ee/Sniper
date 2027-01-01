@@ -15257,6 +15257,8 @@ async function sendFindingAgain(finding, sessionId, once = "") {
     const [says, ...asks] = error.message.split("Confirm that it goes out once more.");
     if (finding.steps && asks.length && isOpen()) {
       showFindingSending();
+      // WebKit took the focus when it went off, and the window gives it back to what had it.
+      goOnHere(els.findingsDetailRetest);
       showConfirmDialog(
         `${says}\nEach goes out once.`,
         // Saved anew meanwhile, they are listed and asked for again.
