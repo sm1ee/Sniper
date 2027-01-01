@@ -3332,6 +3332,10 @@ mod tests {
         let named = r#"{"operationName":"A","query":"mutation A($p:ID){in(password:$p)}mutation B($p:ID){post(text:$p)}","variables":{"n":"bob","p":"V"}}"#;
         let whole_in_a_form = format!("user=1&data={}", encoded(named));
         let hash = r#"{"operationName":"A","extensions":{"persistedQuery":{"sha256Hash":"a1"}},"variables":{"n":"bob","password":"V"}}"#;
+        let stored = r#"{"doc_id":"12","variables":{"n":"bob","id":"7","password":"V"}}"#;
+        let by_number = r#"{"variables":{"n":"bob","password":"V"},"id":12}"#;
+        let stored_in_a_form =
+            "a=1&doc_id=12&variables=%7B%22n%22%3A%22bob%22%2C%22password%22%3A%22V%22%7D";
         let as_a_text = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":"{\"n\":\"bob\",\"p\":\"V\"}"}"#;
         let default = r#"{"query":"mutation($p:ID=\"V\"){in(password:$p)}"}"#;
         let whole = json!({ "payload": as_a_text }).to_string();
@@ -3423,6 +3427,42 @@ mod tests {
             (hash, &hash.replace("bob", "eve"), true),
             (hash, &hash.replace("\"A\"", "\"B\""), false),
             (hash, &hash.replace("a1", "b2"), false),
+            // Also where a server calls the stored query something else, beside the variables.
+            (stored, &stored.replace("bob", "eve"), true),
+            (stored, &stored.replace("\"7\"", "\"8\""), true),
+            (stored, &stored.replace("12", "13"), false),
+            (
+                stored,
+                &stored.replace("{\"doc", "{\"id\":\"13\",\"doc"),
+                false,
+            ),
+            (
+                stored,
+                &stored.replace("}}", "},\"i\\u0064\":\"13\"}"),
+                false,
+            ),
+            (by_number, &by_number.replace("bob", "eve"), true),
+            (by_number, &by_number.replace("12", "13"), false),
+            (
+                by_number,
+                &by_number.replace("\"id\"", "\"queryId\""),
+                false,
+            ),
+            (
+                stored_in_a_form,
+                &stored_in_a_form.replace("bob", "eve"),
+                true,
+            ),
+            (
+                stored_in_a_form,
+                &stored_in_a_form.replace("12", "13"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("{\"query", "{\"id\":5,\"query"),
+                true,
+            ),
             // So it does where the query has the value, or where all of it is a text.
             (default, &default.replace("in(", "signIn("), true),
             (default, &default.replace("password:", "comment:"), false),
@@ -3538,6 +3578,8 @@ mod tests {
         let value = r#"{"n":"bob","p":"V"}"#;
         let (body, url) = (format!(r#"{{"variables":{value}}}"#), encoded(value));
         let url = format!("/graphql?variables={url}");
+        let stored = body.replace("\"p\"", "\"password\"");
+        let by_id = "/graphql?doc_id=12".to_string();
         for (had, url, body, goes) in [
             (
                 [&in_url(query), &body],
@@ -3577,6 +3619,19 @@ mod tests {
                 true,
             ),
             ([&url, &in_body(query)], None, Some(in_body(other)), false),
+            // A stored query by its ID.
+            (
+                [&by_id, &stored],
+                Some("/graphql?doc_id=12&a=1".to_string()),
+                None,
+                true,
+            ),
+            (
+                [&by_id, &stored],
+                Some("/graphql?doc_id=13".to_string()),
+                None,
+                false,
+            ),
             // All of the body can be the query.
             (
                 [&url, &query.to_string()],

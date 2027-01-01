@@ -840,7 +840,7 @@ fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
 #[derive(Default)]
 struct OfGraphql {
     queries: Vec<String>,
-    /// What says which operation runs where no query does: its name and its hash.
+    /// What says which operation runs where no query does: its name, its hash and its ID.
     runs: Vec<String>,
     /// The variables of each, with where every byte of that stands.
     variables: Vec<(String, Vec<usize>)>,
@@ -854,6 +854,7 @@ impl OfGraphql {
     fn of(text: &str, deep: usize) -> Self {
         const QUERY: usize = 0;
         const VARIABLES: usize = 1;
+        const ID: usize = 4;
         static FIELD: LazyLock<Regex> = LazyLock::new(|| {
             // A server reads `"quer\u0079"` and `quer%79=` as the same name.
             let written = |names: &str, begins: &str, escape: &str| {
@@ -867,7 +868,15 @@ impl OfGraphql {
                 let all: Vec<_> = names.split(' ').map(of_one).collect();
                 format!("({})", all.join("|"))
             };
-            let names = ["query document", "variables", "operationName", "extensions"];
+            let ids =
+                "id doc_id docId queryId query_id documentId document_id query_hash queryHash";
+            let names = [
+                "query document",
+                "variables",
+                "operationName",
+                "extensions",
+                ids,
+            ];
             let json = names.map(|it| written(it, "", r"\\u00")).join("|");
             let pairs = names.map(|it| written(it, r"(?-u:\b)", "%")).join("|");
             Regex::new(&format!(r#""(?:{json})"\s*:\s*|(?:{pairs})="#)).expect("valid")
@@ -876,13 +885,31 @@ impl OfGraphql {
         // A text can have thousands of them that end nowhere.
         let (mut end, mut left) = (0, 16 * graphql::LONGEST_TEXT);
         let mut left_of_pairs = 4 * graphql::LONGEST_TEXT;
+        let mut ids = Vec::new();
         for field in FIELD.captures_iter(text) {
             let from = field.get(0).expect("whole").end();
             let to = text.ceil_char_boundary(from + graphql::LONGEST_TEXT);
             let rest = &text[from..to];
             let name = (1..field.len()).find(|it| field.get(*it).is_some());
             let name = name.expect("one of them") - 1;
-            let (name, is_a_pair) = (name % 4, name > 3);
+            let (name, is_a_pair) = (name % 5, name > 4);
+            if name == ID {
+                // One that is a variable itself says nothing of the query.
+                let last = found.variables.last().and_then(|(_, places)| places.last());
+                if last.is_none_or(|last| *last < from) {
+                    // One is short, and a text can have thousands of them.
+                    let value = &rest[..rest.floor_char_boundary(300)];
+                    let ends = |it: char| match value.starts_with('"') {
+                        true => it == '"',
+                        false => it.is_whitespace() || ",]}&#<>\"".contains(it),
+                    };
+                    let mut letters = value.char_indices().skip(1);
+                    let end = letters.find(|(_, it)| ends(*it));
+                    let end = end.map_or(value.len(), |(at, _)| at);
+                    ids.push(field.get(0).expect("whole").start()..from + end);
+                }
+                continue;
+            }
             // The others are JSON.
             let is_a_text = name % 2 == 0;
             let (meant, places) = if is_a_pair {
@@ -933,6 +960,8 @@ impl OfGraphql {
         }
         // A query can be all of the body, with the variables in the address.
         if !found.variables.is_empty() {
+            let ids = ids.into_iter().map(|at| text[at].split_whitespace());
+            found.runs.extend(ids.map(Iterator::collect::<String>));
             let behind = ["\n", "\n\n", "\r\n\r\n"].iter();
             let behind = behind.filter_map(|it| Some(text.split_once(it)?.1));
             let before = text.rsplit_once('\n').map(|it| it.0);
