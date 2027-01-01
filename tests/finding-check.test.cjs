@@ -151,6 +151,28 @@ test("a finding with steps names its sequence, and a press opens it", async () =
   }
 });
 
+test("a finding whose sequence was deleted says so in place of Retest", () => {
+  for (const [more, read, says, isThere] of [
+    [{}, [], "Sequence “Checkout” was deleted", false],
+    [{ last: { ...reproduced, says: "Still there" } }, [{ id: "other" }], "Still there · Dec 24, 07:12 · Sequence “Checkout” was deleted", false],
+    [{}, [{ id: "sequence" }], "Not checked · 3 requests of Checkout", true],
+    // The list is on its way, or could not be read.
+    [{}, null, "Not checked · 3 requests of Checkout", true],
+  ]) {
+    const f = fixture({ steps: steps(more) });
+    Object.assign(f.state, { sequencesRead: Boolean(read), sequenceDefinitions: read || [] });
+    f.c.showFindingCheck(f.finding, f.record);
+    assert.equal(f.line.button.textContent, says);
+    assert.deepEqual([f.els.findingsDetailRetest.hidden, f.line.button.disabled], [!isThere, !isThere]);
+    assert.equal(f.line.button.title, isThere ? "Open the sequence" : "");
+  }
+  const f = fixture({ steps: steps() });
+  Object.assign(f.state, { sequencesRead: true, sequenceDefinitions: [] });
+  f.c.showFindingCheck(f.finding, f.record);
+  f.c.showFindingCheck({ ...f.finding, steps: undefined, check: check() }, f.record);
+  assert.deepEqual([f.els.findingsDetailRetest.hidden, f.line.button.disabled], [false, false], "the next finding has both");
+});
+
 test("Retest of steps asks first where one of them can change something", async () => {
   const f = fixture({ steps: steps() });
   const asks = "POST can change something each time it is sent:\n1. POST https://shop.example.com/visit\n2. GET https://shop.example.com/pay\n";

@@ -6846,6 +6846,7 @@ function resetSessionScopedUiState() {
   state.sequenceRunning = false;
   state.sequenceRunResult = null;
   state.sequencePastRuns = [];
+  state.sequencesRead = false;
   clearCompareState();
   renderHistory();
   // An empty list that may hold more asks for more at once. The session on
@@ -15151,16 +15152,19 @@ function showFindingCheck(finding, record, compared = null) {
   els.findingsDetailCheck.hidden = !check;
   // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
   els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length && !findingNote(finding);
-  const canCheck = Boolean(steps ? steps.shows?.length : check);
+  // Somebody can delete its sequence, and then there is nothing to send.
+  const isDeleted = Boolean(steps && state.sequencesRead && !state.sequenceDefinitions.some((it) => it.id === steps.sequence_id));
+  const canCheck = Boolean(steps ? steps.shows?.length && !isDeleted : check);
   els.findingsDetailRetest.hidden = !canCheck;
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;
   line.textContent = [
     ...(last ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)] : [canCheck && "Not checked"]),
-    steps && requestsOf(steps.before.length + 1, steps.sequence),
+    steps && (isDeleted ? `Sequence “${steps.sequence}” was deleted` : requestsOf(steps.before.length + 1, steps.sequence)),
   ].filter(Boolean).join(" · ");
+  line.disabled = isDeleted;
   // Retest sends the control too, and only the request of the finding is on screen.
-  line.title = steps ? "Open the sequence" : compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
+  line.title = isDeleted ? "" : steps ? "Open the sequence" : compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
   if (steps) line.removeAttribute("aria-pressed");
   else line.setAttribute("aria-pressed", String(Boolean(compared)));
   showFindingSending();
@@ -26548,6 +26552,10 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
   }
   state.sequenceDefinitions = definitions;
   state.sequencePastRuns = pastRuns;
+  state.sequencesRead = true;
+  // The finding on screen can be one of a sequence that is deleted now.
+  const shown = state._findingCheck;
+  if (shown?.finding.steps) showFindingCheck(shown.finding, shown.record, shown.compared);
   return true;
 }
 
