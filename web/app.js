@@ -1117,7 +1117,7 @@ for (const id of `
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
   findingsDetailDesc findingsDetailJump findingsDetailOtherSite findingsDetailRetest findingsDetailCheck
-  findingsDetailEdit findingsDetailHide findingsHiddenButton findingsHiddenPill
+  findingsDetailReport findingsDetailEdit findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
   findingsClearButton findingsRescanButton findingsSettingsButton findingsMoreButton findingsFilterSeverity
@@ -16940,6 +16940,9 @@ function bindFindingsEvents() {
   els.findingsDetailOtherSite?.addEventListener("click", () => {
     SniperOtherSite.open(replayDialogHost(), els.findingsDetailJump.dataset.recordId);
   });
+  els.findingsDetailReport?.addEventListener("click", () => copyFindingsReport({
+    findings: [selectedFindingId], sessionId: currentSessionId(), clipboardSessionGeneration: state._recordClipboardSessionGeneration,
+  }));
   els.findingsDetailEdit?.addEventListener("click", () => editFinding(selectedFindingId));
   els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
   els.findingsHiddenButton?.addEventListener("click", () => showHiddenFindings(true));

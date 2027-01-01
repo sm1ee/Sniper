@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+const [css, html, app] = ["styles.css", "index.html", "app.js"].map((name) => fs.readFileSync(path.join(__dirname, "../web", name), "utf8"));
 
 function element() {
   const classes = new Set();
@@ -167,4 +167,10 @@ test("what the other columns leave is the Title's, which tells one finding from 
   assert.ok(address >= 200, "the path has room for a query");
   const others = Object.values(widths).reduce((sum, width) => sum + width) - widths.title;
   assert.ok(1000 - others >= 270, "nor does the title for the category");
+});
+
+test("the menu of an open finding has Copy report, as that of its row", () => {
+  const menu = html.slice(html.indexOf('id="findingsDetailJump"'), html.indexOf('id="findingsDetailHide"'));
+  assert.match(menu, /id="findingsDetailReport" type="button" role="menuitem">Copy report</);
+  assert.match(app, /findingsDetailReport\?\.addEventListener\("click", \(\) => copyFindingsReport\(/);
 });
