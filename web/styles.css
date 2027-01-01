@@ -7583,7 +7583,7 @@ button.utility-button.replay-tab-add {
   cursor: pointer;
 }
 
-.session-table .history-row:hover td {
+.session-table .history-row:not(.selected):hover td {
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 

@@ -172,6 +172,7 @@ test("what the other columns leave is the Title's, which tells one finding from 
 test("the row that was pressed looks selected while the pointer is on it still", () => {
   assert.match(css, /\.findings-table \.history-row:not\(\.selected\):hover td \{/);
   assert.match(css, /\.recon-table tbody tr:not\(\.recon-selected\):hover td \{/);
+  assert.match(css, /\.session-table \.history-row:not\(\.selected\):hover td \{/);
 });
 
 // Nothing else says why Retest is gone, and a name can fill the line by itself.
