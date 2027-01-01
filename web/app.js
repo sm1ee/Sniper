@@ -14672,7 +14672,8 @@ async function editFinding(id) {
     const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(id)}`, sessionId));
     await requireOkResponse(response, "Could not read the finding.");
     const finding = await response.json();
-    if (sessionId === currentSessionId()) askForFinding(finding.record_id, finding, finding);
+    // The steps before it, and what shows it, are not edited.
+    if (sessionId === currentSessionId()) askForFinding(finding.record_id, { ...finding, steps: null }, finding);
   } catch (error) {
     handleFindingActionError(error);
   }

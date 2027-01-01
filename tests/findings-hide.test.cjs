@@ -394,6 +394,9 @@ test("Edit… sends what was changed alone, and reads the list again", async () 
   assert.deepEqual(f.sent[0][1], { session_id: "session-a", id: "b", title: "Any order can be read", note: "" });
   f = await open(saved, () => {});
   assert.deepEqual([f.sent.length, f.closed], [0, 1]);
+  // What shows one that needs the requests before it cannot be changed here.
+  f = await open({ ...own, steps: { sequence: "Checkout", before: [{}, {}], shows: [{ text: "bob" }] } }, () => {});
+  assert.doesNotMatch(f.markup, /Shown by|requests of/);
   // Its row stands for three, and this is one of them.
   f = await open({ ...saved, path: "/a" }, () => {}, { _findingsGroups: new Map([["a", { findings: [{}, {}, {}] }]]) });
   assert.equal(f.shown[3], "Missing header. 1 of 3: /a");
