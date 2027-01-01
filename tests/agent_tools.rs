@@ -7165,6 +7165,25 @@ async fn a_rule_that_replaces_is_not_set_without_the_person() {
     let list = json!({ "operation": "capture.auto_replace.list" });
     let listed = tools.call("action", list).await.unwrap();
     assert!(listed.contains("\"conditional_enabled\":true"), "{listed}");
+    // How a script is written reaches it whole, and no way to see what one made of a
+    // hidden value.
+    let help = json!({ "operation": "capture.auto_replace.set" });
+    let help = tools.call("action_help", help).await.unwrap();
+    for part in [
+        "request.headers[\"X-Sign\"] = hmacSha256(\"key\"",
+        "notes of the row",
+    ] {
+        assert!(help.contains(part), "{help}");
+    }
+    for operation in [
+        "capture.auto_replace.test",
+        "capture.auto_replace.add_script",
+    ] {
+        let told = tools
+            .call("action", json!({ "operation": operation }))
+            .await;
+        assert!(told.unwrap_err().contains("there is no operation"));
+    }
     let session = fixture.state.session().await;
     let rules = &session.match_replace;
     assert!(rules.snapshot().await[0].replacement_enabled());
@@ -7172,7 +7191,17 @@ async fn a_rule_that_replaces_is_not_set_without_the_person() {
     fixture.state.agents.set_mode(fixture.session, Mode::Never);
     there["enabled"] = json!(false);
     there["conditional_enabled"] = json!(true);
-    for rules in [of_there, set(json!([there]))] {
+    // A script is one whichever field says that it is on.
+    let mut script = rule("", "function onRequest(r) { r.path = '/a'; }", false);
+    script["script"] = json!(true);
+    let mut marks = script.clone();
+    (marks["enabled"], marks["annotation_only_enabled"]) = (json!(false), json!(true));
+    for rules in [
+        of_there,
+        set(json!([there])),
+        set(json!([script])),
+        set(json!([marks])),
+    ] {
         let told = tools.call("action", rules).await.unwrap_err();
         assert!(told.contains("In Never ask no rule may replace"), "{told}");
     }

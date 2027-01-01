@@ -35,7 +35,7 @@ use crate::{
     event_log::count_of,
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
-    match_replace::MatchReplaceRule,
+    match_replace::{MatchReplaceRule, UsedIn},
     model::{
         url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
         RequestTargetOverride, TransactionRecord,
@@ -668,10 +668,92 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
     if let Some(color) = &rule.annotation_color {
         line += &format!(" ({color})");
     }
+    if !rule.is_used_everywhere() {
+        line += &format!(" (used in {})", places(rule));
+    }
     if !rule.is_enabled() {
         line += " (off)";
     }
     line
+}
+
+/// Where a rule is used, in the words of its editor.
+fn places(rule: &MatchReplaceRule) -> String {
+    let places = UsedIn::ALL.iter().filter(|place| {
+        let used = rule.used_in.as_ref();
+        used.is_none_or(|used| used.contains(place))
+    });
+    places
+        .map(|place| format!("{place:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a card says of a script beside its code.
+fn script_line(rule: &MatchReplaceRule) -> String {
+    let name = cut(rule.description.trim(), VALUE).replace(['\r', '\n'], " ");
+    let mut parts = vec![format!("Script {name}").trim_end().to_string()];
+    parts.extend(address(&rule.host_pattern, &rule.path_pattern));
+    let mut line = format!("{}, used in {}", parts.join(", "), places(rule));
+    if let Some(note) = &rule.annotation_note {
+        line += &format!(" (note: {note})");
+    }
+    if let Some(color) = &rule.annotation_color {
+        line += &format!(" ({color})");
+    }
+    if !rule.is_enabled() {
+        line += " (off)";
+    }
+    line
+}
+
+/// A script that is new, gone or changed, with all of its code where that changed or
+/// begins to run: the person says yes to what it does.
+fn script_change(had: Option<&MatchReplaceRule>, has: Option<&MatchReplaceRule>) -> String {
+    let [was, is] = [had, has].map(|rule| rule.map(script_line));
+    let mut detail = match (was, is) {
+        (Some(was), Some(is)) if was == is => format!("  {is}\n"),
+        (was, is) => {
+            let was = was.map(|line| format!("− {line}\n"));
+            let is = is.map(|line| format!("+ {line}\n"));
+            was.unwrap_or_default() + &is.unwrap_or_default()
+        }
+    };
+    let runs = |rule: Option<&MatchReplaceRule>| rule.is_some_and(MatchReplaceRule::is_enabled);
+    let [was, is] = [had, has].map(|rule| rule.map(|rule| &*rule.replace));
+    if was == is && (runs(had) || !runs(has)) {
+        return detail;
+    }
+    let [was, is] = [was, is].map(|code| code.unwrap_or_default().lines().collect::<Vec<_>>());
+    let begins = was.iter().zip(&is).take_while(|(was, is)| was == is);
+    let begins = begins.count();
+    let (out, new) = (&was[begins..], &is[begins..]);
+    let ends = out.iter().rev().zip(new.iter().rev());
+    let ends = ends.take_while(|(was, is)| was == is).count();
+    for (mark, lines) in [
+        (" ", &is[..begins]),
+        ("−", &out[..out.len() - ends]),
+        ("+", &new[..new.len() - ends]),
+        (" ", &new[new.len() - ends..]),
+    ] {
+        detail.extend(lines.iter().map(|line| format!("{mark} {}\n", seen(line))));
+    }
+    detail
+}
+
+/// A line of code with what nobody sees in it, such as a letter that turns the rest
+/// of the line round on the screen, or one that ends it for JavaScript alone.
+fn seen(line: &str) -> String {
+    let is_hidden = |letter: char| {
+        letter.is_control() && letter != '\t'
+            || matches!(letter, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    let letters = line.chars().map(|letter| match is_hidden(letter) {
+        true => letter.escape_unicode().to_string(),
+        false => letter.to_string(),
+    });
+    letters.collect()
 }
 
 /// The host and the path that a rule is for.
@@ -704,13 +786,30 @@ fn intercept_rule_line(rule: &InterceptRule) -> String {
     format!("{}{off}", parts.join(", "))
 }
 
+/// What a card says of a new list of rules: the plain ones first, as their lines have an
+/// end, and then each script with its code, of which nothing is cut.
 fn rules(now: &[MatchReplaceRule], next: &[MatchReplaceRule]) -> String {
-    let (now, next): (Vec<_>, Vec<_>) = (
-        now.iter().map(rule_line).collect(),
-        next.iter().map(rule_line).collect(),
+    let plain = |rules: &[MatchReplaceRule]| {
+        let plain = rules.iter().filter(|rule| rule.script.is_none());
+        plain.map(rule_line).collect::<Vec<_>>()
+    };
+    let mut detail = cut(
+        &difference(&plain(now), &Value::from(plain(next)), ""),
+        DETAIL,
     );
-    let next = Value::from(next);
-    difference(&now, &next, "")
+    let is_script = |rule: &&MatchReplaceRule| rule.script.is_some();
+    let mut had: Vec<_> = now.iter().filter(is_script).collect();
+    let mut new = String::new();
+    for has in next.iter().filter(is_script) {
+        let at = had.iter().position(|had| had.id == has.id);
+        let had = at.map(|at| had.remove(at));
+        if had.map(|had| json!(had)) != Some(json!(has)) {
+            new += &script_change(had, Some(has));
+        }
+    }
+    let gone = had.into_iter().map(|had| script_change(Some(had), None));
+    detail.extend(gone);
+    detail + &new
 }
 
 /// Texts for a card, without what signs in, as a card is kept with what was
@@ -2437,9 +2536,9 @@ pub async fn read_act(
                 "Apply",
                 "Changed the Replace rules",
             )
-            .detail(detail)
             .on("replace")
             .risky();
+            act.detail = detail;
             // A rule can leave a piece of what is hidden from the agent, or put
             // something into the middle of it, and that reads as any other text.
             let had: Vec<_> = now.iter().map(|rule| json!(rule)).collect();
@@ -3121,6 +3220,99 @@ button "Near" @26 https://pay.example.com/b"#,
             changed.contains("\n+ “Marker” in response body: aaa"),
             "{changed}"
         );
+    }
+
+    // A change of where a rule is used read as "The same rules in another order".
+    #[test]
+    fn the_card_of_the_rules_shows_a_script_as_one_and_all_of_its_code() {
+        let rule = |more: Value| {
+            let mut rule = json!({
+                "id": "00000000-0000-4000-8000-000000000001", "enabled": true,
+                "description": "", "scope": "request", "target": "any", "search": "",
+                "replace": "", "regex": false, "case_sensitive": false,
+            });
+            let fields = more.as_object().unwrap().clone();
+            rule.as_object_mut().unwrap().extend(fields);
+            serde_json::from_value::<MatchReplaceRule>(rule).unwrap()
+        };
+        let script = |code: &str, more: Value| {
+            let mut fields = json!({
+                "description": "Sign", "script": true, "replace": code,
+                "used_in": ["proxy", "replay"],
+            });
+            let more = more.as_object().unwrap().clone();
+            fields.as_object_mut().unwrap().extend(more);
+            rule(fields)
+        };
+        let head = "Script Sign, any host, used in Proxy, Replay";
+        let code = "function onRequest(r) {\n  r.path = '/a';\n}";
+        let was = || vec![script(code, json!({}))];
+        for (now, next, shown) in [
+            (
+                vec![],
+                was(),
+                format!("+ {head}\n+ function onRequest(r) {{\n+   r.path = '/a';\n+ }}\n"),
+            ),
+            (
+                was(),
+                vec![script(&code.replace("/a", "/b"), json!({}))],
+                format!(
+                    "  {head}\n  function onRequest(r) {{\n−   r.path = '/a';\n+   r.path = '/b';\n  }}\n"
+                ),
+            ),
+            (
+                was(),
+                vec![],
+                format!("− {head}\n− function onRequest(r) {{\n−   r.path = '/a';\n− }}\n"),
+            ),
+            (
+                was(),
+                vec![script(code, json!({ "used_in": ["proxy", "checks"] }))],
+                format!("− {head}\n+ Script Sign, any host, used in Proxy, Checks\n"),
+            ),
+            (
+                was(),
+                vec![script(code, json!({ "used_in": null, "host_pattern": "a.example.com" }))],
+                format!(
+                    "− {head}\n+ Script Sign, a.example.com, used in Proxy, Replay, Fuzzer, Checks\n"
+                ),
+            ),
+            // In Never ask it can be put in without a card, as long as it is off.
+            (
+                vec![script("onRequest = 1", json!({ "enabled": false }))],
+                vec![script("onRequest = 1", json!({}))],
+                format!("− {head} (off)\n+ {head}\n  onRequest = 1\n"),
+            ),
+            // A second one under the same ID is another one.
+            (
+                was(),
+                [was(), was()].concat(),
+                format!("+ {head}\n+ function onRequest(r) {{\n+   r.path = '/a';\n+ }}\n"),
+            ),
+            // What a person cannot see in a text, and a name that writes a line of its own.
+            (
+                vec![],
+                vec![script(
+                    "a // \u{202e} b\r c",
+                    json!({ "description": "Sign\n+ x" }),
+                )],
+                "+ Script Sign + x, any host, used in Proxy, Replay\n+ a // \\u{202e} b\\u{d} c\n".into(),
+            ),
+            (
+                vec![rule(json!({ "search": "a", "replace": "b" }))],
+                vec![rule(
+                    json!({ "search": "a", "replace": "b", "used_in": ["proxy"] }),
+                )],
+                "− request any: a → b\n+ request any: a → b (used in Proxy)\n".into(),
+            ),
+        ] {
+            assert_eq!(rules(&now, &next), shown);
+        }
+        // None of it is left out, however long it is.
+        let long = format!("{}last();", "call(1);\n".repeat(2_000));
+        let shown = rules(&[], &[script(&long, json!({}))]);
+        assert_eq!(shown.lines().count(), 2_002);
+        assert!(shown.ends_with("\n+ last();\n"));
     }
 
     // The name was put in front, and the end was cut off for it.

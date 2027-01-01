@@ -64,7 +64,7 @@ pub enum UsedIn {
 }
 
 impl UsedIn {
-    const ALL: [Self; 4] = [Self::Proxy, Self::Replay, Self::Fuzzer, Self::Checks];
+    pub(crate) const ALL: [Self; 4] = [Self::Proxy, Self::Replay, Self::Fuzzer, Self::Checks];
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -130,6 +130,9 @@ impl<'de> Deserialize<'de> for MatchReplaceRule {
                 None => rule.enabled = true,
             }
         }
+        // Whoever asks whether a rule replaces anything gets the same answer of a
+        // script, whichever field said that it is on.
+        rule.normalize_script();
         Ok(written.rule)
     }
 }
@@ -214,7 +217,7 @@ impl MatchReplaceRule {
         crate::scope::is_at(host, path, &self.host_pattern, part)
     }
 
-    fn is_used_everywhere(&self) -> bool {
+    pub(crate) fn is_used_everywhere(&self) -> bool {
         let places = self.used_in.as_ref();
         places.is_none_or(|places| UsedIn::ALL.iter().all(|place| places.contains(place)))
     }
@@ -2325,6 +2328,7 @@ mod tests {
         let plain = replacing_rule(MatchReplaceScope::Request, "old", "new");
         let script = MatchReplaceRule {
             script: Some(Script::default()),
+            target: MatchReplaceTarget::Any,
             ..replacing_rule(MatchReplaceScope::Request, "", "function onRequest() {}")
         };
         let noting = annotation_rule(MatchReplaceScope::Response, MatchReplaceTarget::Body);

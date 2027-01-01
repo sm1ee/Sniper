@@ -100,8 +100,37 @@ const CONTENT: &[(&str, &str)] = &[
          header_name, header_value, body or any, search, replace, regex, case_sensitive}. It changes \
          text that is there. To add a header: target header_name, an empty search, and \
          “Name: value” as replace. For one place alone, add host_pattern (such as \
-         *.example.com) and path_pattern (a part of the path): such a rule is listed with \
-         enabled false, and conditional_enabled is whether it is on.",
+         *.example.com) and path_pattern (a part of the path), and used_in where not all of \
+         proxy, replay, fuzzer and checks are meant. Such a rule is listed with enabled false, \
+         and placed_enabled or else conditional_enabled is whether it is on: to change that, \
+         write enabled and leave both out.\n\
+         A script does what a search cannot: {id, enabled, description, scope: request, target: \
+         any, search: empty, regex: false, case_sensitive: false, script: true, used_in, \
+         host_pattern, path_pattern, replace: its JavaScript}. The code has one of these or \
+         both, and an onResponse makes the answer wait for its end:\n\
+         function onRequest(request) { request.headers[\"X-Sign\"] = hmacSha256(\"key\", request.body); }\n\
+         function onResponse(response, request) { response.body = response.body.replace(\"a\", \"b\"); }\n\
+         - request: method, path (with its query), headers, body (text), bytes (Uint8Array). \
+         scheme, host and port are read only: no rule sends a request elsewhere.\n\
+         - response: status, headers, body, bytes. Its request is the one that was sent, read only.\n\
+         - headers[\"x-a\"] is the first of that name in any case, or null. A write replaces it \
+         or adds it, and delete takes all of that name. headers.add(name, value), \
+         headers.all(name), for (const [name, value] of headers).\n\
+         - return reply({status: 200, headers: {}, body: \"\"}) in onRequest: Sniper answers and \
+         sends nothing. return drop(): not sent.\n\
+         - What stands outside the functions runs once and keeps its values, so a token of one \
+         answer is there for the next request.\n\
+         - There: md5, sha1, sha256, sha512 (data, as); hmacSha1, hmacSha256, hmacSha512 (key, \
+         data, as), as: hex, base64 or bytes; aesEncrypt, aesDecrypt ({mode: cbc, ecb or gcm, \
+         key, iv, data, as}); base64Encode, base64Decode, base64UrlEncode, base64UrlDecode, \
+         hexEncode, hexDecode, toBytes, toText, URLSearchParams, uuid(), console.log. No files, \
+         network, timers, imports or async.\n\
+         - used_in: [proxy, replay, fuzzer] unless the person wants more: with checks, a check \
+         takes what the script wrote for the answer of the server.\n\
+         - An error in the code is told when the list is saved, with its line. A script that \
+         fails on a message, or takes over a second, leaves it as it was. The notes of the row in \
+         HTTP say why, with the line, and what console.log wrote: read them after the first \
+         request. It leaves WebSocket, gRPC and answers without an end alone.",
     ),
     (
         "capture.proxy.configure",

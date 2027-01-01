@@ -40,7 +40,9 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
     something in Sniper, do it: show goes to a screen, sequence_save makes a sequence, fuzzer_run \
     runs an attack, browser_do opens a page in a browser and uses it, browser_read reads that page, \
     file_write makes a file for them to save, \
-    and action does the rest, such as Scope, Intercept, Replace, scans and sessions. What a page \
+    and action does the rest, such as Scope, Intercept, Replace, scans and sessions. A Replace \
+    rule can be a script in JavaScript, for what no search can do, such as to sign each body: \
+    action_help of capture.auto_replace.set says how. What a page \
     requested is in HTTP, the list of captured requests. For a sign-in, a CAPTCHA or a code that you do not have, end with \
     hand_over, say what the person has to do in the browser, and end your turn. When you have made \
     or changed what they asked for, end by taking them to it with show, by its number or id. Change nothing in Sniper that they did not ask for. Sniper itself \
