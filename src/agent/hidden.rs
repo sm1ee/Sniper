@@ -285,10 +285,12 @@ impl Unseen {
 
     /// The words around a place in a text, and what of them is hidden. They end
     /// before a value that they would cut, for a part of a short one is told by
-    /// nothing. None when something of the place itself is hidden.
+    /// nothing. None when something of the place itself is hidden. `told` are the
+    /// places that more than these words tell of.
     pub fn around(
         &self,
         text: &str,
+        told: &[Range<usize>],
         place: Range<usize>,
         mut words: Range<usize>,
         is_head: bool,
@@ -312,7 +314,8 @@ impl Unseen {
         let head = if is_head { part.len() } else { 0 };
         let shown = self.blank(&part, head);
         let is_hidden = |at: usize| {
-            shown.as_bytes().get(at - from + skipped) == Some(&0) && text.as_bytes()[at] != 0
+            let is_blank = shown.as_bytes().get(at - from + skipped) == Some(&0);
+            is_blank && text.as_bytes()[at] != 0 || told.iter().any(|it| it.contains(&at))
         };
         if place.clone().any(is_hidden) {
             return None;
@@ -899,10 +902,7 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             }
         }
     }
-    let of_graphql = variables(text).into_iter();
-    found.extend(
-        of_graphql.filter_map(|(name, at)| tells(&name, &text[at.clone()], false).then_some(at)),
-    );
+    found.extend(of_graphql(text));
     let apart = ELEMENT.captures_iter(text).map(|it| (it, false));
     for (field, typed) in apart.chain(ON_A_PAGE.captures_iter(text).map(|it| (it, true))) {
         let value = field.get(2).expect("a value");
@@ -967,6 +967,26 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     }
     found.sort_by_key(|at| (at.start, at.end));
     found.dedup();
+    found
+}
+
+/// Where it has one in a variable of GraphQL, by what a query gives that to.
+fn of_graphql(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let all = variables(text).into_iter();
+    all.filter_map(|(name, at)| tells(&name, &text[at.clone()], false).then_some(at))
+}
+
+/// As `named`, for a part of a request. What stands `beside` it can have the query: that
+/// is in the address, and the variables are in the body.
+pub fn named_beside(text: &str, beside: &str) -> Vec<Range<usize>> {
+    let mut found = named(text);
+    if !beside.is_empty() {
+        let (whole, from) = (format!("{beside}\n{text}"), beside.len() + 1);
+        let here = of_graphql(&whole).filter(|at| at.start >= from);
+        found.extend(here.map(|at| at.start - from..at.end - from));
+        found.sort_by_key(|at| (at.start, at.end));
+        found.dedup();
+    }
     found
 }
 
@@ -1451,7 +1471,9 @@ mod tests {
         let shows = |part: &str| {
             let at = text.find(part).unwrap();
             let place = at..at + part.len();
-            unseen.around(&text, place.clone(), place, false).is_some()
+            unseen
+                .around(&text, &[], place.clone(), place, false)
+                .is_some()
         };
         assert!(shows("some words") && shows("access_token\":\"") && shows("alice"));
         assert!(!shows("a1B2a1B2") && !shows("token\":\"a1B2"));
@@ -1467,7 +1489,7 @@ mod tests {
         ] {
             let at = text.rfind("some words").unwrap();
             let end = text.rfind("DAC7").unwrap();
-            let shown = |place: Range<usize>, words| unseen.around(&text, place, words, false);
+            let shown = |place: Range<usize>, words| unseen.around(&text, &[], place, words, false);
             assert!(shown(end..end + 4, end..end + 4).is_none());
             let (words, hidden) = shown(at..at + 4, at.saturating_sub(4_400)..at + 4).unwrap();
             let shown = words.filter(|at| !hidden.iter().any(|it| it.contains(at)));
@@ -1477,13 +1499,13 @@ mod tests {
         let end = text.rfind("a1B2\"").unwrap();
         let middle = text.find(&long).unwrap() + long.len() / 2;
         for at in [end, middle] {
-            let around = unseen.around(&text, at..at + 4, at..at + 4, false);
+            let around = unseen.around(&text, &[], at..at + 4, at..at + 4, false);
             assert!(around.is_none(), "{at}");
         }
         // A short value is told by the name of its header alone.
         let head = format!("X-Note: {words}\nCookie: theme=dark");
         let at = head.len() - 4;
-        let around = |place: Range<usize>| unseen.around(&head, place.clone(), place, true);
+        let around = |place: Range<usize>| unseen.around(&head, &[], place.clone(), place, true);
         assert!(around(at..at + 2).is_none());
         assert!(around(at - 6..at).is_some());
         // The words around a place end before a value they would cut.
@@ -1491,7 +1513,7 @@ mod tests {
         let at = text.find("\"a\"").unwrap();
         for width in 1..text.len() {
             let words = at.saturating_sub(width)..(at + 3 + width).min(text.len());
-            let (words, hidden) = unseen.around(text, at..at + 3, words, false).unwrap();
+            let (words, hidden) = unseen.around(text, &[], at..at + 3, words, false).unwrap();
             for place in [13..19, 36..44] {
                 let is_whole = words.start <= place.start && place.end <= words.end;
                 let is_out = place.end <= words.start || words.end <= place.start;

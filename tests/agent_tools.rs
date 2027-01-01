@@ -3622,6 +3622,48 @@ async fn what_came_back_in_a_page_is_judged_by_the_name_in_the_title() {
     }
 }
 
+/// A query in the address says which variable in the body is the password, also where a part
+/// of the body is shown by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_variable_is_hidden_by_the_query_in_the_address() {
+    let fixture = Fixture::start().await;
+    let id = fixture.answer(200, &[], "ok").await;
+    let store = &fixture.state.session().await.store;
+    let mut record = store.get(id).await.unwrap();
+    record.path = "/graphql?query=mutation(%24p%3AID)%7Bin(password%3A%24p)%7Bid%7D%7D".into();
+    for (number, memo) in [(2, 10), (3, 70_000), (4, 10)] {
+        record.id = Uuid::new_v4();
+        let memo = "x".repeat(memo);
+        let mut body = json!({ "variables": { "n": "bob", "p": "Vb7kQ2", "q": memo } });
+        // And by one that stands far from them in the body. The answer has the other rows too.
+        if number == 4 {
+            record.path = "/graphql".into();
+            let fields = "id ".repeat(3_000);
+            let query = format!("mutation($w:ID){{in(password:$w){{{fields}}}}}");
+            body = json!({ "query": query, "variables": { "n": "bob", "w": "Vb7kQ2" } });
+        }
+        record.request.body_preview = body.to_string();
+        store.insert(record.clone()).await;
+        let (tools, _messages) = fixture.agent();
+        for (tool, asked) in [
+            ("request_read", json!({ "request": number })),
+            (
+                "request_read",
+                json!({ "request": number, "request_body_from": 1 }),
+            ),
+            (
+                "history_search",
+                json!({ "request": number, "contains": "bob" }),
+            ),
+            ("history_search", json!({ "contains": "bob" })),
+        ] {
+            let told = tools.call(tool, asked.clone()).await.unwrap();
+            assert!(told.contains("bob"), "{asked}: {told}");
+            assert!(!told.contains("Vb7kQ2"), "{asked}: {told}");
+        }
+    }
+}
+
 /// Sniper keeps the beginning of a very long body, and a value can lie across
 /// where that ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

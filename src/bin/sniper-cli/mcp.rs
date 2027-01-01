@@ -16,7 +16,7 @@ use std::{
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, from_its_key, in_headers, named, tells, Text, CUT, SHORTEST},
+        hidden::{encoded, from_its_key, in_headers, named_beside, tells, Text, CUT, SHORTEST},
         pictures, File,
     },
     browser::drive,
@@ -486,8 +486,19 @@ impl Secrets {
 
     /// A text without these values, the ones that have a number and the ones
     /// that their names tell. `session` is Sniper's own id of the session.
-    fn hide(&mut self, text: &str, mut values: HashSet<String>, session: &str) -> Result<String> {
-        let mut named = named(text);
+    fn hide(&mut self, text: &str, values: HashSet<String>, session: &str) -> Result<String> {
+        self.hide_beside(text, "", values, session)
+    }
+
+    /// The same for a part of a request, with what stands `beside` it there.
+    fn hide_beside(
+        &mut self,
+        text: &str,
+        beside: &str,
+        mut values: HashSet<String>,
+        session: &str,
+    ) -> Result<String> {
+        let mut named = named_beside(text, beside);
         let is_all = |at: &std::ops::Range<usize>| at.len() == text.len();
         named.retain(|at| {
             let value = &text[at.clone()];
@@ -925,9 +936,16 @@ impl Tools {
     /// A text without what signs in anywhere in the session. Sniper knows the
     /// values, so without its answer nothing is shown.
     async fn hide(&self, text: &str) -> Result<String> {
+        self.hide_beside(text, "").await
+    }
+
+    /// The same for the body of a request: a query in its address says what the
+    /// variables in it are.
+    async fn hide_beside(&self, text: &str, address: &str) -> Result<String> {
         let values = self.values_in(text).await?;
         let session = self.session.to_string();
-        self.secrets.lock().unwrap().hide(text, values, &session)
+        let mut secrets = self.secrets.lock().unwrap();
+        secrets.hide_beside(text, address, values, &session)
     }
 
     async fn values_in(&self, text: &str) -> Result<HashSet<String>> {
@@ -978,9 +996,9 @@ impl Tools {
         let (limit, around) = (search.rows().limit.unwrap_or_default(), search.around());
         let (mut text, mut notes) = (String::new(), String::new());
         let (mut count, mut shown, mut next) = (0, 0, None);
-        let request = Some(("request", &record.request));
-        let response = record.response.as_ref().map(|it| ("response", it));
-        for (side, message) in request.into_iter().chain(response) {
+        let request = Some(("request", &record.request, &*record.path));
+        let response = record.response.as_ref().map(|it| ("response", it, ""));
+        for (side, message, address) in request.into_iter().chain(response) {
             if message.body_encoding == BodyEncoding::Base64 {
                 notes += &format!("The {side} body is binary and was not searched.\n");
                 continue;
@@ -991,7 +1009,7 @@ impl Tools {
             // Before it is searched: a guess at a value finds nothing. The
             // positions are those of `body_text`, which hides it first too.
             let body = marked(&message.body_preview, message.preview_truncated);
-            let body = self.hide(&body).await?;
+            let body = self.hide_beside(&body, address).await?;
             let (mut at, mut position) = (0, 0);
             for place in searcher.find_iter(&body) {
                 position += body[at..place.start()].chars().count();
@@ -1235,6 +1253,7 @@ impl Tools {
             (Some(from), _) => format!(
                 "#{number} request body\n\n{}",
                 self.body_text(
+                    &request.path,
                     &request.body,
                     &request.body_encoding,
                     request.preview_truncated,
@@ -1248,6 +1267,7 @@ impl Tools {
                 format!(
                     "#{number} response body\n\n{}",
                     self.body_text(
+                        "",
                         &response.body_preview,
                         &response.body_encoding,
                         response.preview_truncated,
@@ -1275,6 +1295,7 @@ impl Tools {
         }
         let body = self
             .body_text(
+                &request.path,
                 &request.body,
                 &request.body_encoding,
                 request.preview_truncated,
@@ -1298,6 +1319,7 @@ impl Tools {
         }
         let request = (record.original_request.as_ref(), Some(&record.request));
         let response = (record.original_response.as_ref(), record.response.as_ref());
+        let had_path = record.original_path.as_ref().unwrap_or(&record.path);
         for (side, (was, is)) in [("request", request), ("response", response)] {
             let (Some(was), Some(is)) = (was, is) else {
                 continue;
@@ -1319,7 +1341,7 @@ impl Tools {
                 "request" => (
                     line(
                         record.original_method.as_ref().unwrap_or(&record.method),
-                        record.original_path.as_ref().unwrap_or(&record.path),
+                        had_path,
                     ),
                     line(&record.method, &record.path),
                 ),
@@ -1339,20 +1361,25 @@ impl Tools {
             if was.body_preview == is.body_preview && was.body_encoding == is.body_encoding {
                 continue;
             }
+            let addresses = match side {
+                "request" => [&**had_path, &*record.path],
+                _ => ["", ""],
+            };
             let binary = |message: &sniper::model::MessageRecord| {
                 message.body_encoding == BodyEncoding::Base64
             };
             let part = match was.body_preview.is_empty() || binary(was) || binary(is) {
                 true => {
                     let (body, is_cut) = (&was.body_preview, was.preview_truncated);
-                    self.body_text(body, &was.body_encoding, is_cut, 0, "")
+                    self.body_text(addresses[0], body, &was.body_encoding, is_cut, 0, "")
                         .await?
                 }
                 // Before they are cut: a value can lie across the end.
                 false => {
                     let was = marked(&was.body_preview, was.preview_truncated);
                     let is = marked(&is.body_preview, is.preview_truncated);
-                    let (was, is) = (self.hide(&was).await?, self.hide(&is).await?);
+                    let was = self.hide_beside(&was, addresses[0]).await?;
+                    let is = self.hide_beside(&is, addresses[1]).await?;
                     match [unnumbered(&was), unnumbered(&is)] {
                         [was, is] if was == is => "(something that is hidden)".to_string(),
                         [was, is] => part_that_differs(&was, &is),
@@ -1384,6 +1411,7 @@ impl Tools {
         }
         let body = self
             .body_text(
+                "",
                 &response.body_preview,
                 &response.body_encoding,
                 response.preview_truncated,
@@ -1420,7 +1448,7 @@ impl Tools {
                 .await;
             let (utf8, field) = (BodyEncoding::Utf8, "response_body_from");
             let text = file.text.as_deref().unwrap_or_default();
-            let text = self.body_text(text, &utf8, false, from, field).await?;
+            let text = self.body_text("", text, &utf8, false, from, field).await?;
             return Ok(format!("{name}, in the source map of {of}\n\n{text}"));
         }
         let read = format!("Read the files of {}", cut(&record.path, 300));
@@ -1449,9 +1477,10 @@ impl Tools {
         Ok(format!("{text}\nName (bytes)\n{}", shown.join("\n")))
     }
 
-    /// One part of a body, which says how to read on.
+    /// One part of a body, which says how to read on. `address` is that of a request.
     async fn body_text(
         &self,
+        address: &str,
         body: &str,
         encoding: &BodyEncoding,
         is_cut: bool,
@@ -1475,7 +1504,7 @@ impl Tools {
             return Ok(shown);
         }
         // Before it is cut: a value can lie across two parts.
-        let body = self.hide(&marked(body, is_cut)).await?;
+        let body = self.hide_beside(&marked(body, is_cut), address).await?;
         let total = body.chars().count();
         if from >= total {
             return Ok(format!("(It ends at character {total}.)"));
