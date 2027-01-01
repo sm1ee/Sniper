@@ -218,3 +218,117 @@ async fn a_wrong_name_says_what_an_id_is() {
         assert!(!why(&answer).contains("simple format"), "{answer}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_is_put_in_from_a_file_and_tried_on_a_request() {
+    let fixture = Fixture::start().await;
+    let (_, number) = fixture.capture("/orders/1", "one").await;
+    let file = fixture.dir.join("sign.js");
+    let file = file.to_str().unwrap();
+    let put = async |code: &str, flags: &[&str]| {
+        std::fs::write(file, code).unwrap();
+        let add = ["capture", "auto-replace", "add-script", file];
+        fixture.command(&[&add[..], flags].concat()).await
+    };
+    let test = async |flags: &[&str]| {
+        let test = ["capture", "auto-replace", "test", "--id", &number];
+        fixture.command(&[&test[..], flags].concat()).await
+    };
+    let plain = json!([{
+        "id": Uuid::new_v4(), "enabled": true, "description": "Beta", "scope": "response",
+        "target": "body", "search": "one", "replace": "two", "regex": false, "case_sensitive": true,
+    }]);
+    std::fs::write(file, plain.to_string()).unwrap();
+    let set = ["capture", "auto-replace", "set", "--file", file];
+    assert_eq!(fixture.command(&set).await.0, 0);
+
+    // Before it is saved, and the error has its line.
+    std::fs::write(
+        file,
+        "\nfunction onRequest(r) { r.headers.A = '1'; console.log('hi'); }",
+    )
+    .unwrap();
+    let (exit, tried) = test(&["--script", file]).await;
+    assert_eq!((exit, &tried["output"]), (0, &json!(["hi"])), "{tried}");
+    let added = &tried["request"]["after"]["headers"][0];
+    assert_eq!(added, &json!({ "name": "A", "value": "1" }));
+    std::fs::write(file, "function onRequest(r) {\n  nothing();\n}").unwrap();
+    let (_, tried) = test(&["--script", file]).await;
+    assert!(
+        (tried["error"].as_str().unwrap()).starts_with("line 2:"),
+        "{tried}"
+    );
+    let (exit, refused) = put("function onRequest(r) {\n  let let;\n}", &[]).await;
+    let why = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        exit != 0 && why.contains("Replace rule sign: line 2:"),
+        "{why}"
+    );
+
+    let (exit, row) = put(
+        "\nfunction onRequest(r) { r.path = '/a'; }",
+        &["--host", "shop.example.com"],
+    )
+    .await;
+    assert_eq!(exit, 0, "{row}");
+    let id = row["id"].clone();
+    let expected = json!({
+        "id": id, "name": "sign", "kind": "script", "on": true, "host": "shop.example.com",
+        "path": "", "used_in": ["proxy", "replay", "fuzzer"], "new": true,
+        "first_line": "function onRequest(r) { r.path = '/a'; }",
+    });
+    assert_eq!(row, expected);
+    // The same name is the same rule, and what is not named stays.
+    let flags = ["--name", "sign", "--used-in", "proxy,checks", "--off"];
+    let (_, row) = put("function onRequest(r) { r.path = '/b'; }", &flags).await;
+    let host = json!("shop.example.com");
+    assert_eq!(
+        (&row["id"], &row["new"], &row["on"], &row["host"]),
+        (&id, &json!(false), &json!(false), &host)
+    );
+    assert_eq!(row["used_in"], json!(["proxy", "checks"]));
+    let list = ["capture", "auto-replace", "list"];
+    let (_, rules) = fixture.command(&list).await;
+    assert_eq!(rules.as_array().unwrap().len(), 2, "{rules}");
+    assert_eq!(rules[0]["search"], "one");
+    assert_eq!(
+        rules[1]["replace"],
+        "function onRequest(r) { r.path = '/b'; }"
+    );
+    let (_, rows) = fixture.command(&[&list[..], &["--summary"]].concat()).await;
+    let brief = |row: &Value| [row["kind"].clone(), row["name"].clone(), row["on"].clone()];
+    assert_eq!(
+        brief(&rows[0]),
+        [json!("replace"), json!("Beta"), json!(true)]
+    );
+    assert_eq!(
+        brief(&rows[1]),
+        [json!("script"), json!("sign"), json!(false)]
+    );
+    assert!(rows[1].get("replace").is_none(), "{rows}");
+
+    // A saved one, by its name or its ID, also while it is off.
+    for named in ["sign", id.as_str().unwrap()] {
+        let (_, tried) = test(&["--rule", named]).await;
+        assert_eq!(tried["request"]["after"]["path"], "/b", "{tried}");
+    }
+    let (_, tried) = test(&["--rule", "sign", "--place", "replay"]).await;
+    assert!(
+        tried["error"].as_str().unwrap().contains("not for this"),
+        "{tried}"
+    );
+    for (flags, why) in [
+        (&["--rule", "Nobody"][..], "no Replace rule is called"),
+        (&["--script", "/nowhere.js"], "/nowhere.js"),
+    ] {
+        let (exit, refused) = test(flags).await;
+        let told = refused["error"]["message"].as_str().unwrap();
+        assert!(exit != 0 && told.contains(why), "{told}");
+    }
+    // It would take the place of a rule that finds and replaces.
+    let (exit, refused) = put("function onRequest(r) {}", &["--name", "Beta"]).await;
+    let why = refused["error"]["message"].as_str().unwrap();
+    assert!(exit != 0 && why.contains("`Beta` is no script"), "{why}");
+    let (_, now) = fixture.command(&list).await;
+    assert_eq!(now, rules);
+}

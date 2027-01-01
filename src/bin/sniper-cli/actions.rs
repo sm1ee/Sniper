@@ -64,6 +64,10 @@ const NOT_OFFERED: &[&str] = &[
     "target.service_map.definition.remove",
     "target.service_map.get",
     "tcp.raw",
+    // The one names a file of this machine. The other shows what a script made of
+    // a message, where a hidden value can stand in a form that `hide` cannot find.
+    "capture.auto_replace.add_script",
+    "capture.auto_replace.test",
 ];
 
 /// Fields that lead out of the session or to files of this machine.
