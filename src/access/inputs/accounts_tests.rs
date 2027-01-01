@@ -1362,3 +1362,35 @@ fn a_code_in_a_path_is_hidden_however_it_is_written() {
         assert!(shown.contains("/reset"), "{path} {referer}: {shown}");
     }
 }
+
+// A page has JSON with JSON in it, a script has `\x2b`, and a feed writes its entities twice.
+#[test]
+fn a_value_is_hidden_where_it_is_written_twice() {
+    let hidden = |text: &str, value: &str| text_without(text, &[to_hide(value.into())]);
+    let value = "Gr+een/Ket=\"tle\\7&";
+    let in_json = |it: &str| serde_json::to_string(it).unwrap();
+    let in_html = |it: &str| it.replace('&', "&amp;").replace('"', "&quot;");
+    let in_address =
+        |it: &str| url::form_urlencoded::byte_serialize(it.as_bytes()).collect::<String>();
+    let once = in_json(value);
+    for text in [
+        in_json(&once),
+        in_json(&once.replace('/', "\\/")),
+        in_json(&in_json(&once)).replace('/', "\\/"),
+        in_json(&once.replace('+', "\\u002b").replace('&', "\\u0026")),
+        in_html(&once),
+        in_html(&in_html(value)),
+        in_json(&in_html(value)).replace('&', "\\u0026"),
+        format!("u={}", in_address(&once)),
+        format!("u={}", in_address(&in_address(&once))),
+        r"u\x3dGr\x2Been\x2fKet\x3D\x22tle\x5c7\x26".into(),
+        r#"'Gr+een\/Ket=\"tle\\7&'"#.into(),
+    ] {
+        let shown = hidden(&text, value);
+        assert!(shown.contains(HIDDEN), "{text}: {shown}");
+        assert!(
+            !shown.contains("een") && !shown.contains("tle"),
+            "{text}: {shown}"
+        );
+    }
+}

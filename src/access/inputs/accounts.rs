@@ -348,38 +348,42 @@ fn sought(secrets: &[Secret]) -> Vec<Sought> {
 
 /// A pattern for each way that a letter is written, which begins with the longest.
 fn written(letter: char, in_all: bool) -> String {
+    // JSON in a text of JSON, in a page or in an address, and a page in a text of JSON.
+    const BACKSLASH: &str = r"(?:\\|%(?:25)*5[cC]|&#(?:92|[xX]5[cC]);)";
+    const AND: &str = r"(?:&|\\+u0026)(?:amp;)*";
     let plain = letter.to_string();
     let in_json = Value::from(&*plain).to_string();
+    let in_json = regex::escape(&in_json[1..in_json.len() - 1]);
     let units = letter.encode_utf16(&mut [0; 2]).to_vec();
-    let units = units.iter().map(|it| format!(r"\\u(?i:{it:04x})"));
-    let mut ways = vec![
-        units.collect(),
-        regex::escape(&in_json[1..in_json.len() - 1]),
-    ];
+    let units = units.iter().map(|it| format!("{BACKSLASH}u(?i:{it:04x})"));
+    let mut ways = vec![units.collect(), in_json.replacen(r"\\", BACKSLASH, 1)];
     ways.extend((letter == '/').then(|| r"\\/".to_string()));
+    let mut before = String::new();
     if in_all {
         let bytes = plain.bytes().map(|it| format!("%(?:25)*(?i:{it:02x})"));
         let number = u32::from(letter);
         ways.insert(0, bytes.collect());
-        ways.insert(0, format!("&#(?:0*{number}|[xX]0*(?i:{number:x}));"));
-        let name = match letter {
-            '&' => "&amp;",
-            '<' => "&lt;",
-            '>' => "&gt;",
-            '"' => "&quot;",
-            '\'' => "&apos;",
-            ' ' => r"\+",
+        // In a script.
+        ways.insert(0, format!("{BACKSLASH}x(?i:{number:02x})"));
+        let mut names = format!("#0*{number}|#[xX]0*(?i:{number:x})");
+        names += match letter {
+            '&' => "|amp",
+            '<' => "|lt",
+            '>' => "|gt",
+            '"' => "|quot",
+            '\'' => "|apos",
             _ => "",
         };
-        if !name.is_empty() {
-            ways.insert(0, name.to_string());
-        }
+        ways.insert(0, format!("{AND}(?:{names});"));
+        ways.extend((letter == ' ').then(|| r"\+".to_string()));
+        before = format!("{BACKSLASH}*");
     }
     ways.push(regex::escape(&plain));
-    format!("(?:{})", ways.join("|"))
+    format!("(?:{before}(?:{}))", ways.join("|"))
 }
 
-/// Whether a text ends in a word. The last letter of `\n`, `\u0027` and `%3D` is of none.
+/// Whether a text ends in a word. The last letter of `\n`, `\x3d`, `\u0027` and `%3D` is of
+/// none.
 fn ends_in_a_word(text: &str) -> bool {
     let is_one = text.ends_with(char::is_alphanumeric);
     let mut last = text.char_indices().rev().take(6);
@@ -390,7 +394,10 @@ fn ends_in_a_word(text: &str) -> bool {
         .strip_suffix(is_hex)
         .and_then(|it| it.strip_suffix(is_hex));
     let is_a_sign = sign.is_some_and(|it| it.trim_end_matches("25").ends_with('%'));
-    let is_escaped = matches!(escape, Some([b'n' | b'r' | b't'] | [b'u', _, _, _, _]));
+    let is_escaped = matches!(
+        escape,
+        Some([b'n' | b'r' | b't'] | [b'x', _, _] | [b'u', _, _, _, _])
+    );
     is_one && !is_escaped && !is_a_sign
 }
 
