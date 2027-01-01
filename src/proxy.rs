@@ -67,7 +67,7 @@ use crate::{
         InterceptRecord, InterceptResolution, LetGo, ResponseInterceptRecord,
         ResponseInterceptResolution, MAX_INTERCEPT_QUEUE_ENTRIES,
     },
-    match_replace::{self, MatchReplaceRule},
+    match_replace::{self, MatchReplaceRule, UsedIn},
     model::{
         decode_content_encoding, places_in, BodyEncoding, EditableRequest, EditableResponse,
         HeaderRecord, MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
@@ -750,9 +750,14 @@ pub enum SentFrom {
     Fuzzer {
         by_agent: bool,
     },
+    /// A Sequence, for whose requests its rules are, and whether the agent
+    /// beside the session started it.
     Sequence {
         by_agent: bool,
+        used_in: UsedIn,
     },
+    /// Retest, and the agent beside the session if that asked for it.
+    Retest(Option<&'static str>),
     /// Check access or another check, by the note of its rows, and whether the
     /// agent beside the session started it.
     Access {
@@ -781,11 +786,26 @@ impl SentFrom {
     fn is_bound(self) -> bool {
         match self {
             Self::Replay => false,
+            Self::Retest(agent) => agent.is_some(),
             Self::Fuzzer { by_agent }
-            | Self::Sequence { by_agent }
+            | Self::Sequence { by_agent, .. }
             | Self::Access { by_agent, .. }
             | Self::AtOnce { by_agent } => by_agent,
             Self::Script | Self::SourceMap | Self::Agent(_) | Self::AgentAllowed(_) => true,
+        }
+    }
+
+    /// Which rules of Replace are for its requests.
+    pub(crate) fn used_in(self) -> UsedIn {
+        match self {
+            Self::Sequence { used_in, .. } => used_in,
+            Self::Replay | Self::AtOnce { .. } | Self::Agent(_) | Self::AgentAllowed(_) => {
+                UsedIn::Replay
+            }
+            Self::Fuzzer { .. } => UsedIn::Fuzzer,
+            Self::Retest(_) | Self::Access { .. } | Self::Script | Self::SourceMap => {
+                UsedIn::Checks
+            }
         }
     }
 
@@ -922,14 +942,36 @@ pub(crate) async fn send_replay_at_once(
     let stays = sent_from.is_bound() || matches!(sent_from, SentFrom::Access { .. });
     let asked = stays.then(|| destination(&request));
     let written = request.headers.clone();
-    let (request, mut notes, mut original_request_capture, request_color) =
-        apply_request_match_replace(
-            session.as_ref(),
-            request,
-            None,
-            state.config.body_preview_bytes,
-        )
-        .await;
+    let applied = apply_request_match_replace(
+        session.as_ref(),
+        sent_from.used_in(),
+        request,
+        None,
+        state.config.body_preview_bytes,
+    )
+    .await;
+    let (request, mut notes, mut original_request_capture, request_color) = match applied {
+        Ok(applied) => applied,
+        // Nothing of the server is in such an answer. The Fuzzer and the checks
+        // would judge it as if there were, and Send at once wait for the others.
+        Err(answered)
+            if sent_from.used_in() == UsedIn::Replay
+                && at_once.is_none()
+                && answered.answer.reply.is_some() =>
+        {
+            let (_, mut record) = answered.into_reply(&state, started_at, started, None);
+            store_sent_record(&state, &session, &mut record).await;
+            return Ok(record);
+        }
+        Err(answered) => {
+            let answer = answered.answer;
+            let why = match answer.reply {
+                None if sent_from.used_in() == UsedIn::Replay => answer.note(),
+                _ => answer.is_no_answer(),
+            };
+            return Err(ReplaySendError::without_record(anyhow!(why)));
+        }
+    };
     if let Some(original) = &mut original_request_capture {
         original.message.headers.clone_from(&written);
     }
@@ -1033,7 +1075,10 @@ pub(crate) async fn send_replay_at_once(
             SentFrom::Access { note, .. } => note,
             SentFrom::Script => crate::model::SCRIPT_NOTE,
             SentFrom::SourceMap => crate::model::SOURCE_MAP_NOTE,
-            SentFrom::Agent(_) | SentFrom::AgentAllowed(_) => crate::model::AGENT_NOTE,
+            SentFrom::Retest(None) => crate::model::REPLAY_NOTE,
+            SentFrom::Agent(_) | SentFrom::AgentAllowed(_) | SentFrom::Retest(Some(_)) => {
+                crate::model::AGENT_NOTE
+            }
         }
         .to_string(),
     );
@@ -1066,7 +1111,7 @@ pub(crate) async fn send_replay_at_once(
         sent_to.as_deref(),
         SocketPeerCapture::Disabled,
         request_color,
-        None,
+        sent_from.used_in(),
         Some(sent_from.timeouts()),
         None,
         None,
@@ -1119,9 +1164,9 @@ pub(crate) async fn send_replay_at_once(
 
     let sent = request_for_the_log(&record.method, &record.host, &record.path);
     let line = match sent_from {
-        SentFrom::Replay => Some(("replay", sent)),
+        SentFrom::Replay | SentFrom::Retest(None) => Some(("replay", sent)),
         SentFrom::Sequence { .. } => Some(("sequence", sent)),
-        SentFrom::Agent(name) | SentFrom::AgentAllowed(name) => {
+        SentFrom::Agent(name) | SentFrom::AgentAllowed(name) | SentFrom::Retest(Some(name)) => {
             Some(("agent", format!("{name}: {sent}")))
         }
         SentFrom::Fuzzer { .. }
@@ -1554,7 +1599,8 @@ pub(crate) fn build_template_scan_client(
 /// Why a Template Scan request has no answer to judge.
 #[derive(Debug)]
 pub(crate) enum TemplateScanSendError {
-    /// A Replace rule gave it a `Host` in Out of scope, and why it stays here.
+    /// A Replace rule gave it a `Host` in Out of scope, or answered it, and why
+    /// it stays here.
     Blocked(String),
     /// No response: the reason, and the row that says it, for a scan that keeps
     /// every exchange. Its 502 is Sniper's own, which no matcher may read.
@@ -1579,11 +1625,13 @@ pub(crate) async fn send_template_scan_request(
     let (request, mut notes, original_request_capture, request_color) = if apply_match_replace {
         let applied = apply_request_match_replace(
             session.as_ref(),
+            UsedIn::Checks,
             request,
             None,
             state.config.body_preview_bytes,
         )
-        .await;
+        .await
+        .map_err(|it| TemplateScanSendError::Blocked(it.answer.is_no_answer()))?;
         // The scan asked Scope about its target, before the rules.
         let proxy = session.runtime.upstream_proxy().await;
         check_scope(&proxy, &applied.0.host, None, &applied.0)
@@ -1616,7 +1664,7 @@ pub(crate) async fn send_template_scan_request(
             None,
             SocketPeerCapture::Disabled,
             request_color.clone(),
-            None,
+            UsedIn::Checks,
             None,
             None,
             None,
@@ -6310,13 +6358,23 @@ async fn forward_http_request(
             (intercepted_request, vec![note], None, None)
         }
         _ => {
-            apply_request_match_replace(
+            let applied = apply_request_match_replace(
                 session.as_ref(),
+                UsedIn::Proxy,
                 intercepted_request,
                 (!intercept_edited).then_some(&parts),
                 state.config.body_preview_bytes,
-            )
-            .await
+            );
+            match applied.await {
+                Ok(applied) => applied,
+                Err(answered) => {
+                    let version = Some(request_http_version);
+                    let given = answered.or_original(intercept_original);
+                    return given
+                        .to_client(&state, &session, started_at, started, version)
+                        .await;
+                }
+            }
         }
     };
     // What the client actually sent wins: match/replace only ever saw the edited
@@ -6451,7 +6509,11 @@ async fn forward_http_request(
     // Told apart here once: whether an answer waits for its whole body depends
     // on them too.
     let response_rules = (session.match_replace)
-        .applying_to(&forwarded_request.host, &forwarded_request.path)
+        .applying_to(
+            UsedIn::Proxy,
+            &forwarded_request.host,
+            &forwarded_request.path,
+        )
         .await;
     if !special_host::is_special_host(&forwarded_request.host) {
         return Box::pin(execute_streaming_http_exchange(
@@ -6495,7 +6557,7 @@ async fn forward_http_request(
         None,
         SocketPeerCapture::ForwardedHttp(peer),
         request_color,
-        Some(response_rules),
+        UsedIn::Proxy,
         None,
         raw_request_headers,
         Some(came_with),
@@ -6670,14 +6732,25 @@ async fn forward_websocket_request(
     let typed = ws_intercept_edited.then(|| forwarded_request.headers.clone());
     let ws_intercept_original = ws_intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
+    let applied = apply_request_match_replace(
+        session.as_ref(),
+        UsedIn::Proxy,
+        forwarded_request,
+        (!ws_intercept_edited).then_some(&parts),
+        state.config.body_preview_bytes,
+    );
     let (mut forwarded_request, mut request_notes, match_replace_original, request_color) =
-        apply_request_match_replace(
-            session.as_ref(),
-            forwarded_request,
-            (!ws_intercept_edited).then_some(&parts),
-            state.config.body_preview_bytes,
-        )
-        .await;
+        match applied.await {
+            Ok(applied) => applied,
+            // An edit in Intercept made a request like any other of it.
+            Err(answered) => {
+                let version = Some(request_http_version);
+                let given = answered.or_original(ws_intercept_original);
+                return given
+                    .to_client(&state, &session, started_at, started, version)
+                    .await;
+            }
+        };
     let mut original_request_capture = ws_intercept_original.or(match_replace_original);
     if let Some(original) = &mut original_request_capture {
         name_headers_as_the_client(&mut original.message.headers, &parts).await;
@@ -6771,7 +6844,7 @@ async fn forward_websocket_request(
             None,
             SocketPeerCapture::Disabled,
             request_color,
-            None,
+            UsedIn::Proxy,
             None,
             None,
             None,
@@ -6864,7 +6937,7 @@ async fn forward_websocket_request(
             None,
             SocketPeerCapture::Disabled,
             request_color,
-            None,
+            UsedIn::Proxy,
             None,
             None,
             None,
@@ -7015,7 +7088,11 @@ async fn forward_websocket_request(
         state.config.body_preview_bytes,
     );
     let rules = (session.match_replace)
-        .applying_to(&forwarded_request.host, &forwarded_request.path)
+        .applying_to(
+            UsedIn::Proxy,
+            &forwarded_request.host,
+            &forwarded_request.path,
+        )
         .await;
     let applied_response = match_replace::apply_response_rules_with_bodyless(
         response_headers,
@@ -8245,18 +8322,14 @@ fn journal_compaction_due(session: &SessionContext) -> bool {
 const HOLD_READ_WAIT: Duration = Duration::from_secs(10);
 
 /// Whether this response is kept back until its body is there, for Intercept
-/// (`holds`) or for a rule that replaces in it. An event stream has no end to
+/// (`holds`) or for a rule that replaces in it (`for_rules`). An event stream has no end to
 /// wait for, and a body over the limit cannot be kept: those pass as they
 /// arrive, and the row says that they were left alone. So does a body that
 /// only its bytes show to be one of these (`read_ahead`). A gRPC answer may
 /// have no end either: a rule leaves it alone, and Intercept waits a while.
-fn waits_for_the_whole_body(
-    response: &reqwest::Response,
-    holds: bool,
-    rules: &[MatchReplaceRule],
-) -> bool {
+fn waits_for_the_whole_body(response: &reqwest::Response, holds: bool, for_rules: bool) -> bool {
     let headers = response.headers();
-    (holds || match_replace::replaces_in_response_body(rules) && !is_grpc(headers))
+    (holds || for_rules && !is_grpc(headers))
         && !is_event_stream(headers)
         && response
             .content_length()
@@ -8591,10 +8664,11 @@ async fn execute_streaming_http_exchange(
     }
     keep_how_it_began(&mut send_result, as_written.as_ref());
     let holds = should_buffer_for_response_intercept(&session, &request).await;
+    let for_rules = match_replace::needs_the_whole_response(&response_rules).await;
     // Before the guard gives the row's parts back: a client can leave while
     // the body is read, too.
     let read = match &mut send_result {
-        Ok(response) if waits_for_the_whole_body(response, holds, &response_rules) => {
+        Ok(response) if waits_for_the_whole_body(response, holds, for_rules) => {
             let wait = (holds && response.content_length().is_none()).then_some(HOLD_READ_WAIT);
             let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
             let has_left = || has_left(request_body.len(), heard.as_ref());
@@ -8744,6 +8818,12 @@ async fn execute_streaming_http_exchange(
                     .await;
             }
             notes.extend(applied.notes);
+            let left_out = match_replace::scripts_for_responses(&response_rules).await;
+            notes.extend(
+                left_out
+                    .into_iter()
+                    .map(match_replace::script_left_out_note),
+            );
             if !response_must_not_include_body(status, &method_text) {
                 if match_replace::replaces_in_response_body(&response_rules) {
                     notes.push(BODY_RULES_DID_NOT_RUN_NOTE.to_string());
@@ -9485,20 +9565,15 @@ async fn execute_http_exchange(
     sent_to: Option<&str>,
     peer_capture: SocketPeerCapture,
     request_color: Option<String>,
-    response_rules: Option<Vec<MatchReplaceRule>>,
+    used_in: UsedIn,
     retry_timeouts: Option<RequestTimeouts>,
     raw_request_headers: Option<HeaderMap>,
     came_with: Option<http::Extensions>,
     as_written: Option<AsWritten>,
 ) -> ExecutedExchange {
-    let rules = match response_rules {
-        Some(rules) => rules,
-        None => {
-            (session.match_replace)
-                .applying_to(&request.host, &request.path)
-                .await
-        }
-    };
+    let rules = (session.match_replace)
+        .applying_to(used_in, &request.host, &request.path)
+        .await;
     let mut exchange = execute_http_exchange_with_rules(
         state,
         session,
@@ -9907,6 +9982,8 @@ async fn finish_buffered_http_exchange(
     peer_capture: FrozenSocketPeerCapture,
     response_rules: Vec<MatchReplaceRule>,
 ) -> ExecutedExchange {
+    let has_script = response_rules.iter().any(|rule| rule.script.is_some());
+    let asked = has_script.then(|| match_replace::as_a_script_reads_it(&request).0);
     let meta = ExchangeMeta {
         id: Uuid::new_v4(),
         started_at,
@@ -9986,46 +10063,46 @@ async fn finish_buffered_http_exchange(
             };
             let (original_response_capture, flaw) = capture(&response_headers, &response_bytes);
             notes.extend(flaw);
-            let applied_response = match_replace::apply_response_rules_with_bodyless(
-                response_headers,
-                response_bytes,
-                response_rules,
-                response_must_not_include_body(status, method.as_str()),
-            );
+            let whole = match_replace::WholeResponse {
+                status,
+                headers: response_headers,
+                body: response_bytes,
+                request: asked,
+                is_bodyless: &|status| response_must_not_include_body(status, method.as_str()),
+            };
+            let applied_response = match_replace::apply_to_response(whole, response_rules).await;
             let original_response_capture = applied_response
                 .traffic_changed
                 .then_some(original_response_capture);
-            if applied_response.traffic_changed {
-                session
-                    .event_log
-                    .push_about(
-                        EventLevel::Info,
-                        "match_replace",
-                        "Rules applied",
-                        applied_response.notes.join(" | "),
-                        "replace",
-                    )
-                    .await;
-            }
+            log_rules(
+                &session,
+                &applied_response.notes,
+                &applied_response.annotations.failed,
+            )
+            .await;
             notes.extend(applied_response.notes.clone());
             notes.extend(applied_response.annotations.notes.clone());
             let (response_capture, _) = capture(&applied_response.headers, &applied_response.body);
+            let shown = applied_response.status.unwrap_or(status);
+            let mut record = with_auto_color(
+                meta.into_record(
+                    shown,
+                    Some(response_capture),
+                    notes,
+                    original_response_capture,
+                    resp_version,
+                    observed_socket_peer,
+                )
+                .with_response_trailers(&trailers),
+                applied_response.annotations.color,
+            );
+            record.original_status = (shown != status).then_some(status.as_u16());
             ExecutedExchange {
-                record: with_auto_color(
-                    meta.into_record(
-                        status,
-                        Some(response_capture),
-                        notes,
-                        original_response_capture,
-                        resp_version,
-                        observed_socket_peer,
-                    )
-                    .with_response_trailers(&trailers),
-                    applied_response.annotations.color,
-                ),
+                record,
                 response: Ok(UpstreamResponse {
-                    status,
-                    reason,
+                    status: shown,
+                    // The server's words belong to its own status.
+                    reason: reason.filter(|_| shown == status),
                     headers: applied_response.headers,
                     body: applied_response.body,
                     cut_off: cut.is_some(),
@@ -10065,24 +10142,125 @@ fn intercept_request_original(before: &EditableRequest, preview_bytes: usize) ->
     }
 }
 
+/// Says in the event log which rules ran on a message, and which scripts
+/// failed. Not why: that can have a part of the message in it, and is in its row.
+async fn log_rules(session: &SessionContext, applied: &[String], failed: &[String]) {
+    for (level, title, rules) in [
+        (EventLevel::Info, "Rules applied", applied),
+        (EventLevel::Warn, "Script failed", failed),
+    ] {
+        if !rules.is_empty() {
+            let rules = rules.join(" | ");
+            session
+                .event_log
+                .push_about(level, "match_replace", title, rules, "replace")
+                .await;
+        }
+    }
+}
+
+/// A request that a script answered or dropped. Nothing of it may be sent.
+struct AnsweredByRule {
+    answer: match_replace::Answer,
+    /// As the rules before the script left it.
+    request: EditableRequest,
+    notes: Vec<String>,
+    original: Option<OriginalRequest>,
+    color: Option<String>,
+}
+
+impl AnsweredByRule {
+    /// What the client sent, where an edit in Intercept changed it before.
+    fn or_original(mut self, edited: Option<OriginalRequest>) -> Self {
+        self.original = edited.or(self.original);
+        self
+    }
+
+    fn into_reply(
+        self,
+        state: &AppState,
+        started_at: chrono::DateTime<Utc>,
+        started: Instant,
+        version: Option<Version>,
+    ) -> (Response<Body>, TransactionRecord) {
+        let preview = state.config.body_preview_bytes;
+        let mut notes = vec![self.answer.note()];
+        notes.extend(self.notes);
+        // A drop is answered as the Drop of Intercept is.
+        let reply = self.answer.reply.unwrap_or_else(|| match_replace::Reply {
+            status: StatusCode::FORBIDDEN,
+            headers: [(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )]
+            .into_iter()
+            .collect(),
+            body: notes[0].clone().into(),
+        });
+        let request = self.request;
+        let mut sent = MessageRecord::from_headers_and_body(
+            &header_map_from_records(&request.headers),
+            &request.body_bytes(),
+            preview,
+        );
+        sent.headers.clone_from(&request.headers);
+        let wire = local_response_wire_body(reply.status, &request.method, reply.body.to_vec());
+        let response = rebuild_response(reply.headers, reply.status, reply.body, &request.method);
+        let gave = MessageRecord::from_headers_and_body(response.headers(), &wire, preview);
+        let path = normalize_request_path(&request.path);
+        let original = self.original;
+        let record = ExchangeMeta::from_request(
+            &request, path, started_at, started, sent, original, version,
+        )
+        .into_record(
+            reply.status,
+            Some(gave),
+            notes,
+            None,
+            Version::HTTP_11,
+            None,
+        );
+        (response, with_auto_color(record, self.color))
+    }
+
+    /// Answers the client of the proxy, and makes the row. No scan reads what
+    /// the person wrote.
+    async fn to_client(
+        self,
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        started_at: chrono::DateTime<Utc>,
+        started: Instant,
+        version: Option<Version>,
+    ) -> Response<Body> {
+        let (response, record) = self.into_reply(state, started_at, started, version);
+        insert_and_persist_quiet(state, session, record, "answer of a rule").await;
+        response
+    }
+}
+
 /// Runs the rules of a session on a request. `client` is what a request came
 /// with that has every name in lower case still: a rule reads and writes them as
 /// the row has them.
 async fn apply_request_match_replace(
     session: &SessionContext,
+    used_in: UsedIn,
     mut request: EditableRequest,
     client: Option<&Parts>,
     preview_bytes: usize,
-) -> (
-    EditableRequest,
-    Vec<String>,
-    Option<OriginalRequest>,
-    Option<String>,
-) {
+) -> std::result::Result<
+    (
+        EditableRequest,
+        Vec<String>,
+        Option<OriginalRequest>,
+        Option<String>,
+    ),
+    Box<AnsweredByRule>,
+> {
     if let Some(client) = client.filter(|client| client.version != Version::HTTP_2) {
         let rules = session
             .match_replace
-            .applying_to(&request.host, &request.path);
+            .applying_to(used_in, &request.host, &request.path);
         if rules.await.iter().any(MatchReplaceRule::is_enabled) {
             name_headers_as_the_client(&mut request.headers, client).await;
         }
@@ -10091,24 +10269,18 @@ async fn apply_request_match_replace(
     let original_body = request.body_bytes();
     let original_method = request.method.clone();
     let original_path = request.path.clone();
-    let mut applied_request = session.match_replace.apply_request(request).await;
+    let mut applied_request = session.match_replace.apply_request(used_in, request).await;
     // A rule can take the slash that a path begins with, and no request line
     // can do without it. A target that was written without one stays so.
     if original_path.starts_with('/') {
         applied_request.request.path = normalize_request_path(&applied_request.request.path);
     }
-    if applied_request.traffic_changed {
-        session
-            .event_log
-            .push_about(
-                EventLevel::Info,
-                "match_replace",
-                "Rules applied",
-                applied_request.notes.join(" | "),
-                "replace",
-            )
-            .await;
-    }
+    log_rules(
+        session,
+        &applied_request.notes,
+        &applied_request.annotations.failed,
+    )
+    .await;
     let original_capture = if !applied_request.traffic_changed {
         None
     } else {
@@ -10124,12 +10296,21 @@ async fn apply_request_match_replace(
     };
     let mut notes = applied_request.notes;
     notes.extend(applied_request.annotations.notes);
-    (
+    if let Some(answer) = applied_request.answer {
+        return Err(Box::new(AnsweredByRule {
+            answer,
+            request: applied_request.request,
+            notes,
+            original: original_capture,
+            color: applied_request.annotations.color,
+        }));
+    }
+    Ok((
         applied_request.request,
         notes,
         original_capture,
         applied_request.annotations.color,
-    )
+    ))
 }
 
 /// Refuses a request whose captured body was cut. Gives the Content-Encoding
@@ -11275,8 +11456,10 @@ pub(crate) async fn send_handshake(
     let (started_at, started) = (Utc::now(), Instant::now());
     let preview = state.config.body_preview_bytes;
     let asked = destination(&request);
-    let (request, mut notes, original, color) =
-        apply_request_match_replace(session, request, None, preview).await;
+    let applied = apply_request_match_replace(session, sent_from.used_in(), request, None, preview);
+    let (request, mut notes, original, color) = applied
+        .await
+        .map_err(|it| refused(anyhow!(it.answer.is_no_answer())))?;
     if destination(&request) != asked {
         return Err(refused(anyhow!(NAMED_BY_A_RULE)));
     }
@@ -13703,6 +13886,8 @@ mod tests {
                     case_sensitive: true,
                     host_pattern: String::new(),
                     path_pattern: String::new(),
+                    script: None,
+                    used_in: None,
                 }]
             } else {
                 Vec::new()
@@ -15807,6 +15992,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         }
     }
 
@@ -16021,7 +16208,9 @@ mod tests {
         }];
         let expected = serde_json::to_value(&request).unwrap();
         let (request, notes, original, color) =
-            apply_request_match_replace(&session, request, None, 1024).await;
+            apply_request_match_replace(&session, UsedIn::Proxy, request, None, 1024)
+                .await
+                .unwrap_or_else(|_| panic!("no rule answers"));
         assert_eq!(serde_json::to_value(request).unwrap(), expected);
         assert_eq!(notes, ["Rule (request): flag 탐지"]);
         assert!(original.is_none());
@@ -16045,17 +16234,17 @@ mod tests {
         assert!(!should_buffer_for_response_intercept(&session, &request).await);
         let response = synthetic_peer_response(200, reqwest::Body::from("synthetic"));
         let rule = auto_color_rule();
-        assert!(!waits_for_the_whole_body(&response, false, &[rule.clone()]));
+        let waits = |rule: &MatchReplaceRule| {
+            let for_rules = match_replace::replaces_in_response_body(std::slice::from_ref(rule));
+            waits_for_the_whole_body(&response, false, for_rules)
+        };
+        assert!(!waits(&rule));
         let mut replacement = rule;
         replacement.annotation_only_enabled = None;
         replacement.enabled = true;
-        assert!(waits_for_the_whole_body(
-            &response,
-            false,
-            &[replacement.clone()]
-        ));
+        assert!(waits(&replacement));
         replacement.target = crate::match_replace::MatchReplaceTarget::HeaderValue;
-        assert!(!waits_for_the_whole_body(&response, false, &[replacement]));
+        assert!(!waits(&replacement));
         assert!(response_must_not_include_body(StatusCode::OK, "HEAD"));
         assert!(response_must_not_include_body(
             StatusCode::NO_CONTENT,
@@ -19504,7 +19693,7 @@ mod tests {
                 crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
             ),
             None,
-            None,
+            UsedIn::Proxy,
             None,
             None,
             None,

@@ -708,6 +708,10 @@ pub const TEMPLATE_SCAN_NOTE: &str = "Sent by Active Scan.";
 /// The same note on rows sent before the scans took the Active Scan name.
 pub const LEGACY_TEMPLATE_SCAN_NOTE: &str = "Sent by Template Scan.";
 
+/// How the note of a row begins that a script of a Replace rule answered. What
+/// it says is no word of the server.
+pub const REPLIED_NOTE: &str = "Answered by a Replace rule, and nothing was sent";
+
 /// The note a row a Fuzzer attack sent carries.
 pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 

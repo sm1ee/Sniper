@@ -79,6 +79,8 @@ async fn proxy_applies_request_match_replace_only_once() {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         }])
         .await;
 
@@ -202,6 +204,8 @@ async fn replay_upstream_failure_preserves_request_match_replace_provenance() {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         }])
         .await;
 

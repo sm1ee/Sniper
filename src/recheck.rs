@@ -41,6 +41,7 @@ use crate::{
         resolve_read_session_for_optional_id, resolve_session_for_optional_id,
         validate_runnable_editable_request, version_to_send_again,
     },
+    match_replace::UsedIn,
     model::{EditableRequest, TransactionRecord, AGENT_NOTE, REPLAY_NOTE},
     proxy::{self, SentFrom},
     scanner::{ScannerFinding, INPUTS, MAX_SCANNER_FIELD_BYTES},
@@ -686,7 +687,7 @@ async fn check(
     caller: &Weak<()>,
 ) -> Result<Checked, String> {
     let known = plan.finding.check.as_ref().expect("a plan has a check");
-    let from = agent.map_or(SentFrom::Replay, |(_, name)| SentFrom::Agent(name));
+    let from = SentFrom::Retest(agent.map(|(_, name)| name));
     let count = &AtomicUsize::new(0);
     let send = |going: &Going| {
         let (request, source, version) = (
@@ -945,7 +946,12 @@ async fn retested(
         let checked = match &plan.steps {
             Some(its) => {
                 let (token, waits) = (agent.map(|(token, _)| token), caller);
-                let caller = sequence::Caller { waits, going };
+                let used_in = UsedIn::Checks;
+                let caller = sequence::Caller {
+                    waits,
+                    going,
+                    used_in,
+                };
                 steps::check(&state, &session, &plan, its, token, caller).await
             }
             None => check(&state, &session, &plan, agent, &caller).await,

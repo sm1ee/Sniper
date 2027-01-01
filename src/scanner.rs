@@ -22,7 +22,7 @@ use crate::{
         other_site::OTHER_SITE,
         token::TOKEN,
     },
-    model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE},
+    model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE, REPLIED_NOTE},
     recheck::{Checked, FindingCheck, FindingSteps, Outcome},
     recon_sources::entity_decode,
     source_maps::is_map_path,
@@ -1737,6 +1737,9 @@ pub fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     let Some(response) = &record.response else {
         return false;
     };
+    if record.notes.iter().any(|it| it.starts_with(REPLIED_NOTE)) {
+        return true;
+    }
     let has_plain_text = response.headers.iter().any(|header| {
         header.name.eq_ignore_ascii_case("content-type")
             && header.value == "text/plain; charset=utf-8"

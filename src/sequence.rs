@@ -22,6 +22,7 @@ use crate::{
     agent::hidden::Unseen,
     event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::response_text,
+    match_replace::UsedIn,
     model::{percent_encode, BodyEncoding, EditableRequest, RequestTargetOverride},
     proxy,
     session::SessionContext,
@@ -1024,6 +1025,8 @@ pub(crate) fn unset_in(definition: &SequenceDefinition, at: usize) -> Option<Str
 pub struct Caller {
     pub(crate) waits: Weak<()>,
     pub(crate) going: Going,
+    /// Whose requests those of the run are, for the rules of Replace.
+    pub(crate) used_in: UsedIn,
 }
 
 /// `agent` is the token of the run that asked. Each request stays where the
@@ -1209,6 +1212,7 @@ pub async fn run_sequence(
             step.http_version.clone(),
             proxy::SentFrom::Sequence {
                 by_agent: agent.is_some(),
+                used_in: (caller.as_ref()).map_or(UsedIn::Replay, |caller| caller.used_in),
             },
             &step.unspaced(),
         )

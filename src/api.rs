@@ -9772,6 +9772,7 @@ async fn run_sequence(
     let caller = Some(sequence::Caller {
         waits: Arc::downgrade(&waits),
         going,
+        used_in: crate::match_replace::UsedIn::Replay,
     });
     tokio::spawn(async move {
         let _session_owner = session_owner;
@@ -18866,6 +18867,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
 
         assert!(validate_match_replace_rules(&[rule.clone()]).is_err());
@@ -18900,6 +18903,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         assert!(validate_match_replace_rules(&[rule])
             .unwrap_err()
@@ -18921,6 +18926,8 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             })
             .collect::<Vec<_>>();
         assert!(validate_match_replace_rules(&rules)
@@ -18972,6 +18979,8 @@ mod tests {
                         case_sensitive: true,
                         host_pattern: String::new(),
                         path_pattern: String::new(),
+                        script: None,
+                        used_in: None,
                     }],
                 },
             }),
@@ -23313,6 +23322,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         let match_response = super::update_match_replace_rules(
             State(state.clone()),
@@ -28060,6 +28071,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         let response = super::update_match_replace_rules(
             State(state.clone()),
@@ -29629,6 +29642,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         let response = super::update_match_replace_rules(
             State(state.clone()),
