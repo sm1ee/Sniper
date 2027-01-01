@@ -6507,11 +6507,13 @@ async fn forward_http_request(
     };
     // Told apart here once: whether an answer waits for its whole body depends
     // on them too.
+    let came = original_request_capture.as_ref();
     let response_rules = (session.match_replace)
-        .applying_to(
+        .applying_to_answer(
             UsedIn::Proxy,
             &forwarded_request.host,
             &forwarded_request.path,
+            came.map_or(&forwarded_request.path, |it| &it.path),
         )
         .await;
     if !special_host::is_special_host(&forwarded_request.host) {
@@ -9569,8 +9571,10 @@ async fn execute_http_exchange(
     came_with: Option<http::Extensions>,
     as_written: Option<AsWritten>,
 ) -> ExecutedExchange {
+    let came = original_request_capture.as_ref();
+    let came = came.map_or(&request.path, |it| &it.path);
     let rules = (session.match_replace)
-        .applying_to(used_in, &request.host, &request.path)
+        .applying_to_answer(used_in, &request.host, &request.path, came)
         .await;
     let mut exchange = execute_http_exchange_with_rules(
         state,

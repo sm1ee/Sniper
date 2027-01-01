@@ -697,6 +697,28 @@ async fn a_rule_is_used_only_where_it_is_for() {
     bench.end();
 }
 
+// What the script of a path did to the request, it undoes in the answer.
+#[tokio::test]
+async fn a_script_that_changes_the_path_gets_the_answer_too() {
+    let (bench, site) = (Bench::start().await, Site::start(None).await);
+    let code = "
+        function onRequest(request) { request.path = request.path.replace('/old', '/new'); }
+        function onResponse(response) { response.headers['X-Seen'] = 1; }";
+    let rule = script("", code);
+    bench
+        .rules(&[with(rule, "path_pattern", json!("/old"))])
+        .await;
+    let url = |path: &str| format!("http://{}{path}", site.addr);
+    let answer = soon(bench.browser.get(url("/old/a")).send()).await.unwrap();
+    assert_eq!(site.came()[0].path, "/new/a");
+    assert!(answer.headers().contains_key("x-seen"));
+    let row = bench.replay(&site, "/old/b").await.unwrap();
+    assert!(row["response"].to_string().contains("x-seen"), "{row}");
+    let answer = soon(bench.browser.get(url("/new/c")).send()).await.unwrap();
+    assert!(!answer.headers().contains_key("x-seen"));
+    bench.end();
+}
+
 #[tokio::test]
 async fn two_hundred_requests_at_once_are_counted_without_a_gap() {
     let (bench, site) = (Bench::start().await, Site::start(None).await);
