@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -982,12 +983,6 @@ fn script_note(rule: &MatchReplaceRule, stage: &str) -> String {
     format!("Replace rule applied to the {stage}: {name}")
 }
 
-/// Whether an answer has to be there in full before these rules can run on it:
-/// one of them replaces in its body, or is a script with a function for it.
-pub(crate) async fn needs_the_whole_response(rules: &[MatchReplaceRule]) -> bool {
-    replaces_in_response_body(rules) || !scripts_for_responses(rules).await.is_empty()
-}
-
 /// The names of the scripts that are on and have a function for the answer.
 pub(crate) async fn scripts_for_responses(rules: &[MatchReplaceRule]) -> Vec<&str> {
     let mut names = Vec::new();
@@ -1001,9 +996,17 @@ pub(crate) async fn scripts_for_responses(rules: &[MatchReplaceRule]) -> Vec<&st
     names
 }
 
-/// Why one of them did not run.
-pub(crate) fn script_left_out_note(name: &str) -> String {
-    format!("{name} did not run on the response: it was passed on as it arrived.")
+/// Why one of them did not run. `waited` is how long its end was waited for, if
+/// that is the reason.
+pub(crate) fn script_left_out_note(name: &str, waited: Option<Duration>) -> String {
+    let why = match waited {
+        Some(waited) => format!(
+            "it had not ended after {} s and was passed on as it arrived",
+            waited.as_secs()
+        ),
+        None => "it was passed on as it arrived".to_string(),
+    };
+    format!("{name} did not run on the response: {why}.")
 }
 
 /// An answer whose body is there, for `apply_to_response`.
@@ -2562,9 +2565,9 @@ mod tests {
             );
         }
         let rules = [script_rule(code)];
-        assert!(needs_the_whole_response(&rules).await);
+        assert_eq!(scripts_for_responses(&rules).await, ["Script"]);
         let rules = [script_rule("function onRequest() {}")];
-        assert!(!needs_the_whole_response(&rules).await);
+        assert!(scripts_for_responses(&rules).await.is_empty());
     }
 
     #[tokio::test]

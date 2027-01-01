@@ -4664,7 +4664,7 @@ async fn refuse_http_once(
         started,
         status,
         message,
-        note,
+        vec![note],
         context,
     )
     .await
@@ -4742,7 +4742,7 @@ async fn refuse_outside_scope(
         started,
         status,
         message,
-        note,
+        vec![note],
         "out of scope",
     )
     .await;
@@ -4832,13 +4832,13 @@ async fn record_http_rejection(
         started,
         status,
         message,
-        note,
+        vec![note],
         context,
     )
     .await
 }
 
-/// `message` is what the client reads; `note` is what the row says.
+/// `message` is what the client reads; `notes` are what the row says.
 #[allow(clippy::too_many_arguments)]
 async fn record_noted_http_rejection(
     state: &Arc<AppState>,
@@ -4851,7 +4851,7 @@ async fn record_noted_http_rejection(
     started: Instant,
     status: StatusCode,
     message: String,
-    note: String,
+    notes: Vec<String>,
     context: &'static str,
 ) -> Response<Body> {
     let request_capture = MessageRecord::from_headers_and_body(
@@ -4872,7 +4872,7 @@ async fn record_noted_http_rejection(
             started.elapsed().as_millis() as u64,
             request_capture,
             Some(response_capture),
-            vec![note],
+            notes,
             None,
             None,
         ),
@@ -6406,6 +6406,7 @@ async fn forward_http_request(
             peer_addr.ip(),
             &forwarded_request,
             intercept_edited,
+            notes.clone(),
             request_http_version,
             started_at,
             started,
@@ -6788,6 +6789,7 @@ async fn forward_websocket_request(
             peer_addr.ip(),
             &forwarded_request,
             false,
+            request_notes.clone(),
             request_http_version,
             started_at,
             started,
@@ -8325,9 +8327,12 @@ fn journal_compaction_due(session: &SessionContext) -> bool {
     !session.full_save_under_way() && session.journal_replay_bytes() >= JOURNAL_COMPACT_BYTES
 }
 
-/// How long Intercept waits for the end of a body that does not say how long
-/// it is. One that goes on for longer may have no end.
+/// How long Intercept and a script wait for the end of a body that does not say
+/// how long it is. One that goes on for longer may have no end.
+#[cfg(not(test))]
 const HOLD_READ_WAIT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HOLD_READ_WAIT: Duration = Duration::from_millis(500);
 
 /// Whether this response is kept back until its body is there, for Intercept
 /// (`holds`) or for a rule that replaces in it (`for_rules`). An event stream has no end to
@@ -8672,18 +8677,25 @@ async fn execute_streaming_http_exchange(
     }
     keep_how_it_began(&mut send_result, as_written.as_ref());
     let holds = should_buffer_for_response_intercept(&session, &request).await;
-    let for_rules = match_replace::needs_the_whole_response(&response_rules).await;
+    // A rule that replaces in a body has always waited for its end.
+    let for_replacing = match_replace::replaces_in_response_body(&response_rules);
+    let scripts = match_replace::scripts_for_responses(&response_rules).await;
+    let for_rules = for_replacing || !scripts.is_empty();
     // Before the guard gives the row's parts back: a client can leave while
     // the body is read, too.
     let read = match &mut send_result {
         Ok(response) if waits_for_the_whole_body(response, holds, for_rules) => {
-            let wait = (holds && response.content_length().is_none()).then_some(HOLD_READ_WAIT);
+            let has_no_length = response.content_length().is_none();
+            let wait = ((holds || !for_replacing) && has_no_length).then_some(HOLD_READ_WAIT);
             let limit = MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES;
             let has_left = || has_left(request_body.len(), heard.as_ref());
             Some(read_ahead(response, limit, wait, has_left).await)
         }
         _ => None,
     };
+    let was_too_slow = (read.as_ref()).is_some_and(|(body, ended)| {
+        matches!(ended, Ok(None)) && body.len() <= MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES
+    });
     let (whole, ahead) = match read {
         Some((body, Ok(None))) => (None, body),
         Some((body, ended)) => {
@@ -8826,12 +8838,9 @@ async fn execute_streaming_http_exchange(
                     .await;
             }
             notes.extend(applied.notes);
-            let left_out = match_replace::scripts_for_responses(&response_rules).await;
-            notes.extend(
-                left_out
-                    .into_iter()
-                    .map(match_replace::script_left_out_note),
-            );
+            let waited = was_too_slow.then_some(HOLD_READ_WAIT);
+            let left_out = |name| match_replace::script_left_out_note(name, waited);
+            notes.extend(scripts.into_iter().map(left_out));
             if !response_must_not_include_body(status, &method_text) {
                 if match_replace::replaces_in_response_body(&response_rules) {
                     notes.push(BODY_RULES_DID_NOT_RUN_NOTE.to_string());
@@ -10804,6 +10813,7 @@ async fn refuse_mutated_request(
     peer_ip: std::net::IpAddr,
     request: &EditableRequest,
     as_written: bool,
+    mut notes: Vec<String>,
     request_http_version: Version,
     started_at: chrono::DateTime<Utc>,
     started: Instant,
@@ -10814,9 +10824,11 @@ async fn refuse_mutated_request(
     let headers = header_map_from_records(&request.headers);
     let version = Some(request_http_version);
     let context = "changed request";
-    // One that is wrong in itself is the operator's own, and listed each time.
+    // One that is wrong in itself is the operator's own, and listed each time,
+    // with the rules that made it.
     let refused = if status == StatusCode::BAD_REQUEST {
-        record_http_rejection(
+        notes.push(format!("Proxy rejected request: {message}"));
+        record_noted_http_rejection(
             state,
             session,
             identity,
@@ -10827,6 +10839,7 @@ async fn refuse_mutated_request(
             started,
             status,
             message,
+            notes,
             context,
         )
         .await
@@ -10852,7 +10865,11 @@ async fn check_post_mutation_guards(
         Err(error) => {
             // Fail-closed: if the mutated request cannot form a valid dial
             // URI, refuse before dialing rather than bypassing the guards.
-            return Some((StatusCode::BAD_REQUEST, error.to_string()));
+            let why = match url_of_its_server(forwarded_request, None) {
+                Ok(_) => "no address can have this path: a space in it is written as %20".into(),
+                Err(_) => error.to_string(),
+            };
+            return Some((StatusCode::BAD_REQUEST, why));
         }
     };
     if remote_client_is_refused(state, session, peer_ip, &dialed_uri).await {
@@ -20218,6 +20235,99 @@ mod tests {
             "{:?}",
             row.notes
         );
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A page that loads in pieces stayed empty for as long as a script waited.
+    #[tokio::test]
+    async fn a_script_waits_a_while_for_the_end_of_an_answer_and_a_plain_rule_to_it() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-slow-answer");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve_proxy(listener, state.clone()));
+        let rule = |name: &str, more: serde_json::Value| {
+            let mut rule = serde_json::json!({
+                "id": Uuid::new_v4(), "enabled": true, "description": name,
+                "scope": "response", "target": "body", "search": "tick", "replace": "tock",
+                "regex": false, "case_sensitive": false,
+            });
+            let more = more.as_object().unwrap().clone();
+            rule.as_object_mut().unwrap().extend(more);
+            serde_json::from_value::<MatchReplaceRule>(rule).unwrap()
+        };
+        let code = "function onResponse(response) { response.body = 'mine'; }";
+        let script = serde_json::json!({ "script": true, "search": "", "replace": code });
+        for (rules, goes_on, told) in [
+            (
+                vec![rule("Mine", script.clone())],
+                true,
+                &["Mine did not run on the response: it had not ended after"][..],
+            ),
+            (
+                vec![rule("Tock", serde_json::json!({}))],
+                false,
+                &["Replace rule applied to the response: Tock"],
+            ),
+        ] {
+            session.match_replace.replace_all(rules).await;
+            let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = site.local_addr().unwrap();
+            let (has_come, end) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let (socket, _) = site.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                while socket.read_line(&mut line).await.unwrap() > 2 {
+                    line.clear();
+                }
+                let head =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.unwrap();
+                // For the script it ends once the client has some of it.
+                let long_enough = async move {
+                    match goes_on {
+                        true => drop(end.await),
+                        false => tokio::time::sleep(HOLD_READ_WAIT * 3).await,
+                    }
+                };
+                let mut long_enough = std::pin::pin!(long_enough);
+                loop {
+                    socket.write_all(b"tick\n").await.unwrap();
+                    let pause = Duration::from_millis(20);
+                    if tokio::time::timeout(pause, &mut long_enough).await.is_ok() {
+                        break;
+                    }
+                }
+            });
+            let asked = async {
+                let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+                let ask = format!(
+                    "GET http://{target}/ HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n"
+                );
+                client.write_all(ask.as_bytes()).await.unwrap();
+                let mut got = Vec::new();
+                while !String::from_utf8_lossy(&got).contains("\nt") {
+                    assert!(client.read_buf(&mut got).await.unwrap() > 0);
+                }
+                drop(has_come);
+                client.read_to_end(&mut got).await.unwrap();
+                String::from_utf8(got).unwrap()
+            };
+            let asked = tokio::time::timeout(Duration::from_secs(30), asked);
+            let got = asked.await.expect("the answer did not come");
+            assert_eq!(got.contains("tick"), goes_on, "{got}");
+            wait_for_session_proxy_work_to_finish(session.id(), Duration::from_secs(30)).await;
+            let rows = session.store.snapshot(None).await;
+            let row = session.store.get(rows[0].id).await.unwrap();
+            assert!(row.response.unwrap().body_size > 5);
+            let notes = row.notes;
+            assert_eq!(notes.len(), told.len(), "{notes:?}");
+            assert!(notes[0].starts_with(told[0]), "{notes:?}");
+        }
         proxy.abort();
         let _ = std::fs::remove_dir_all(data_dir);
     }

@@ -1029,6 +1029,30 @@ async fn an_error_has_its_line_in_the_row_and_its_rule_alone_in_the_event_log() 
     bench.end();
 }
 
+// The client was told that an address could not be built, and nobody by what.
+#[tokio::test]
+async fn a_path_that_no_address_can_have_names_the_rules_that_changed_it() {
+    let (bench, site) = (Bench::start().await, Site::start(None).await);
+    let code = "function onRequest(request) { request.path = '/a b'; }";
+    let idle = script("Idle", "function onRequest() {}");
+    bench.rules(&[script("Space", code), idle]).await;
+    let asked = bench.browser.get(format!("http://{}/", site.addr));
+    let answer = soon(asked.send()).await.unwrap();
+    assert_eq!(answer.status(), 400);
+    let told = answer.text().await.unwrap();
+    assert!(told.contains("a space in it is written as %20"), "{told}");
+    assert!(site.came().is_empty());
+    let row = bench.row().await;
+    assert_eq!(
+        row.notes,
+        [
+            "Replace rule applied to the request: Space",
+            "Proxy rejected request: no address can have this path: a space in it is written as %20",
+        ]
+    );
+    bench.end();
+}
+
 // It would wait for the end of an answer that has none.
 #[tokio::test]
 async fn an_answer_without_an_end_goes_on_and_its_row_says_that_no_script_ran() {
