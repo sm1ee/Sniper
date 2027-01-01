@@ -79,7 +79,9 @@ async fn serve_call(request: Request<Incoming>, go_on: Arc<Notify>) -> Response<
         answer = answer.header("x-host", host);
     }
     if path == "/echo.Echo/Silent" {
-        go_on.notified().await;
+        let _ = request.into_body().collect().await;
+        go_on.notify_one();
+        return std::future::pending().await;
     }
     if let Some(large) = request.headers().get("x-large") {
         answer = answer.header("x-large", large);
@@ -293,6 +295,14 @@ async fn soon<T>(what: &str, future: impl std::future::Future<Output = T>) -> T 
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
         .unwrap_or_else(|_| panic!("{what} did not come"))
+}
+
+/// Leaves a call to `Silent` once the origin has all of it.
+async fn give_up<T>(answer: impl std::future::Future<Output = T>, has_it: &Notify) {
+    tokio::select! {
+        _ = answer => panic!("the origin says nothing"),
+        () = soon("the call", has_it.notified()) => {}
+    }
 }
 
 /// The next message of an answer.
@@ -1149,12 +1159,12 @@ async fn an_answer_dropped_in_intercept_has_no_status_of_the_server() {
 
 #[tokio::test]
 async fn a_call_given_up_before_its_answer_keeps_what_it_said() {
-    let origin = origin(true, Arc::default()).await;
+    let has_it = Arc::new(Notify::new());
+    let origin = origin(true, has_it.clone()).await;
     let (state, proxy) = start_proxy("grpc-given-up").await;
     let mut channel = channel(&state, proxy, origin).await;
     let answer = channel.send_request(unary(origin, "Silent"));
-    let gone = tokio::time::timeout(Duration::from_millis(500), answer).await;
-    assert!(gone.is_err(), "the origin says nothing");
+    give_up(answer, &has_it).await;
     let record = record_that(&state, "/echo.Echo/Silent", |_| true).await;
     assert_eq!(record.request.body_bytes(), message("hello"));
     assert!(record.notes.join(" ").contains("connection ended"));
@@ -1163,7 +1173,8 @@ async fn a_call_given_up_before_its_answer_keeps_what_it_said() {
 // A rule that changes a header leaves two requests with one body.
 #[tokio::test]
 async fn the_original_of_a_call_has_its_body_too() {
-    let origin = origin(true, Arc::default()).await;
+    let has_it = Arc::new(Notify::new());
+    let origin = origin(true, has_it.clone()).await;
     let (state, proxy) = start_proxy("grpc-original").await;
     let rule = serde_json::from_value(serde_json::json!({
         "id": uuid::Uuid::new_v4(), "enabled": true, "description": "Other te",
@@ -1194,8 +1205,7 @@ async fn the_original_of_a_call_has_its_body_too() {
     let value = HeaderValue::from_static("synthetic");
     parts.headers.insert("x-told", value);
     let gives_up = channel.send_request(Request::from_parts(parts, body));
-    let gone = tokio::time::timeout(Duration::from_millis(500), gives_up).await;
-    assert!(gone.is_err(), "the origin says nothing");
+    give_up(gives_up, &has_it).await;
 
     let both = [message("one"), message("two")].concat();
     let record = record_for(&state, "/echo.Echo/Chat").await;
