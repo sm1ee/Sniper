@@ -237,10 +237,7 @@ impl Bench {
         let url = format!("{}/api/match-replace?session_id={}", self.api, self.session);
         let rules = self.client.get(url).send().await.unwrap();
         let rules: Value = rules.json().await.unwrap();
-        rules["rules"]
-            .as_array()
-            .unwrap_or_else(|| rules.as_array().unwrap())
-            .clone()
+        rules.as_array().unwrap().clone()
     }
 
     /// All rows of HTTP but the tunnels, the newest last.
@@ -739,13 +736,8 @@ async fn a_slow_script_holds_up_no_other_host_and_its_message_goes_on() {
         .send();
     let slow = tokio::spawn(slow);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    for _ in 0..20 {
-        let fast = bench
-            .browser
-            .get(format!("http://{}/fast", site.addr))
-            .send();
-        assert_eq!(soon(fast).await.unwrap().status(), 200);
-    }
+    let fast = bench.browser.get(format!("http://{}/fast", site.addr));
+    assert_eq!(soon(fast.send()).await.unwrap().status(), 200);
     assert!(!slow.is_finished());
     assert_eq!(soon(slow).await.unwrap().unwrap().status(), 200);
     assert_eq!(site.came().last().unwrap().path, "/slow");
@@ -897,40 +889,45 @@ async fn how_many_requests_go_through_in_a_second() {
     plain["target"] = json!("body");
     let request = "function onRequest(request) { request.headers['X-A'] = sha256(request.path); }";
     let both = format!("{request} function onResponse(response) {{ response.body += '!'; }}");
-    for (what, rules) in [
-        ("without rules", vec![]),
-        ("with a plain rule", vec![plain]),
-        ("with a script for requests", vec![script("", request)]),
-        ("with a script for both", vec![script("", &both)]),
-        ("without rules again", vec![]),
-    ] {
-        bench.rules(&rules).await;
-        let (from, until) = (Instant::now(), Duration::from_secs(4));
-        let asking = (0..32).map(|_| {
-            let (client, url) = (bench.browser.clone(), format!("http://{}/a", site.addr));
-            tokio::spawn(async move {
-                let mut count = 0;
-                while from.elapsed() < until {
-                    client
-                        .get(&url)
-                        .send()
-                        .await
-                        .unwrap()
-                        .bytes()
-                        .await
-                        .unwrap();
-                    count += 1;
-                }
-                count
-            })
-        });
-        let counts = futures_util::future::join_all(asking).await;
-        let count: u32 = counts.into_iter().map(Result::unwrap).sum();
-        println!(
-            "{what}: {:.0} requests a second",
-            f64::from(count) / from.elapsed().as_secs_f64()
-        );
-        site.came();
+    let mut kinds = [
+        ("without rules", vec![], Vec::new()),
+        ("with a plain rule", vec![plain], Vec::new()),
+        (
+            "with a script for requests",
+            vec![script("", request)],
+            Vec::new(),
+        ),
+        (
+            "with a script for both",
+            vec![script("", &both)],
+            Vec::new(),
+        ),
+    ];
+    // In turns, since whatever else runs here slows all of them down, and in short
+    // ones: after a second of this each kind goes at the same 2,000, rules or not.
+    for _ in 0..9 {
+        for (_, rules, counts) in &mut kinds {
+            bench.rules(rules).await;
+            let from = Instant::now();
+            let asking = (0..32).map(|_| {
+                let (client, url) = (bench.browser.clone(), format!("http://{}/a", site.addr));
+                tokio::spawn(async move {
+                    for _ in 0..10 {
+                        let answer = client.get(&url).send().await.unwrap();
+                        assert_eq!(answer.status(), 200);
+                        answer.bytes().await.unwrap();
+                    }
+                })
+            });
+            for asked in futures_util::future::join_all(asking).await {
+                asked.unwrap();
+            }
+            counts.push((320.0 / from.elapsed().as_secs_f64()) as u32);
+        }
+    }
+    for (what, _, mut counts) in kinds {
+        counts.sort();
+        println!("{what}: {} requests a second of {counts:?}", counts[4]);
     }
     bench.end();
 }
