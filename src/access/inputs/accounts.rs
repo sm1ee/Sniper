@@ -162,16 +162,25 @@ pub(crate) fn secrets_to_hide(
 
 /// A password or a token in the variables of GraphQL, whose own names tell nothing.
 fn of_graphql(asks: &EditableRequest) -> Vec<Secret> {
+    // Some send the variables of a JSON body as a text.
+    #[derive(Deserialize)]
+    struct WithText {
+        query: Value,
+        variables: String,
+    }
+    let in_one =
+        |query: Value, variables: &str| format!(r#"{{"query":{query},"variables":{variables}}}"#);
     let query = asks.path.split_once('?').map(|(_, query)| query);
     let form = asks.has_form_body().then_some(&*asks.body);
     let in_pairs = query.into_iter().chain(form).map(|text| {
         let pairs: HashMap<_, _> = url::form_urlencoded::parse(text.as_bytes()).collect();
         let of = |name: &str| pairs.get(name).map_or("", |it| &**it);
-        let (query, variables) = (Value::from(of("query")), of("variables"));
-        format!(r#"{{"query":{query},"variables":{variables}}}"#)
+        in_one(of("query").into(), of("variables"))
     });
+    let with_text = from_str::<WithText>(&asks.body).ok();
+    let with_text = with_text.map(|it| in_one(it.query, &it.variables));
     let mut secrets = Vec::new();
-    for text in in_pairs.chain([asks.body.clone()]) {
+    for text in in_pairs.chain(with_text).chain([asks.body.clone()]) {
         for (name, at) in variables(&text) {
             let value = &text[at];
             let is_a_word = matches!(value, "" | "true" | "false" | "null");

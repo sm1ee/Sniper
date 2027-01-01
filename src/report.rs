@@ -1414,8 +1414,15 @@ Check the owner.
             .extend_pairs(pairs)
             .finish();
         let by_form = "application/x-www-form-urlencoded";
+        let as_a_text =
+            serde_json::json!({ "query": query, "variables": json["variables"].to_string() });
         for (path, kind, body) in [
             ("/graphql".to_string(), "application/json", json.to_string()),
+            (
+                "/graphql".to_string(),
+                "application/json",
+                as_a_text.to_string(),
+            ),
             ("/graphql".to_string(), by_form, form.clone()),
             (
                 format!("/graphql?{form}"),
