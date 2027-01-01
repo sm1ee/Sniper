@@ -2764,11 +2764,11 @@ function bindEvents() {
   });
   onClickWithProgress(els.saveMatchReplaceRuleButton, () => {
     syncMatchReplaceEditor();
-    const { id } = getSelectedMatchReplaceRule();
+    const { id } = getSelectedMatchReplaceRule(), sent = rulesWithTheOneShown();
     showRuleError();
-    return saveMatchReplaceRules(rulesWithTheOneShown())
+    return saveMatchReplaceRules(sent)
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
-      .catch((error) => { console.error(error); showRuleError(error?.message || "Could not save the rule.", id); });
+      .catch((error) => { console.error(error); showRuleError(error?.message || "Could not save the rule.", id, sent.rules); });
   }, updateMatchReplaceSaveState);
   onClickWithProgress(els.testMatchReplaceRuleButton, () => testMatchReplaceRule(), updateMatchReplaceSaveState);
   els.matchReplacePlaces.addEventListener("change", ({ target }) => {
@@ -22632,13 +22632,14 @@ function putRuleError(place, { line, text }, goThere) {
 }
 
 // Why the server took no save or test of the rule on screen, until the next edit.
-// Without words there is nothing to say.
-function showRuleError(message = "", id = state.selectedMatchReplaceRuleId) {
-  const place = els.matchReplaceError, at = state.matchReplaceRules.findIndex((rule) => rule.id === id);
+// Without words there is nothing to say. `sent` is the list that the server had,
+// since a rule without a name is its place there.
+function showRuleError(message = "", id = state.selectedMatchReplaceRuleId, sent = state.matchReplaceRules) {
+  const place = els.matchReplaceError, at = sent.findIndex((rule) => rule.id === id);
   if (message && id !== state.selectedMatchReplaceRuleId) return showToast(ruleErrorText({ message }), "error");
   place.hidden = !message;
   place.dataset.rule = id;
-  const said = SniperScriptRule.refusal(message, state.matchReplaceRules[at] || {}, at + 1);
+  const said = SniperScriptRule.refusal(message, sent[at] || {}, at + 1);
   putRuleError(place, said, () => goToRuleLine(said.line));
 }
 
@@ -22668,7 +22669,7 @@ async function testMatchReplaceRule() {
     const tested = await response.json();
     if (isCurrent()) openRuleTest(tested);
   } catch (error) {
-    if (isCurrent()) showRuleError(error.message);
+    if (isCurrent()) showRuleError(error.message, rule.id, [rule]);
   }
 }
 

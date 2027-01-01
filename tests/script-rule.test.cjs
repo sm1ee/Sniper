@@ -156,3 +156,17 @@ test("a test tells in words what no message shows", () => {
   assert.equal(dropped.says, "Dropped by the rule: nothing is sent");
   assert.equal(dropped.response[0], "No response: the rule dropped the request.");
 });
+
+// The server counts a rule without a name by its place in the list that it was sent.
+test("a refused test of a rule is told as that of the rule on screen, wherever it stands", async () => {
+  const sent = [], place = { dataset: {} }, rules = ["a", "b", "c"].map((id) => plainRule({ id, search: "(" }));
+  const f = loadFunctions(["testMatchReplaceRule", "showRuleError", "getSelectedMatchReplaceRule", "matchReplaceRulesPayload", "jsonArray", "canonicalMatchReplaceRule", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity"], {
+    TextEncoder, HTTP_COLOR_TAG_OPTIONS: new Set(), els: { matchReplaceError: place }, syncMatchReplaceEditor: () => {},
+    state: { matchReplaceRules: rules, selectedMatchReplaceRuleId: "c", selectedId: "row", matchReplaceDraftVersion: 1, activeTool: "proxy" },
+    currentSessionId: () => "s", fetch: async (_, { body }) => sent.push(JSON.parse(body)), putRuleError: (at, said) => { at.said = said.text; },
+    requireOkResponse: async () => { throw new Error("Replace rule 1 has invalid regex: regex parse error:\n    (\n    ^\nerror: unclosed group"); },
+  });
+  await f.testMatchReplaceRule();
+  assert.deepEqual([sent.length, sent[0].rule.id, sent[0].request, sent[0].or_newest], [1, "c", "row", true]);
+  assert.deepEqual([place.said, place.hidden], ["Invalid regex: unclosed group", false]);
+});

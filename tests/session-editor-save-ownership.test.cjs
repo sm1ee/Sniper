@@ -213,7 +213,7 @@ test('rules: a refused save says why at the editor and keeps the draft', async (
   const f = fixture('rules'); bindSaveButton(f, 'rules'); f.edit(true);
   f.context.saveMatchReplaceRules = async () => { throw new Error('Replace rule 1: line 2: no'); };
   await f.clickSave();
-  assert.deepEqual(f.refused, [['Replace rule 1: line 2: no', f.rule.id]]);
+  assert.deepEqual(f.refused, [['Replace rule 1: line 2: no', f.rule.id, undefined]]);
   assert.equal(f.toasts.length, 0); assert.equal(f.dirty(), true);
 });
 for (const changed of [false, true]) test(`rules: Delete ${changed ? 'keeps a later edit, not saved yet' : 'retains its normal success feedback'}`, async () => {
