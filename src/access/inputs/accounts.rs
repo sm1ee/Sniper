@@ -304,11 +304,8 @@ impl Sought {
                 .flatten()
         };
         // Nobody writes these letters in another way. A list can have thousands of values,
-        // and a pattern for each takes time and memory.
-        let plain = |it: &str| {
-            let parts = it.split(|it| !is_plain(it));
-            text.contains(parts.max_by_key(|it| it.len()).unwrap_or_default())
-        };
+        // and a pattern for each takes time and memory, as it does for each part of a form.
+        let plain = |it: &str| it.split(|it| !is_plain(it)).all(|it| text.contains(it));
         if !all().any(|it| plain(it)) {
             return Vec::new();
         }
@@ -409,12 +406,19 @@ pub(super) fn text_without(text: &str, secrets: &[Secret]) -> String {
 fn cut_out(text: &str, secrets: &[Sought]) -> String {
     let mut text = text.to_string();
     for secret in secrets {
-        for at in secret.places(&text).into_iter().rev() {
+        let (mut shown, mut from) = (String::new(), 0);
+        for at in secret.places(&text) {
             let is_in_a_word = ends_in_a_word(&text[..at.start])
                 || text[at.end..].starts_with(char::is_alphanumeric);
             if !is_in_a_word {
-                text.replace_range(at, HIDDEN);
+                shown += &text[from..at.start];
+                shown += HIDDEN;
+                from = at.end;
             }
+        }
+        if from > 0 {
+            shown += &text[from..];
+            text = shown;
         }
     }
     text

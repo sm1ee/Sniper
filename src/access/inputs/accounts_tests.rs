@@ -1394,3 +1394,16 @@ fn a_value_is_hidden_where_it_is_written_twice() {
         );
     }
 }
+
+// A test account has `admin`, and a list of users has it in each row. A form can have
+// thousands of fields, and a password has a letter of each.
+#[test]
+fn a_value_that_a_large_answer_has_all_over_takes_no_minutes() {
+    let begun = std::time::Instant::now();
+    let shown = text_without(&"7 ".repeat(1 << 20), &[to_hide("7".into())]);
+    assert_eq!(shown.len(), (HIDDEN.len() + 1) << 20);
+    let fields = "b=b1&".repeat(200_000);
+    let shown = without(&format!("/?{fields}c=a!b"), &[to_hide("a!b".into())]);
+    assert_eq!(shown, format!("/?{fields}c={HIDDEN}"));
+    assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+}
