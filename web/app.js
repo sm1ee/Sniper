@@ -13599,6 +13599,13 @@ function leaveCheck(go) {
   leftCheck = left;
   els.leftCheckBack.textContent = `Back to ${dialog.modal.querySelector("h2").textContent}`;
   els.leftCheck.classList.remove("hidden");
+  // The second half of a double click falls on what came in view there, and is for none of it.
+  const over = new AbortController(), until = { capture: true, signal: over.signal };
+  for (const kind of ["mousedown", "click", "dblclick"]) window.addEventListener(kind, (event) => {
+    if (!(event.detail > 1)) return over.abort();
+    event.preventDefault();
+    event.stopPropagation();
+  }, until);
 }
 
 function backToCheck() {

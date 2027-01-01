@@ -189,7 +189,7 @@ test("the menu has it for the row it is opened on", () => {
 
 // The windows of the app, with the real dialogs in them and a page as small as they need.
 function windows(answer = () => found) {
-  const it = { asked: [], opened: [], page: [], session: "s1", signals: [], list: new Node("section") };
+  const it = { asked: [], opened: [], page: [], session: "s1", signals: [], list: new Node("section"), screen: new EventTarget() };
   const document = { createElement: (tag) => new Node(tag), body: { appendChild: (node) => it.page.push(node) } };
   Object.defineProperty(document, "activeElement", { get: () => Node.focused || document.body });
   Node.prototype.querySelector = function (selector) { return [...this.all("div"), ...this.all("h2")].find((node) => selector === `.${node.className}` || selector === node.tag) || null; };
@@ -198,7 +198,7 @@ function windows(answer = () => found) {
   const state = { activeProxyTab: "http-history" }, els = { leftCheck: new Node("span"), leftCheckBack: new Node("button") };
   els.leftCheck.classList.add("hidden");
   const c = loadFunctions(["openOneUseDialog", "replayDialogHost", "leaveCheck", "backToCheck", "dropLeftCheck"], {
-    document, state, els, MOTION: { duration: 0 }, setTimeout: (run) => run(), activeConfirmDialog: null, compareLoadGeneration: 0, leftCheck: null,
+    document, window: it.screen, AbortController, state, els, MOTION: { duration: 0 }, setTimeout: (run) => run(), activeConfirmDialog: null, compareLoadGeneration: 0, leftCheck: null,
     restoreModalFocus: (to) => { Node.focused = to === document.body ? null : to; }, currentSessionId: () => it.session, generateUuid: () => "run",
     askForFinding: (...what) => { it.found = what; },
     openFinding: (id) => { state.activeProxyTab = "findings"; it.opened.push(id); },
@@ -265,6 +265,20 @@ test("the second half of a double click on the way back does not close the resul
   assert.deepEqual(it.page, [dialog.page]);
   dialog.page.listeners.click({ target: dialog.page, detail: 1 });
   assert.deepEqual(it.page, []);
+});
+
+test("the second half of a double click on a row stops there, and what comes after does not", async () => {
+  const it = windows(), dialog = await it.window();
+  await dialog.run();
+  dialog.button(way).listeners.click();
+  const reaches = (kind, detail) => {
+    const event = new CustomEvent(kind, { detail, cancelable: true });
+    it.screen.dispatchEvent(event);
+    return !event.cancelBubble && !event.defaultPrevented;
+  };
+  assert.deepEqual(["mousedown", "click", "dblclick"].map((kind) => reaches(kind, 2)), [false, false, false]);
+  // The next double click is one of that screen.
+  assert.deepEqual([reaches("mousedown", 1), reaches("click", 1), reaches("mousedown", 2), reaches("dblclick", 2)], [true, true, true, true]);
 });
 
 test("of two results the last one is kept, until another check starts or the session changes", async () => {
