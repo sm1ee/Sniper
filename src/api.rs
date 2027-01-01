@@ -477,6 +477,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/agent.js", script!("agent.js"))
         .route("/agent-code.js", script!("agent-code.js"))
         .route("/replay-changes.js", script!("replay-changes.js"))
+        .route("/script-rule.js", script!("script-rule.js"))
         .route("/sources.js", script!("sources.js"))
         .route("/sign-ins.js", script!("sign-ins.js"))
         .route("/access.js", script!("access.js"))

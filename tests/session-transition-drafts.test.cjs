@@ -601,6 +601,7 @@ function useLateMetadataEditor(f, editor) {
       save: () => f.context.saveTargetScope({ skipReload: true }),
       response: () => ({ scope_patterns: [f.state.targetScopeDraft], excluded_scope_patterns: [] }) };
   }
+  f.context.SniperScriptRule = require('../web/script-rule.js');
   for (const name of ['saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'putRuleEditsOnTop', 'matchReplaceRuleUnsaved',  'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
   f.context.URLSearchParams = URLSearchParams; f.context.TextEncoder = TextEncoder;
   f.context.HTTP_COLOR_TAG_OPTIONS = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']);

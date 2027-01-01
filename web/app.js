@@ -9876,10 +9876,12 @@ async function clearEventLog() {
   }
 }
 
-// A rule for one address is written as off, for a version that would run it on
-// every one. `conditional_enabled` says whether it is on; here `enabled` does.
+// A rule for one address, a script, or a rule for some places alone is written as
+// off, for a version that would run it on everything. `placed_enabled`, or else
+// `conditional_enabled`, says whether it is on; here `enabled` does.
 function readMatchReplaceRules(rules) {
-  return jsonArray(rules).map(({ conditional_enabled: on, ...rule }) => {
+  return jsonArray(rules).map(({ conditional_enabled: addressed, placed_enabled: placed, ...rule }) => {
+    const on = placed ?? addressed;
     if (on != null) setMatchReplaceRuleActivity(rule, on);
     return rule;
   });
@@ -9937,7 +9939,7 @@ function putRuleEditsOnTop(edited, before, rules) {
     const edit = edits.find((item) => item.id === rule.id) || {};
     const saved = before.find((item) => item.id === rule.id) || {};
     return { ...rule, ...Object.fromEntries(Object.entries(edit)
-      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
+      .filter(([field, value]) => !SniperScriptRule.isSameValue(value, saved[field]))) };
   });
   state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
   state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
@@ -24272,6 +24274,8 @@ function canonicalMatchReplaceRule(rule) {
     canonical[part] = canonical[part]?.trim();
     if (!canonical[part]) delete canonical[part];
   }
+  if (!canonical.script) delete canonical.script;
+  if (SniperScriptRule.isUsedEverywhere(canonical)) delete canonical.used_in;
   return canonical;
 }
 
@@ -24416,8 +24420,9 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
   if (!saved) return true;
   const current = canonicalMatchReplaceRule(rule), previous = canonicalMatchReplaceRule(saved);
   return ["enabled", "scope", "target", "search", "replace", "regex", "case_sensitive",
-    "annotation_only_enabled", "annotation_note", "annotation_color", "host_pattern", "path_pattern"]
-    .some((field) => (previous[field] ?? null) !== (current[field] ?? null));
+    "annotation_only_enabled", "annotation_note", "annotation_color", "host_pattern", "path_pattern",
+    "script", "used_in", "description"]
+    .some((field) => !SniperScriptRule.isSameValue(previous[field], current[field]));
 }
 
 // Save is about the rule on screen: half of another one would run at once. With
@@ -25020,7 +25025,8 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const payloads = fuzzerPayloadsOf(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
-  const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response"
+  const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && (rule.script || rule.scope !== "response")
+    && SniperScriptRule.isUsedIn(rule, "fuzzer")
     && (!rule.host_pattern || hostMatchesScopePattern(normalizeHostForMatching(template.host), rule.host_pattern))
     && (rule.path_pattern?.includes("?") ? template.path : template.path.split("?")[0]).includes(rule.path_pattern || ""));
   const options = {

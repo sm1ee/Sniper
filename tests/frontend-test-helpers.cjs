@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, agentController: null, _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  const context = vm.createContext({ console, agentController: null, SniperScriptRule: require("../web/script-rule.js"), _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (["readApiErrorMessage", "viewSessionById", "deleteSessionById", "recordMainListenerInto", "loadOlderWebsocketFrames", "readReplaySendError"].some(name => names.includes(name))) {
     names = [...new Set([...names, "withoutIds"])];
   }
