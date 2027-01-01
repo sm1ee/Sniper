@@ -37,7 +37,7 @@ use super::{
 use crate::{
     agent::{
         acts::{is_as_allowed, Allowed},
-        hidden::tells,
+        hidden::{tells, Use},
     },
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
@@ -826,64 +826,116 @@ fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
     }
 }
 
-/// Where a text has the values of the variables of GraphQL, each with its name and with
-/// that of what a query in the same text gives it to: in JSON, where the variables can be a
-/// text themselves, in an address and in a form.
-pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
-    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#""(query|variables)"\s*:\s*|\b(query|variables)="#).expect("valid")
-    });
-    let (mut names, mut values) = (HashMap::new(), Vec::new());
-    // A text can have thousands of them that end nowhere.
-    let (mut end, mut left) = (0, 16 * graphql::LONGEST_TEXT);
-    let mut left_of_pairs = 4 * graphql::LONGEST_TEXT;
-    for field in FIELD.captures_iter(text) {
-        let from = field.get(0).expect("whole").end();
-        let to = text.ceil_char_boundary(from + graphql::LONGEST_TEXT);
-        let (rest, is_a_pair) = (&text[from..to], field.get(2).is_some());
-        let is_query = field[0].contains("query");
-        let (meant, places) = if is_a_pair {
-            // An address in JSON ends with a quote, and variables that nobody encoded have some.
-            let ends =
-                |it: char| it.is_whitespace() || "&#<>".contains(it) || is_query && it == '"';
-            let value = &rest[..rest.find(ends).unwrap_or(rest.len())];
-            if value.len() > left_of_pairs {
-                continue;
+/// What a text has of GraphQL, also of several requests.
+#[derive(Default)]
+struct OfGraphql {
+    queries: Vec<String>,
+    /// What says which operation runs where no query does: its name and its hash.
+    runs: Vec<String>,
+    /// The variables of each, with where every byte of that stands.
+    variables: Vec<(String, Vec<usize>)>,
+}
+
+impl OfGraphql {
+    /// In JSON, where the variables can be a text themselves, in an address and in a form.
+    fn of(text: &str) -> Self {
+        const QUERY: usize = 0;
+        const VARIABLES: usize = 1;
+        static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+            // A server reads `"quer\u0079"` and `quer%79=` as the same name.
+            let written = |name: &str, begins: &str, escape: &str| {
+                let letters = name.bytes().enumerate().map(|(at, it)| {
+                    let begins = if at == 0 { begins } else { "" };
+                    format!("(?:{begins}{}|{escape}(?i:{it:02x}))", char::from(it))
+                });
+                format!("({})", letters.collect::<String>())
+            };
+            let names = ["query", "variables", "operationName", "extensions"];
+            let json = names.map(|it| written(it, "", r"\\u00")).join("|");
+            let pairs = names.map(|it| written(it, r"(?-u:\b)", "%")).join("|");
+            Regex::new(&format!(r#""(?:{json})"\s*:\s*|(?:{pairs})="#)).expect("valid")
+        });
+        let mut found = Self::default();
+        // A text can have thousands of them that end nowhere.
+        let (mut end, mut left) = (0, 16 * graphql::LONGEST_TEXT);
+        let mut left_of_pairs = 4 * graphql::LONGEST_TEXT;
+        for field in FIELD.captures_iter(text) {
+            let from = field.get(0).expect("whole").end();
+            let to = text.ceil_char_boundary(from + graphql::LONGEST_TEXT);
+            let rest = &text[from..to];
+            let name = (1..field.len()).find(|it| field.get(*it).is_some());
+            let name = name.expect("one of them") - 1;
+            let (name, is_a_pair) = (name % 4, name > 3);
+            // The others are JSON.
+            let is_a_text = name % 2 == 0;
+            let (meant, places) = if is_a_pair {
+                // An address in JSON ends with a quote, and variables that nobody encoded have some.
+                let ends =
+                    |it: char| it.is_whitespace() || "&#<>".contains(it) || is_a_text && it == '"';
+                let value = &rest[..rest.find(ends).unwrap_or(rest.len())];
+                if value.len() > left_of_pairs {
+                    continue;
+                }
+                left_of_pairs -= value.len();
+                meant(value, from, false)
+            } else {
+                let begins = if is_a_text { "\"" } else { "\"{" };
+                if from < end || !rest.starts_with(|it| begins.contains(it)) {
+                    continue;
+                }
+                if left == 0 {
+                    break;
+                }
+                let mut read = Deserializer::from_str(rest).into_iter::<Value>();
+                if !matches!(read.next(), Some(Ok(_))) {
+                    left = left.saturating_sub(rest.len());
+                    continue;
+                }
+                end = from + read.byte_offset();
+                match rest.starts_with('"') {
+                    true => meant(&text[from + 1..end - 1], from + 1, true),
+                    false => (text[from..end].to_string(), (from..=end).collect()),
+                }
+            };
+            match name {
+                QUERY => found.queries.push(meant),
+                VARIABLES if meant.trim_start().starts_with('{') => {
+                    found.variables.push((meant, places));
+                }
+                VARIABLES => {}
+                _ => found.runs.push(meant),
             }
-            left_of_pairs -= value.len();
-            meant(value, from, false)
-        } else {
-            let begins = if is_query { "\"" } else { "\"{" };
-            if from < end || !rest.starts_with(|it| begins.contains(it)) {
-                continue;
-            }
-            if left == 0 {
-                break;
-            }
-            let mut read = Deserializer::from_str(rest).into_iter::<Value>();
-            if !matches!(read.next(), Some(Ok(_))) {
-                left = left.saturating_sub(rest.len());
-                continue;
-            }
-            end = from + read.byte_offset();
-            match rest.starts_with('"') {
-                true => meant(&text[from + 1..end - 1], from + 1, true),
-                false => (text[from..end].to_string(), (from..=end).collect()),
-            }
-        };
-        match is_query {
-            true => gives(&meant, &mut names),
-            false if meant.trim_start().starts_with('{') => values.push((meant, places)),
-            false => {}
+        }
+        // A query can be all of the body, with the variables in the address.
+        if !found.variables.is_empty() {
+            let behind = ["\n", "\n\n", "\r\n\r\n"].iter();
+            let behind = behind.filter_map(|it| Some(text.split_once(it)?.1));
+            let before = text.rsplit_once('\n').map(|it| it.0);
+            let mut bodies = before.into_iter().chain(behind);
+            let body = bodies.find(|it| !graphql::given(it).is_empty());
+            found.queries.extend(body.map(str::to_string));
+        }
+        found
+    }
+
+    /// The names and the values of some of its variables.
+    fn members(text: &str) -> Vec<((String, usize), &str)> {
+        let mut read = Deserializer::from_str(text).into_iter::<Value>();
+        match read.next() {
+            Some(Ok(Value::Object(_))) => members(text[..read.byte_offset()].trim_start()),
+            _ => Vec::new(),
         }
     }
-    let mut all = Vec::new();
-    for (text, places) in &values {
-        let mut read = Deserializer::from_str(text).into_iter::<Value>();
-        let Some(Ok(Value::Object(_))) = read.next() else {
-            continue;
-        };
-        for ((variable, _), value) in members(text[..read.byte_offset()].trim_start()) {
+}
+
+/// Where a text has the values of the variables of GraphQL, each with its name and with
+/// that of what a query in the same text gives it to.
+pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
+    let found = OfGraphql::of(text);
+    let (mut names, mut all) = (HashMap::new(), Vec::new());
+    found.queries.iter().for_each(|it| gives(it, &mut names));
+    for (text, places) in &found.variables {
+        for ((variable, _), value) in OfGraphql::members(text) {
             let given = names.get(&variable).into_iter().flatten();
             for name in given.chain([&variable]) {
                 let mut found = Vec::new();
@@ -896,6 +948,57 @@ pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
         }
     }
     all
+}
+
+/// Where a text has the values of the variables of GraphQL, each with what it is used for.
+pub(crate) fn uses(text: &str) -> Vec<(Range<usize>, Use)> {
+    let found = OfGraphql::of(text);
+    let queries = found.queries.iter();
+    let queries = queries.map(|it| (it, graphql::given(it), graphql::operations(it)));
+    let queries: Vec<_> = queries.collect();
+    let all = found.variables.iter();
+    let all = all.map(|(text, places)| (text, places, OfGraphql::members(text)));
+    let all: Vec<_> = all.collect();
+    let use_of = |variable: &str| {
+        let given = queries.iter().map(|(query, given, operations)| {
+            // Nobody can read this one, so each letter of it counts.
+            if *operations == 0 {
+                return vec![query.to_string()];
+            }
+            let its = given.iter().filter(|(its, _)| *its == variable);
+            let mut its: Vec<_> = its.map(|(_, to)| to.to_string()).collect();
+            its.sort_unstable();
+            its.dedup();
+            its
+        });
+        let mut its: Vec<_> = given.collect();
+        let has_it = all
+            .iter()
+            .map(|(.., members)| members.iter().any(|it| it.0 .0 == variable));
+        let has_it: Vec<_> = has_it.collect();
+        let given = its.iter().filter(|it| !it.is_empty());
+        let (count, holds) = (
+            given.clone().count(),
+            has_it.iter().filter(|it| **it).count(),
+        );
+        if given.collect::<HashSet<_>>().len() > 1 || holds > count.max(1) {
+            return None;
+        }
+        if count == 0 || queries.iter().any(|(.., operations)| *operations > 1) {
+            its.push(found.runs.clone());
+        }
+        its.push(has_it.iter().map(bool::to_string).collect());
+        Some(its)
+    };
+    let (mut known, mut uses) = (HashMap::new(), Vec::new());
+    for (text, places, members) in &all {
+        for ((variable, _), value) in members {
+            let its = known.entry(variable).or_insert_with(|| use_of(variable));
+            let start = value.as_ptr() as usize - text.as_ptr() as usize;
+            uses.push((places[start]..places[start + value.len()], its.clone()));
+        }
+    }
+    uses
 }
 
 /// What a text means that is written for JSON or for an address, and where each byte of that

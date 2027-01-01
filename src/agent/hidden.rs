@@ -11,7 +11,7 @@ use std::{
 use regex::{Match, Regex};
 
 use crate::{
-    access::inputs::{is_of_an_account, variables},
+    access::inputs::{is_of_an_account, uses, variables},
     model::percent_encode,
     scanner::{percent_decode, spells_letters_of_another_script},
     service_map_auth::{is_scheme, mask},
@@ -988,6 +988,20 @@ pub fn named_beside(text: &str, beside: &str) -> Vec<Range<usize>> {
         found.dedup();
     }
     found
+}
+
+/// What a request uses a variable of GraphQL for: what each of its queries gives it to, in
+/// their order, and which of its `variables` have it. Where this is the same, the value goes
+/// to the same. None where nobody can tell which of the queries a value is for.
+pub type Use = Option<Vec<Vec<String>>>;
+
+/// Where such a part has the values of these variables, each with what it is used for.
+pub fn uses_beside(text: &str, beside: &str) -> Vec<(Range<usize>, Use)> {
+    let (whole, from) = (format!("{beside}\n{text}"), beside.len() + 1);
+    let all = uses(&whole).into_iter();
+    let here = all.filter(|(at, _)| at.start >= from);
+    here.map(|(at, its)| (at.start - from..at.end - from, its))
+        .collect()
 }
 
 /// Where a file has the value of a header that signs in. The head of a request

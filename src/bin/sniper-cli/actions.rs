@@ -1582,7 +1582,7 @@ impl Tools {
                 self.mask_all(&mut value, &mut Vec::new());
                 value.to_string()
             };
-            return secrets.put_back(&content.to_string(), &[now.to_string()], &mask);
+            return secrets.put_back(&content.to_string(), &[now.to_string()], [""; 2], &mask);
         }
         let message = now.get("request").unwrap_or(&now["response"]);
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
@@ -1591,7 +1591,9 @@ impl Tools {
             held += &format!("{}: {}\n", text(&header["name"]), text(&header["value"]));
         }
         held += &format!("\n{}", text(&message["body"]));
-        secrets.put_back(&content, &[held], &|text| self.raw_text(text, false))
+        secrets.put_back(&content, &[held], [""; 2], &|text| {
+            self.raw_text(text, false)
+        })
     }
 
     /// Hides what signs in where the shape of an answer shows it. The rest is

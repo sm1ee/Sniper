@@ -334,6 +334,13 @@ pub(crate) fn given(text: &str) -> Vec<(&str, &str)> {
     parts.into_iter().flat_map(|it| it.gives).collect()
 }
 
+/// How many operations a text has, and none where it is no GraphQL. Of several, a name beside
+/// the text says which one runs.
+pub(crate) fn operations(text: &str) -> usize {
+    let parts = parts(text).unwrap_or_default();
+    parts.iter().filter(|it| it.kind.is_some()).count()
+}
+
 /// The variables that a text has a value for itself, each with that as it is written: `p`
 /// and `"…"` for `mutation($p: String = "…")`.
 pub(crate) fn defaults(text: &str) -> Vec<(&str, &str)> {
@@ -405,17 +412,24 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
         }
     }
     let (mut depth, mut before, mut spreads, mut to) = (1usize, "{", false, "");
+    let mut outer = Vec::new();
     while depth > 0 {
         let token = tokens.next()?;
-        // In a list, `to` is the name of all of it.
+        // In a list, `to` is the name of all of it, also behind an object in it.
         match token.strip_prefix('$') {
             Some(variable) => found.gives.push((variable, to)),
             None if token == ":" => to = before,
             None => {}
         }
         match token {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
+            "(" | "[" | "{" => {
+                outer.push(to);
+                depth += 1;
+            }
+            ")" | "]" | "}" => {
+                to = outer.pop().unwrap_or_default();
+                depth -= 1;
+            }
             // The name before it was the one that the answer has it under.
             ":" if depth == 1 => {
                 found.fields.pop();

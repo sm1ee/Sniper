@@ -3662,6 +3662,16 @@ async fn a_variable_is_hidden_by_the_query_in_the_address() {
             assert!(!told.contains("Vb7kQ2"), "{asked}: {told}");
         }
     }
+    // It goes back there too.
+    let (tools, _messages) = fixture.agent();
+    let told = tools.call("request_read", json!({ "request": 2 })).await;
+    let told = told.unwrap();
+    let body = told.lines().find(|line| line.starts_with('{')).unwrap();
+    for (was, now, is_its_own) in [("bob", "eve", true), ("\"p\"", "\"n2\"", false)] {
+        let open = json!({ "from": 2, "body": body.replace(was, now) });
+        let opened = tools.call("replay_open", open).await;
+        assert_eq!(opened.is_ok(), is_its_own, "{now}: {opened:?}");
+    }
 }
 
 /// Sniper keeps the beginning of a very long body, and a value can lie across

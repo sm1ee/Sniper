@@ -10,13 +10,17 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Range,
     sync::{Arc, LazyLock, Mutex},
 };
 
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, from_its_key, in_headers, named_beside, tells, Text, CUT, SHORTEST},
+        hidden::{
+            encoded, from_its_key, in_headers, named_beside, tells, uses_beside, Text, Use, CUT,
+            SHORTEST,
+        },
         pictures, File,
     },
     browser::drive,
@@ -485,13 +489,9 @@ impl Secrets {
     }
 
     /// A text without these values, the ones that have a number and the ones
-    /// that their names tell. `session` is Sniper's own id of the session.
-    fn hide(&mut self, text: &str, values: HashSet<String>, session: &str) -> Result<String> {
-        self.hide_beside(text, "", values, session)
-    }
-
-    /// The same for a part of a request, with what stands `beside` it there.
-    fn hide_beside(
+    /// that their names tell. `beside` is the rest of a request that it is a part
+    /// of, and `session` is Sniper's own id of the session.
+    fn hide(
         &mut self,
         text: &str,
         beside: &str,
@@ -540,34 +540,50 @@ impl Secrets {
     /// stand in one of `held` in the same field: a value goes back to where it
     /// was, and to no other place. A short one goes to where some value is hidden
     /// in that field, for a refusal would tell that another one stands there.
-    /// `mask` hides what the shape of an answer shows, as the answer that shows
-    /// this text will.
+    /// A variable of GraphQL goes back where the query uses it for the same alone.
+    /// `beside` is the rest of the request, as it was and as it will be. `mask`
+    /// hides what the shape of an answer shows, as the answer that shows this text
+    /// will.
     fn put_back(
         &self,
         text: &str,
         held: &[String],
+        [was_beside, beside]: [&str; 2],
         mask: &dyn Fn(&str) -> String,
     ) -> Result<String> {
+        if !text.contains(HIDDEN) {
+            return Ok(text.to_string());
+        }
         let (mut whole, mut rest) = (String::new(), text);
         let mut put = Vec::new();
-        let as_shown = |text: &str| self.clone().hide(&mask(text), HashSet::new(), "");
-        let mut held_shown = None;
+        let as_shown = |text: &str, beside: &str| {
+            let mut secrets = self.clone();
+            secrets.hide(&mask(text), beside, HashSet::new(), "")
+        };
+        let with_uses = |text: String| (uses(&text, was_beside), text);
+        let (now, mut held_shown) = (uses(text, beside), None);
+        let held: Vec<_> = held.iter().cloned().map(with_uses).collect();
         while let Some(at) = rest.find(HIDDEN) {
             let end = rest[at..].find(']').map(|end| at + end + 1);
             let shown = &rest[at..end.unwrap_or(rest.len())];
             let value = self.behind(shown).with_context(|| not_its_field(shown))?;
             whole += &rest[..at];
             let field = field_before(&whole);
+            let its = use_at(&now, text.len() - rest.len() + at);
+            if its == Some(&None) {
+                bail!(not_its_field(shown));
+            }
             // JSON can have it with escapes.
             let escaped = json!(value).to_string();
             let escaped = escaped[1..escaped.len() - 1].to_string();
-            let is_there = |text: &str, value: &str| {
+            let is_there = |(uses, text): &(Vec<_>, String), value: &str| {
                 let mut places = text.match_indices(value);
-                places.any(|(at, _)| field_before(&text[..at]) == field)
+                places.any(|(at, _)| field_before(&text[..at]) == field && use_at(uses, at) == its)
             };
             let value = if value.len() < SHORTEST {
                 if held_shown.is_none() {
-                    let shown: Result<Vec<_>> = held.iter().map(|text| as_shown(text)).collect();
+                    let shown = held.iter().map(|(_, text)| as_shown(text, was_beside));
+                    let shown: Result<Vec<_>> = shown.map(|it| it.map(with_uses)).collect();
                     held_shown = Some(shown?);
                 }
                 let mut held = held_shown.iter().flatten();
@@ -585,12 +601,9 @@ impl Secrets {
             rest = &rest[at + shown.len()..];
         }
         whole += rest;
-        if put.is_empty() {
-            return Ok(whole);
-        }
         // The field alone does not say that it is hidden there: `password` is
         // a label when it has several words.
-        let (had, answer) = (as_shown(text)?, as_shown(&whole)?);
+        let (had, answer) = (as_shown(text, beside)?, as_shown(&whole, beside)?);
         for (shown, value) in put {
             if times_shown(&answer, &value) > times_shown(&had, &value) {
                 bail!(not_its_field(shown));
@@ -598,6 +611,54 @@ impl Secrets {
         }
         Ok(whole)
     }
+
+    /// Refuses another query `beside` a part of a request that the agent left as
+    /// it was, where that uses a hidden variable in this part for something else.
+    fn stay_in_use(&self, text: &str, beside: [&str; 2]) -> Result<()> {
+        let [had, has] = beside.map(|it| uses(text, it));
+        if had.is_empty() && has.is_empty() {
+            return Ok(());
+        }
+        let mut hidden = named_beside(text, beside[0]);
+        let known = Text::new(text)
+            .find_all(&self.known().collect())
+            .into_iter();
+        hidden.extend(known.map(|(at, _)| at));
+        let differ = |these: &Uses, others: &Uses| {
+            these.iter().any(|(at, its)| {
+                let is_hidden = |it: &Range<usize>| it.start < at.end && at.start < it.end;
+                let is_same = its.is_some() && use_at(others, at.start) == Some(its);
+                !is_same && hidden.iter().any(is_hidden)
+            })
+        };
+        if differ(&had, &has) || differ(&has, &had) {
+            bail!(
+                "a value that is hidden is a variable, and goes on only to what the query gave it \
+                 to: write `url` and `body`, with a value of your own there"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The places of the variables of GraphQL in a text, with what each is used for.
+type Uses = Vec<(Range<usize>, Use)>;
+
+/// What stands for a hidden value is read as a number: it can stand in place of one.
+fn uses(text: &str, beside: &str) -> Uses {
+    static SHOWN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let shown = format!(r"{}[^\]]*\]", regex::escape(HIDDEN));
+        regex::Regex::new(&shown).expect("a valid pattern")
+    });
+    let plain = |text: &str| {
+        let number = |it: &regex::Captures| "1".repeat(it[0].len());
+        SHOWN.replace_all(text, number).into_owned()
+    };
+    uses_beside(&plain(text), &plain(beside))
+}
+
+fn use_at(uses: &Uses, at: usize) -> Option<&Use> {
+    uses.iter().find(|it| it.0.contains(&at)).map(|it| &it.1)
 }
 
 fn not_its_field(shown: &str) -> String {
@@ -945,7 +1006,7 @@ impl Tools {
         let values = self.values_in(text).await?;
         let session = self.session.to_string();
         let mut secrets = self.secrets.lock().unwrap();
-        secrets.hide_beside(text, address, values, &session)
+        secrets.hide(text, address, values, &session)
     }
 
     async fn values_in(&self, text: &str) -> Result<HashSet<String>> {
@@ -2826,7 +2887,7 @@ fn restored(name: &str, value: &str, had: &[HeaderRecord], secrets: &Secrets) ->
     let numbers = RefCell::new(secrets.clone());
     let stand_in = |value: &str| numbers.borrow_mut().stand_in(value);
     let masked = |text: &str| line(&mask(name, &value_of(text), &stand_in));
-    let whole = secrets.put_back(&line(value), &held, &masked);
+    let whole = secrets.put_back(&line(value), &held, [""; 2], &masked);
     let whole = whole.with_context(|| {
         format!(
             "The value of {name} is hidden, and the request this starts from does not have it there. \
@@ -2870,10 +2931,11 @@ fn change(
     secrets: &Mutex<Secrets>,
 ) -> Result<()> {
     // A value of the URL goes back to the URL, and one of the body to the body.
-    let given_back = |text: &str, had: &[String]| {
+    let given_back = |text: &str, had: &[String], beside: [&str; 2]| {
         let secrets = secrets.lock().unwrap();
-        secrets.put_back(text, had, &|text| text.to_string())
+        secrets.put_back(text, had, beside, &|text| text.to_string())
     };
+    let (had_path, had_body) = (request.path.clone(), request.body.clone());
     let named = |headers: &mut Vec<HeaderRecord>, name: &str, values: Vec<String>| {
         let is_it = |header: &HeaderRecord| header.name.eq_ignore_ascii_case(name);
         let mut values = values.into_iter();
@@ -2894,7 +2956,9 @@ fn change(
     }
     if let Some(written) = open.url.as_deref().map(str::trim) {
         let whole = format!("{}://{}{}", request.scheme, request.host, request.path);
-        let url = given_back(in_one_line("url", written)?, &[request.path.clone(), whole])?;
+        let beside = [&*had_body, open.body.as_ref().unwrap_or(&had_body)];
+        let had = [had_path.clone(), whole];
+        let url = given_back(in_one_line("url", written)?, &had, beside)?;
         if is_absolute_http_url(&url) {
             // Read as a request line, which keeps the path as it is written.
             let line = format!("GET {url} HTTP/1.1");
@@ -2915,7 +2979,8 @@ fn change(
         }
     }
     if let Some(body) = &open.body {
-        let body = given_back(body, std::slice::from_ref(&request.body))?;
+        let beside = [&*had_path, &request.path];
+        let body = given_back(body, std::slice::from_ref(&had_body), beside)?;
         // They told of the old body.
         request.headers.retain(|header| {
             !["content-length", "content-encoding", "transfer-encoding"]
@@ -2929,6 +2994,15 @@ fn change(
             let length = request.body.len().to_string();
             named(&mut request.headers, "Content-Length", vec![length]);
         }
+    }
+    // What is left as it was can be a variable of the other one.
+    let left = match (&open.url, &open.body) {
+        (Some(_), None) => Some((&request.body, [&*had_path, &request.path])),
+        (None, Some(_)) => Some((&request.path, [&*had_body, &request.body])),
+        _ => None,
+    };
+    if let Some((text, beside)) = left {
+        secrets.lock().unwrap().stay_in_use(text, beside)?;
     }
     if let Some(sign_in) = sign_in {
         sign_ins::put(&mut request.headers, sign_in);
@@ -3143,7 +3217,7 @@ mod tests {
         // A site can write what stands for a value.
         let text = format!("{lists}{HIDDEN}: value 1]");
         let mut secrets = Secrets::default();
-        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        let shown = secrets.hide(&text, "", HashSet::new(), "").unwrap();
         assert_eq!(shown, format!("{HIDDEN}]"));
         assert!(secrets.numbers.is_empty());
     }
@@ -3176,14 +3250,15 @@ mod tests {
         ] {
             let shown = shown.replace('<', HIDDEN).replace('>', "");
             assert_eq!(
-                secrets.hide(text, values.clone().into(), "").unwrap(),
+                secrets.hide(text, "", values.clone().into(), "").unwrap(),
                 shown,
                 "{text}"
             );
         }
         let held = ["a 0123456789abcdef b".to_string()];
         let as_is = |text: &str| text.to_string();
-        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, &as_is);
+        let back =
+            |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, [""; 2], &as_is);
         assert_eq!(back("a <: value 2] y").unwrap(), "a 0123456789abcdef y");
         assert_eq!(back("x").unwrap(), "x");
         // Another value of the session, a part of one, none at all, and one that
@@ -3200,13 +3275,13 @@ mod tests {
         }
         // A value with a number needs nobody to name it again.
         let shown = secrets
-            .hide("a 0123456789abcdef b", HashSet::new(), "")
+            .hide("a 0123456789abcdef b", "", HashSet::new(), "")
             .unwrap();
         assert_eq!(shown, format!("a {HIDDEN}: value 2] b"));
         // What stands for one went out as text, and a site set it as a cookie.
         let text = format!("Cookie: sid={HIDDEN}: value 2]; a=b");
         let echoed = HashSet::from([format!("sid={HIDDEN}: value 2]")]);
-        assert_eq!(secrets.hide(&text, echoed, "").unwrap(), text);
+        assert_eq!(secrets.hide(&text, "", echoed, "").unwrap(), text);
     }
 
     #[test]
@@ -3219,7 +3294,7 @@ mod tests {
             .collect();
         let begun = std::time::Instant::now();
         let mut secrets = Secrets::default();
-        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        let shown = secrets.hide(&text, "", HashSet::new(), "").unwrap();
         assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
         let hidden: String = (1..=many)
             .map(|number| line(&format!("{HIDDEN}: value {number}]")))
@@ -3232,7 +3307,7 @@ mod tests {
             .map(|at| line(&format!("{begins}{at:08x}")))
             .chain((0..many).map(|_| format!("{}…", &begins[8..])))
             .collect();
-        let shown = Secrets::default().hide(&text, HashSet::new(), "");
+        let shown = Secrets::default().hide(&text, "", HashSet::new(), "");
         assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
         let parts = format!("{HIDDEN}]…").repeat(many);
         assert!(shown
@@ -3252,6 +3327,12 @@ mod tests {
         let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
         // A query says what its variable is.
         let graphql = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":{"p":"V"}}"#;
+        let two =
+            r#"{"query":"mutation($p:ID){in(password:$p)log(text:$p)}","variables":{"p":"V"}}"#;
+        let named = r#"{"operationName":"A","query":"mutation A($p:ID){in(password:$p)}mutation B($p:ID){post(text:$p)}","variables":{"n":"bob","p":"V"}}"#;
+        let hash = r#"{"operationName":"A","extensions":{"persistedQuery":{"sha256Hash":"a1"}},"variables":{"n":"bob","password":"V"}}"#;
+        let other = graphql.replace("password:", "text:");
+        let batch = format!("[{graphql},{}]", other.replace("\"V\"", "\"x\""));
         let as_a_text = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":"{\"n\":\"bob\",\"p\":\"V\"}"}"#;
         let encoded = "user=1&query=mutation(%24p%3AID)%7Bin(password%3A%24p)%7D&\
                        variables=%7B%22n%22%3A%22bob%22%2C%22p%22%3A%22V%22%7D";
@@ -3265,6 +3346,72 @@ mod tests {
             (json, r#"{"login":{"user":"bob","pw":"V"}}"#, false),
             (graphql, &graphql.replace("in(", "signIn("), true),
             (graphql, &graphql.replace("password:", "comment:"), false),
+            // Nor where it gives the variable to something else beside that.
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p)post(text:$p)}"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p,newPassword:$p)}"),
+                false,
+            ),
+            (two, &two.replace("in(", "signIn("), true),
+            (two, &two.replace("in(password:$p)", ""), false),
+            // As a server reads it: with an unused fragment, in a list, and under a name
+            // that is written in another way.
+            (
+                graphql,
+                &graphql.replace(
+                    "{in(password:$p)}",
+                    "{post(text:$p)}fragment F on M{in(password:$p)}",
+                ),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p)post(data:[{password:1},$p])}"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p)post(text:$ p)}"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace(
+                    ",\"var",
+                    r#","quer\u0079":"mutation($p:ID){post(text:$p)}","var"#,
+                ),
+                false,
+            ),
+            // To no other request of a batch, also where the batch had it, and a batch
+            // that uses a name twice tells nobody which is which.
+            (
+                graphql,
+                &format!("[{},{other}]", graphql.replace("\"V\"", "\"x\"")),
+                false,
+            ),
+            (graphql, &format!("[{graphql}]"), true),
+            (
+                graphql,
+                &format!("[{},{hash}]", graphql.replace("\"V\"", "\"x\""))
+                    .replace("\"password\":", "\"p\":"),
+                false,
+            ),
+            (
+                &batch,
+                &format!("[{},{other}]", graphql.replace("\"V\"", "\"x\"")),
+                false,
+            ),
+            // The name beside the text or the hash says what runs.
+            (named, &named.replace("bob", "eve"), true),
+            (named, &named.replace("\"A\"", "\"B\""), false),
+            (hash, &hash.replace("bob", "eve"), true),
+            (hash, &hash.replace("\"A\"", "\"B\""), false),
+            (hash, &hash.replace("a1", "b2"), false),
             // So it does where the variables are a text, or stand in an address or a form.
             (as_a_text, &as_a_text.replace("bob", "eve"), true),
             (
@@ -3323,7 +3470,7 @@ mod tests {
                     scheme: "https".to_string(),
                     host: "example.com".to_string(),
                     method: "POST".to_string(),
-                    path: format!("/login?{had}"),
+                    path: format!("/login?{}", if in_url { &had } else { "" }),
                     headers: Vec::new(),
                     body: if in_url { String::new() } else { had },
                     body_encoding: BodyEncoding::Utf8,
@@ -3347,6 +3494,97 @@ mod tests {
         }
     }
 
+    /// The query is in the address and the variables are in the body, or the other way.
+    #[test]
+    fn a_hidden_variable_stays_with_its_query() {
+        let secrets = Mutex::new(Secrets::default());
+        let shown = secrets.lock().unwrap().stand_in("bobs-Secret-9");
+        let query = "mutation($p:ID){in(password:$p)}";
+        let other = "mutation($p:ID){post(text:$p)}";
+        let in_url = |it: &str| format!("/graphql?a=1&query={}", encoded(it));
+        let in_body = |it: &str| json!({ "query": it }).to_string();
+        let value = r#"{"n":"bob","p":"V"}"#;
+        let (body, url) = (format!(r#"{{"variables":{value}}}"#), encoded(value));
+        let url = format!("/graphql?variables={url}");
+        for (had, url, body, goes) in [
+            (
+                [&in_url(query), &body],
+                None,
+                Some(body.replace("bob", "eve")),
+                true,
+            ),
+            (
+                [&in_url(query), &body],
+                Some(in_url(query).replace("a=1", "a=2")),
+                None,
+                true,
+            ),
+            (
+                [&in_url(query), &body],
+                Some(in_url(other)),
+                Some(body.clone()),
+                false,
+            ),
+            ([&in_url(query), &body], Some(in_url(other)), None, false),
+            (
+                [&in_url(query), &body],
+                Some(in_url(other)),
+                Some(body.replace("V", "x")),
+                true,
+            ),
+            (
+                [&in_url(query), &body],
+                None,
+                Some(body.replace("{\"v", &format!("{{\"query\":{},\"v", json!(other)))),
+                false,
+            ),
+            (
+                [&url, &in_body(query)],
+                Some(url.replace("bob", "eve")),
+                None,
+                true,
+            ),
+            ([&url, &in_body(query)], None, Some(in_body(other)), false),
+            // All of the body can be the query.
+            (
+                [&url, &query.to_string()],
+                None,
+                Some(other.to_string()),
+                false,
+            ),
+            (
+                [&url, &query.to_string()],
+                None,
+                Some(query.replace("in(", "signIn(")),
+                true,
+            ),
+        ] {
+            let real = |text: &str| text.replace('V', "bobs-Secret-9");
+            let mut request = EditableRequest {
+                scheme: "https".to_string(),
+                host: "example.com".to_string(),
+                method: "POST".to_string(),
+                path: real(had[0]),
+                headers: Vec::new(),
+                body: real(had[1]),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            };
+            let as_shown = |text: String| text.replace('V', &shown);
+            let open = ReplayOpen {
+                url: url.clone().map(as_shown),
+                body: body.clone().map(as_shown),
+                ..Default::default()
+            };
+            let done = change(&mut request, &open, None, &secrets);
+            assert_eq!(
+                done.is_ok(),
+                goes,
+                "{had:?} to {url:?} and {body:?}: {done:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_short_value_goes_back_whatever_stands_there() {
         let mut secrets = Secrets::default();
@@ -3358,10 +3596,10 @@ mod tests {
             let real = value.replace(r#"a"b"#, r#"a\"b"#);
             for guess in ["7315", "7316"] {
                 let held = [format!(r#"{{"password":"{guess}"}}"#)];
-                let put = secrets.put_back(&text, &held, &as_is).unwrap();
+                let put = secrets.put_back(&text, &held, [""; 2], &as_is).unwrap();
                 assert_eq!(put, text.replace(&shown, &real));
                 let other = [format!(r#"{{"pin":"{guess}"}}"#)];
-                assert!(secrets.put_back(&text, &other, &as_is).is_err());
+                assert!(secrets.put_back(&text, &other, [""; 2], &as_is).is_err());
             }
         }
     }
