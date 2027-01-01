@@ -1443,6 +1443,11 @@ Check the owner.
                 "application/json",
                 as_a_text.to_string(),
             ),
+            (
+                "/graphql".to_string(),
+                "application/json",
+                serde_json::json!({ "payload": json.to_string() }).to_string(),
+            ),
             ("/graphql".to_string(), by_form, form.clone()),
             (
                 format!("/graphql?{form}"),

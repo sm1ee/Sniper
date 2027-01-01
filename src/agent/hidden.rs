@@ -1869,7 +1869,17 @@ mod tests {
                 r#"{"a":"Xy9p\"L4","b": 4711, "c":"tk81Lmz0"}"#,
                 &[r#"Xy9p\"L4"#, "4711", "tk81Lmz0"],
             ),
-            ("mutation { f(pins: $a, password: $b) }", r#"{"b":["Vb7kQ2",{"x":"Xy9pL4"}]}"#, &["Vb7kQ2"]),
+            // An object that a password is in, and a value that the query has itself.
+            (
+                "mutation { f(pins: $a, password: $b) }",
+                r#"{"b":["Vb7kQ2",{"raw":"Xy9pL4"}]}"#,
+                &["Vb7kQ2", "Xy9pL4"],
+            ),
+            (
+                "mutation($p: String = \"Vb7kQ2\", $n: Int = 4711) { f(password: $p, year: $n) }",
+                "{}",
+                &["Vb7kQ2"],
+            ),
             // Each of these says nothing, and the first is what the text of no query has.
             (
                 "query($p: Int, $w: String = \"password: $w\") { a(page: $p) { password: b(q: $w) } }",
@@ -1879,6 +1889,10 @@ mod tests {
             ("password: $p", r#"{"p":"Vb7kQ2"}"#, &[]),
         ] {
             let query = serde_json::json!(query);
+            let in_a_text = |it: &str| {
+                let it = serde_json::json!(it).to_string();
+                it[1..it.len() - 1].to_string()
+            };
             for text in [
                 format!(r#"{{"query":{query},"variables":{variables}}}"#),
                 format!(r#"{{"document":{query},"variables":{variables}}}"#),
@@ -1886,12 +1900,18 @@ mod tests {
                 format!("POST /graphql HTTP/1.1\nhost: example.com\n\n{{\"variables\":{variables},\"query\":{query}}}\n"),
             ] {
                 assert_eq!(told(&text), hidden, "{text}");
+                // All of it can be a text in JSON, also in another one, or a field of a form.
+                let (mut whole, mut its) = (text.clone(), hidden.to_vec().join("\n"));
+                for _ in 0..2 {
+                    whole = serde_json::json!({ "payload": whole }).to_string();
+                    its = its.split('\n').map(in_a_text).collect::<Vec<_>>().join("\n");
+                    assert_eq!(told(&whole).join("\n"), its, "{whole}");
+                }
+                let whole = format!("data={}", encoded(&text));
+                let its: Vec<_> = hidden.iter().map(|it| encoded(it)).collect();
+                assert_eq!(told(&whole), its, "{whole}");
             }
             // The variables as a text, and both in an address and in a form.
-            let in_a_text = |it: &str| {
-                let it = serde_json::json!(it).to_string();
-                it[1..it.len() - 1].to_string()
-            };
             let (asks, its) = (in_a_text(variables), query.as_str().unwrap());
             let text = format!(r#"{{"variables": "{asks}","query": {query},"a":"b"}}"#);
             let hidden_in_it: Vec<_> = hidden.iter().map(|it| in_a_text(it)).collect();
@@ -1907,7 +1927,10 @@ mod tests {
                     asks.replace("%3A", ":").replace("%7B", "{").replace("%7D", "}").replace("%2C", ",")
                 ),
             ] {
-                assert_eq!(told(&text), hidden, "{text}");
+                // One of them has the query twice, with the value in it.
+                let mut its = told(&text);
+                its.dedup();
+                assert_eq!(its, hidden, "{text}");
             }
         }
         // A name of its own tells as much there, and a search says nothing.

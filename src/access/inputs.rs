@@ -844,11 +844,14 @@ struct OfGraphql {
     runs: Vec<String>,
     /// The variables of each, with where every byte of that stands.
     variables: Vec<(String, Vec<usize>)>,
+    /// The variables that a query has a value for itself, and where that stands.
+    defaults: Vec<(String, Range<usize>)>,
 }
 
 impl OfGraphql {
     /// In JSON, where the variables can be a text themselves, in an address and in a form.
-    fn of(text: &str) -> Self {
+    /// All of it can be a text in these too, which is read as `deep` as it says.
+    fn of(text: &str, deep: usize) -> Self {
         const QUERY: usize = 0;
         const VARIABLES: usize = 1;
         static FIELD: LazyLock<Regex> = LazyLock::new(|| {
@@ -912,7 +915,15 @@ impl OfGraphql {
                 }
             };
             match name {
-                QUERY => found.queries.push(meant),
+                QUERY => {
+                    for (variable, value) in graphql::defaults(&meant) {
+                        let value = value.trim_matches('"');
+                        let start = value.as_ptr() as usize - meant.as_ptr() as usize;
+                        let at = places[start]..places[start + value.len()];
+                        found.defaults.push((variable.into(), at));
+                    }
+                    found.queries.push(meant);
+                }
                 VARIABLES if meant.trim_start().starts_with('{') => {
                     found.variables.push((meant, places));
                 }
@@ -928,6 +939,26 @@ impl OfGraphql {
             let mut bodies = before.into_iter().chain(behind);
             let body = bodies.find(|it| !graphql::given(it).is_empty());
             found.queries.extend(body.map(str::to_string));
+        }
+        // Each letter of one takes eight bytes here.
+        let is_short = deep > 0 && text.len() <= 4 * graphql::LONGEST_TEXT;
+        for (sign, in_json) in [("variables\\", true), ("variables%", false)] {
+            if !is_short || !text.contains(sign) {
+                continue;
+            }
+            let (text, places) = meant(text, 0, in_json);
+            let inner = Self::of(&text, deep - 1);
+            found.queries.extend(inner.queries);
+            found.runs.extend(inner.runs);
+            for (text, at) in inner.variables {
+                let at = at.into_iter().map(|it| places[it]).collect();
+                found.variables.push((text, at));
+            }
+            let at = |it: Range<usize>| places[it.start]..places[it.end];
+            let defaults = inner.defaults.into_iter();
+            found
+                .defaults
+                .extend(defaults.map(|(it, its)| (it, at(its))));
         }
         found
     }
@@ -945,7 +976,7 @@ impl OfGraphql {
 /// Where a text has the values of the variables of GraphQL, each with its name and with
 /// that of what a query in the same text gives it to.
 pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
-    let found = OfGraphql::of(text);
+    let found = OfGraphql::of(text, accounts::DEEP);
     let (mut names, mut all) = (HashMap::new(), Vec::new());
     found.queries.iter().for_each(|it| gives(it, &mut names));
     for (text, places) in &found.variables {
@@ -956,17 +987,28 @@ pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
                 strings(text, name, value, &mut found);
                 // A field of an input has a name of its own.
                 let own = |it: &str| it.rsplit('.').next().unwrap_or_default().to_string();
-                let found = found.into_iter();
-                all.extend(found.map(|it| (own(&it.name), places[it.at.start]..places[it.at.end])));
+                for it in found {
+                    let at = places[it.at.start]..places[it.at.end];
+                    // In `{"password":{"raw":"…"}}` only the name around it says what it is.
+                    if it.name != *name && is_secret(&it.name, "") {
+                        all.push((name.clone(), at.clone()));
+                    }
+                    all.push((own(&it.name), at));
+                }
             }
         }
+    }
+    for (variable, at) in found.defaults {
+        let given = names.get(&variable).into_iter().flatten().cloned();
+        all.extend(given.map(|name| (name, at.clone())));
+        all.push((variable, at));
     }
     all
 }
 
 /// Where a text has the values of the variables of GraphQL, each with what it is used for.
 pub(crate) fn uses(text: &str) -> Vec<(Range<usize>, Use)> {
-    let found = OfGraphql::of(text);
+    let found = OfGraphql::of(text, accounts::DEEP);
     let queries = found.queries.iter();
     let queries = queries.map(|it| (it, graphql::given(it), graphql::operations(it)));
     let queries: Vec<_> = queries.collect();
@@ -1012,6 +1054,8 @@ pub(crate) fn uses(text: &str) -> Vec<(Range<usize>, Use)> {
             uses.push((places[start]..places[start + value.len()], its.clone()));
         }
     }
+    let defaults = found.defaults.iter();
+    uses.extend(defaults.map(|(variable, at)| (at.clone(), use_of(variable))));
     uses
 }
 

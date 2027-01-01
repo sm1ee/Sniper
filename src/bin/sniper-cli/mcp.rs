@@ -3330,10 +3330,13 @@ mod tests {
         let two =
             r#"{"query":"mutation($p:ID){in(password:$p)log(text:$p)}","variables":{"p":"V"}}"#;
         let named = r#"{"operationName":"A","query":"mutation A($p:ID){in(password:$p)}mutation B($p:ID){post(text:$p)}","variables":{"n":"bob","p":"V"}}"#;
+        let whole_in_a_form = format!("user=1&data={}", encoded(named));
         let hash = r#"{"operationName":"A","extensions":{"persistedQuery":{"sha256Hash":"a1"}},"variables":{"n":"bob","password":"V"}}"#;
+        let as_a_text = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":"{\"n\":\"bob\",\"p\":\"V\"}"}"#;
+        let default = r#"{"query":"mutation($p:ID=\"V\"){in(password:$p)}"}"#;
+        let whole = json!({ "payload": as_a_text }).to_string();
         let other = graphql.replace("password:", "text:");
         let batch = format!("[{graphql},{}]", other.replace("\"V\"", "\"x\""));
-        let as_a_text = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":"{\"n\":\"bob\",\"p\":\"V\"}"}"#;
         let encoded = "user=1&query=mutation(%24p%3AID)%7Bin(password%3A%24p)%7D&\
                        variables=%7B%22n%22%3A%22bob%22%2C%22p%22%3A%22V%22%7D";
         for (had, written, is_its_own) in [
@@ -3420,7 +3423,28 @@ mod tests {
             (hash, &hash.replace("bob", "eve"), true),
             (hash, &hash.replace("\"A\"", "\"B\""), false),
             (hash, &hash.replace("a1", "b2"), false),
-            // So it does where the variables are a text, or stand in an address or a form.
+            // So it does where the query has the value, or where all of it is a text.
+            (default, &default.replace("in(", "signIn("), true),
+            (default, &default.replace("password:", "comment:"), false),
+            (
+                default,
+                &default.replace("$p)}", "$p)post(text:$p)}"),
+                false,
+            ),
+            (&whole, &whole.replace("bob", "eve"), true),
+            (&whole, &whole.replace("password:", "comment:"), false),
+            (&whole, &whole.replace("$p)}", "$p)post(text:$p)}"), false),
+            (
+                &whole_in_a_form,
+                &whole_in_a_form.replace("bob", "eve"),
+                true,
+            ),
+            (
+                &whole_in_a_form,
+                &whole_in_a_form.replace("password", "text"),
+                false,
+            ),
+            // And where the variables are a text, or stand in an address or a form.
             (as_a_text, &as_a_text.replace("bob", "eve"), true),
             (
                 as_a_text,
