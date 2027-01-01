@@ -746,8 +746,11 @@ fn script_change(had: Option<&MatchReplaceRule>, has: Option<&MatchReplaceRule>)
 fn seen(line: &str) -> String {
     let is_hidden = |letter: char| {
         letter.is_control() && letter != '\t'
-            || matches!(letter, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            || matches!(letter, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+                | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}')
     };
     let letters = line.chars().map(|letter| match is_hidden(letter) {
         true => letter.escape_unicode().to_string(),
@@ -3302,6 +3305,12 @@ button "Near" @26 https://pay.example.com/b"#,
                     json!({ "description": "Sign\n+ x" }),
                 )],
                 "+ Script Sign + x, any host, used in Proxy, Replay\n+ a // \\u{202e} b\\u{d} c\n".into(),
+            ),
+            // JavaScript takes the first of these for a name.
+            (
+                vec![],
+                vec![script("a = {\u{3164}} // \u{ad}\u{61c}\u{e0041}", json!({}))],
+                format!("+ {head}\n+ a = {{\\u{{3164}}}} // \\u{{ad}}\\u{{61c}}\\u{{e0041}}\n"),
             ),
             (
                 vec![rule(json!({ "search": "a", "replace": "b" }))],
