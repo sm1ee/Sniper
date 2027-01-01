@@ -292,6 +292,13 @@ test("Add finding… sends what was written, once, and stays open when it was re
   });
   c.askForFinding("record");
   assert.equal(elements.title.focused, 1);
+  // Its request stands in Access, and a filter keeps it out of HTTP.
+  c.loadTransactionRecordById = async (id, session) => { f.read = [id, session]; return { method: "GET", path: "/api/orders/5?full=1" }; };
+  c.askForFinding("elsewhere");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([f.read, about.textContent], [["elsewhere", "session-a"], "GET /api/orders/5"]);
+  c.askForFinding("record");
+  elements.title.focused = 1;
   // The list behind the window is out of focus, and Add did nothing without a title.
   assert.deepEqual([about.textContent, button.disabled], ["GET /orders/7", true]);
   await f.apply();
@@ -334,6 +341,7 @@ test("Add finding… for a step of a Sequence takes what is marked in its answer
       state: { selectedRecord: { id: "record", response } }, readableMessage: (it) => it,
       getCMView: () => ({ view: { state: { doc, selection: { main } } } }), handleFindingActionError: (error) => { throw error; },
       document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null, showToast() {},
+      loadTransactionRecordById: async () => { throw new Error("gone"); },
       openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => {}; },
       async fetch(url, options) {
         if (options) f.sent.push(JSON.parse(options.body));
@@ -360,13 +368,14 @@ test("Edit… sends what was changed alone, and reads the list again", async () 
   const control = () => ({ value: "", focused: 0, focus() { this.focused += 1; }, addEventListener() {} });
   const open = async (finding, change, state = {}) => {
     const f = { sent: [], told: [], loads: 0, closed: 0 };
-    const elements = { title: control(), severity: control(), note: control() }, about = {};
+    const elements = { title: control(), severity: control(), note: control() }, about = { textContent: "" };
     const button = { classList: { add() {}, remove() {} } }, form = { elements, querySelector: () => button, addEventListener() {} };
     const backdrop = { querySelector: (what) => ({ form, ".at-once-what": about })[what] || { addEventListener() {} } };
     const c = loadFunctions(["editFinding", "askForFinding", "isAddedFinding", "saveFindingEdit", "withButtonProgress", "requireOkResponse", "sessionQueryPath", "severityLabel"], {
       BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, URLSearchParams, findingsLoadGeneration: 1, findingsLoadPromise: {},
       SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 }, handleFindingActionError: (error) => { throw error; },
       state, document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null,
+      loadTransactionRecordById: async () => null,
       openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
       showToast: (message) => f.told.push(message),
       async loadFindings() { assert.equal(c.findingsLoadPromise, null); f.loads += 1; },

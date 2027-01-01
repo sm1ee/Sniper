@@ -14756,8 +14756,12 @@ function askForFinding(recordId, filled = {}, edited = null) {
   `;
   const form = backdrop.querySelector("form");
   const { title, severity, note, shown } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
-  // A row that HTTP has not read has no name here.
-  backdrop.querySelector(".at-once-what").textContent = ofRule ? edited.title + (alike > 1 ? `. 1 of ${alike}: ${edited.path}` : "") : item ? `${item.method} ${item.path.split("?")[0]}` : "";
+  const about = backdrop.querySelector(".at-once-what");
+  const nameIt = ({ method, path }) => { about.textContent = `${method} ${path.split("?")[0]}`; };
+  if (ofRule) about.textContent = edited.title + (alike > 1 ? `. 1 of ${alike}: ${edited.path}` : "");
+  else if (item) nameIt(item);
+  // It stands in Access, or a filter keeps it out of HTTP. One that is gone has no name.
+  else loadTransactionRecordById(recordId, sessionId).then(nameIt).catch(() => {});
   const ready = () => { add.disabled = !title.value.trim(); };
   title.addEventListener("input", ready);
   if (filled.title) title.value = filled.title;
