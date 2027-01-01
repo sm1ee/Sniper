@@ -512,6 +512,8 @@ async fn prop_content_encoding_and_match_replace_invariants() {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         let gz_store = MatchReplaceStore::from_rules(vec![body_rule]);
         let gz_applied = gz_store
@@ -554,6 +556,8 @@ async fn prop_content_encoding_and_match_replace_invariants() {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         let store = MatchReplaceStore::from_rules(vec![hdr_rule]);
         let applied = store

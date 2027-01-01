@@ -78,6 +78,15 @@ test("a past run comes back into Results", async () => {
   assert.match(f.html("sequencePastRunsBody"), /<td><span class="sequence-run-failed">Failed<\/span><\/td>/);
 });
 
+test("each past run says how it went, and one that failed stands out", () => {
+  const f = fixture();
+  f.state.sequencePastRuns = [{}, { status: "failed" }, { status: "failed", stopped: true }]
+    .map((it, i) => ({ ...past(`run-${i}`, "a"), ...it }));
+  f.c.renderSequenceRuns();
+  assert.deepEqual([...f.html("sequencePastRunsBody").matchAll(/<td>([^<]*|<span[^]*?<\/span>)<\/td>/g)].map((it) => it[1]),
+    ["Completed", '<span class="sequence-run-failed">Failed</span>', "Stopped"]);
+});
+
 test("a past run that arrives late does not replace what is shown now", async () => {
   for (const change of [
     (f) => { f.state.sequenceRunResult = run("new"); },
@@ -156,4 +165,18 @@ test("Past runs are those of the open sequence; a run without its sequence keeps
   f.state.selectedSequenceId = null;
   f.c.renderSequenceRuns();
   assert.equal(ids(), "gone1,b2,a2,a1", "with none open there is nothing to choose by");
+});
+
+test("the finding on screen hears that its sequence was deleted", async () => {
+  const shown = [], finding = { id: "f", steps: { sequence_id: "a" } };
+  const state = { activeSession: { id: "session-a" }, _findingCheck: { finding, record: "record", compared: null } };
+  const c = loadFunctions(["loadSequences", "currentSequenceSessionId", "isCurrentSequenceSession", "sequenceSessionPath"], {
+    state, jsonArray: (it) => it, requireOkResponse: async () => {}, fetch: async () => ({ json: async () => [] }),
+    showFindingCheck: (...given) => shown.push([state.sequencesRead, ...given]),
+  });
+  await c.loadSequences();
+  assert.deepEqual(shown, [[true, finding, "record", null]]);
+  state._findingCheck = null;
+  await c.loadSequences();
+  assert.equal(shown.length, 1);
 });

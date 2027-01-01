@@ -393,6 +393,77 @@ UIの **Scope** タブでは、キャプチャ済みホスト・パスの横にi
 
 APIには `in_scope_only` パラメータがありますが、`capture http list` に該当フラグはないため `--host` で絞り込んでください。
 
+<a id="changing-messages-with-replace-rules"></a>
+## Replaceルールでメッセージを変更する
+
+**Capture ▸ Replace** には、通過するメッセージを変更するルールがあります。ルールは、リクエストまたはレスポンスの1つの部分からテキストか正規表現に一致する箇所を探し、別のテキストに置き換えます。**Host and path** で対象のアドレスを絞り込み、**Note and color** でルールが変更した行に印を付けられます。**Test** は、保存済みかどうかに関係なく、エディターにある今の内容のルールを実行し、何が変わるかを表示します。対象はHTTPで選択しているリクエストで、なければルールの対象になる最新のリクエストです。何も送信せず、行も追加しません。
+
+<a id="where-a-rule-is-used"></a>
+### ルールを使う場所
+
+**Used in** には、4つの場所それぞれのチェックボックスがあります。新しいルールでは、すべてにチェックが入っています。
+
+| チェック | 対象のリクエスト |
+| --- | --- |
+| **Proxy** | ブラウザ、アプリ、その他のクライアントがプロキシ経由で送るもの |
+| **Replay** | Replay、Send at once、Sequence、エージェント |
+| **Fuzzer** | Fuzzer |
+| **Checks** | Check accessなどの検査、Retest、Active Scan、Get scripts |
+
+検査は、返ってきた内容で判定します。**Checks** にチェックを入れると、ルールが変更したレスポンスで判定します。スクリプトが403を200に変えると、Check accessは、ほかのアカウントがデータを取得できると表示します。そのため、ルールをスクリプトにすると **Checks** はオフになります。署名を付けるルールのように、それがないとサーバーがリクエストを受け付けない場合は、チェックを入れてください。
+
+<a id="a-rule-as-a-script"></a>
+### スクリプトのルール
+
+**Target** で **Script** を選ぶと、ルールをJavaScriptで書けます。スクリプトには2つの関数の一方または両方を書きます。**Examples** には、出発点として使える例が5つあります。次の例は、各リクエストに署名します。
+
+```js
+const key = "my-key";
+
+function onRequest(request) {
+  request.headers["X-Timestamp"] = String(Date.now());
+  request.headers["X-Signature"] = hmacSha256(key, request.method + request.path + request.body);
+}
+```
+
+次の例は、サインインで受け取ったトークンを、その後のリクエストに付けます。
+
+```js
+let token = null;
+
+function onResponse(response, request) {
+  if (request.path === "/login") token = JSON.parse(response.body).access_token;
+}
+
+function onRequest(request) {
+  if (token) request.headers["Authorization"] = "Bearer " + token;
+}
+```
+
+| | スクリプトで使えるもの |
+| --- | --- |
+| `request` | `method`、クエリを含む `path`、`headers`、テキストの `body`、`bytes` は、読み書きできます。`scheme`、`host`、`port` は読み取り専用です。ルールでリクエストの送信先サーバーは変わりません。`onResponse` では、実際に送ったリクエストを表し、読み取り専用です |
+| `response` | `status`、`headers`、`body`、`bytes` を読み書きできます。圧縮されたボディは、先に展開されます |
+| `headers` | `headers["x-sign"]` は大文字と小文字を区別せず、ヘッダーがなければ `null` です。`delete headers["x-sign"]`、`headers.add(name, value)`、`headers.all(name)`、`for (const [name, value] of headers)` も使えます |
+| `return reply({ status, headers, body })` | `onRequest` で使います。Sniperが応答し、何も送信しません |
+| `return drop()` | `onRequest` で使います。何も送信せず、Interceptの **Drop** と同じように、クライアントにはSniperが403を返します。Replayではエラーにルール名が出ます |
+| `md5` `sha1` `sha256` `sha512` | `sha256(data)` は16進数を返します。`sha256(data, "base64")` や `"bytes"` も指定できます |
+| `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`。3つ目の値は上と同じです |
+| `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`。`ecb` と `gcm` も使えます。GCMのタグは、データの末尾に付きます |
+| `base64Encode` `base64UrlEncode` `hexEncode` | それぞれに対応する `…Decode` もあり、バイト列を返します（例：`toText(base64Decode(text))`）。`atob` と `btoa` も使えます |
+| `toBytes` `toText` `URLSearchParams` `uuid()` | 名前のとおりです |
+| `console.log` | **Test** の結果と、行のノートに表示されます |
+
+データと鍵は、テキストかバイト列（`Uint8Array`）です。関数の外にある変数は、別のコードを保存するかセッションを閉じるまで、次のメッセージにも値を引き継ぎます。
+
+スクリプトが失敗すると、メッセージは元のまま先へ進み、理由とエラーのある行番号が履歴の行に表示されます。次のようにスクリプトが実行されない場合も同じです。
+
+- 1回の呼び出しの上限は、1秒と64 MBです。前の呼び出しが終わるのを5秒を超えて待ったメッセージは、スクリプトなしで先へ進みます。
+- ボディの上限は16 MBです。また、レスポンスには終わりが必要です。長さの指定がなく、10秒たっても終わらないレスポンスは、スクリプトなしで先へ進みます。Server-Sent Eventsも同じです。WebSocketとgRPCは対象外です。
+- 1つのセッションでオンにできるスクリプトは20個までで、コードは1つにつき256 KBまでです。
+- ファイル、ネットワーク、タイマー、importは使えません。
+- Fuzzer、検査、Send at onceでは、`reply` と `drop` はサーバーの応答ではなく、そのリクエストのエラーになります。
+
 ## リクエストを変更してリプレイする
 
 UIでは履歴の行を右クリックして **Send to Replay**（⌘R）を選び、Replayタブで生リクエストを編集して **Send** を押します。2回目の送信からは、レスポンスの上の **Changes** で直前のレスポンスとの違いに印が付きます。最初のレスポンスと比べるには、そのメニューで切り替えます。CLIでも同じ3ステップです。
@@ -472,7 +543,7 @@ GraphQLサービスはすべてのリクエストを1つのパスで受けるた
 <a id="checking-who-else-gets-the-same"></a>
 ### ほかのユーザーも同じデータを取得できるか調べる
 
-**Check access** は、あるユーザーのデータを、ほかのアカウントやサインアウト状態の相手にも返してしまうエンドポイントを探します。1人のユーザーとしてサービスをひととおり操作してから、HTTP履歴のリクエストを右クリックして **Check ▸ Check access…** を選びます。対象は、そのリクエストだけか、表示中のすべてかを選べます。次に、対象ホスト用に保存したサインイン情報、**Signed out**、またはその両方にチェックを入れます。**Check** を押すと送信される件数が、ダイアログに表示されます。
+**Check access** は、あるユーザーのデータを、ほかのアカウントやサインアウト状態の相手にも返してしまうエンドポイントを探します。1人のユーザーとしてサービスをひととおり操作してから、HTTP履歴のリクエストを右クリックして **Check ▸ Check access…** を選びます。対象は、そのリクエストだけか、表示中のすべてかを選べます。対象ホスト用に保存したサインイン情報と **Signed out** には、最初からチェックが入っています。送信に使わないものは、チェックを外してください。**Check** を押すと送信される件数が、ダイアログに表示されます。
 
 Scope内のホストへのGET、HEAD、GraphQLのqueryを、最大2,000個のエンドポイントに送ります。エンドポイントごとに2xxが返った最新のリクエストを使い、所有者として2回、チェックを入れた項目ごとに1回送ります。次のものは送りません。
 

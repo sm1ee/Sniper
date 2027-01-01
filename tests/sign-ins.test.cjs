@@ -76,7 +76,7 @@ const nameSays = async (f, wanted) => {
 const lastPress = (f) => f.calls.findLast(([path]) => path !== "/api/sign-ins/for");
 const rows = (f) => f.get("replaySignInMenu").children.map((node) => node.textContent);
 
-test("saving asks for the name alone, with the one this session used last", async () => {
+test("saving asks for the name alone", async () => {
   const f = fixture({
     "/api/transactions/r1/sign-in": { name: null, signs_in: true, signed_out: false },
     "/api/sign-ins": (body) => body ? saved(body.name) : [
@@ -84,7 +84,7 @@ test("saving asks for the name alone, with the one this session used last", asyn
       saved("theirs", { session_id: "s2", saved_at: "2026-01-01T11:00:00Z" })],
   });
   await f.controller.save({ clientX: 1 }, "r1", "s1");
-  assert.deepEqual(f.names.map(({ name }) => name), ["user A"]);
+  assert.deepEqual(f.names.map(({ name }) => name), [""]);
   f.names[0].save("user C");
   await settle();
   assert.deepEqual(f.calls.at(-1), ["/api/sign-ins", { session_id: "s1", request: "r1", name: "user C" }]);
@@ -103,7 +103,7 @@ test("saving offers the name that the request belongs to", async () => {
     return f.names[0].name;
   };
   assert.equal(await offered("user A"), "user A");
-  assert.equal(await offered(null), "user B");
+  assert.equal(await offered(null), "", "a cookie says nothing of its account, and the second account is saved right after the first");
   assert.equal(await offered("theirs"), "", "no name of another session can be saved here, and user B is another account");
 });
 

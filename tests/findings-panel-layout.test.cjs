@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+const [css, html, app] = ["styles.css", "index.html", "app.js"].map((name) => fs.readFileSync(path.join(__dirname, "../web", name), "utf8"));
 
 function element() {
   const classes = new Set();
@@ -167,4 +167,27 @@ test("what the other columns leave is the Title's, which tells one finding from 
   assert.ok(address >= 200, "the path has room for a query");
   const others = Object.values(widths).reduce((sum, width) => sum + width) - widths.title;
   assert.ok(1000 - others >= 270, "nor does the title for the category");
+});
+
+test("the row that was pressed looks selected while the pointer is on it still", () => {
+  assert.match(css, /\.findings-table \.history-row:not\(\.selected\):hover td \{/);
+  assert.match(css, /\.recon-table tbody tr:not\(\.recon-selected\):hover td \{/);
+  assert.match(css, /\.session-table \.history-row:not\(\.selected\):hover td \{/);
+});
+
+// Nothing else says why Retest is gone, and a name can fill the line by itself.
+test("that the sequence was deleted is not cut off behind a long name", () => {
+  assert.match(css, /\.findings-check \.view-tab:disabled \{[^}]*white-space: normal;/);
+});
+
+// It is a flex box, which the attribute alone does not hide: "Try as another site…"
+// stood in the menu of each finding.
+test("an entry of a menu that does not fit is not shown", () => {
+  assert.match(css, /\.context-menu-item\[hidden\][^{]*\{ display: none; \}/);
+});
+
+test("the menu of an open finding has Copy report, as that of its row", () => {
+  const menu = html.slice(html.indexOf('id="findingsDetailJump"'), html.indexOf('id="findingsDetailHide"'));
+  assert.match(menu, /id="findingsDetailReport" type="button" role="menuitem">Copy report</);
+  assert.match(app, /findingsDetailReport\?\.addEventListener\("click", \(\) => copyFindingsReport\(/);
 });

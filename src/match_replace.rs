@@ -2,26 +2,34 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::{HashMap, HashSet},
+    time::Duration,
 };
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
-use http::HeaderMap;
+use http::{HeaderMap, StatusCode};
 use regex::{Regex, RegexBuilder};
 use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::model::{
-    decode_content_encoding, normalize_content_length_records, BodyEncoding, EditableRequest,
-    HeaderRecord,
+use crate::{
+    model::{
+        decode_content_encoding, normalize_content_length_records, BodyEncoding, EditableRequest,
+        HeaderRecord, REPLIED_NOTE,
+    },
+    script::{self, Done, Script},
 };
 
 pub const MAX_MATCH_REPLACE_RULES: usize = 500;
 pub const MAX_MATCH_REPLACE_FIELD_BYTES: usize = 256 * 1024;
 pub const MAX_MATCH_REPLACE_RULES_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_RULE_ANNOTATION_NOTE_BYTES: usize = 1024;
+/// How many scripts may be on in a session: each has a thread and its memory.
+pub const MAX_SCRIPTS_ON: usize = 20;
+/// What a row says at most of what a script wrote, or of why it failed.
+const MAX_SCRIPT_NOTE_BYTES: usize = 1024;
 pub const MAX_RULE_ANNOTATION_NOTES_BYTES: usize = 32 * 1024;
 pub const RULE_ANNOTATION_COLORS: &[&str] = &["red", "orange", "yellow", "green", "blue", "purple"];
 const BODY_ANNOTATION_UNAVAILABLE: &str =
@@ -42,6 +50,22 @@ pub enum MatchReplaceTarget {
     HeaderName,
     HeaderValue,
     Body,
+}
+
+/// Whose requests a rule is for, and the answers to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsedIn {
+    Proxy,
+    /// Sequence, Send at once and the agent too.
+    Replay,
+    Fuzzer,
+    /// Each check, Retest, Active Scan and Get scripts.
+    Checks,
+}
+
+impl UsedIn {
+    pub(crate) const ALL: [Self; 4] = [Self::Proxy, Self::Replay, Self::Fuzzer, Self::Checks];
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -68,48 +92,74 @@ pub struct MatchReplaceRule {
     pub host_pattern: String,
     #[serde(default)]
     pub path_pattern: String,
+    /// A script, whose code is in `replace`. It is `true` in JSON; here it holds
+    /// the thread that runs it.
+    #[serde(default, deserialize_with = "script_of")]
+    pub script: Option<Script>,
+    /// None is everywhere.
+    #[serde(default)]
+    pub used_in: Option<Vec<UsedIn>>,
 }
 
-// `conditional_enabled` is whether a rule with a host or a path is on: see
-// where it is written.
+fn script_of<'de, D: Deserializer<'de>>(given: D) -> std::result::Result<Option<Script>, D::Error> {
+    Ok(bool::deserialize(given)?.then(Script::default))
+}
+
+// `conditional_enabled` is whether a rule with a host or a path is on, and
+// `placed_enabled` whether a script is, or a rule for some places alone: see
+// where they are written.
 impl<'de> Deserialize<'de> for MatchReplaceRule {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Written {
             #[serde(default)]
             conditional_enabled: Option<bool>,
+            #[serde(default)]
+            placed_enabled: Option<bool>,
             #[serde(flatten, deserialize_with = "MatchReplaceRule::deserialize")]
             rule: MatchReplaceRule,
         }
         let mut written = <Written as Deserialize>::deserialize(deserializer)?;
         let rule = &mut written.rule;
         // Without its address it stays off: a version that dropped the address
-        // may have written the rule.
-        if written.conditional_enabled == Some(true) && rule.has_address() {
+        // may have written the rule. So does one without its places.
+        if written.conditional_enabled == Some(true) && rule.has_address()
+            || written.placed_enabled == Some(true) && rule.is_placed()
+        {
             match &mut rule.annotation_only_enabled {
                 Some(on) => *on = true,
                 None => rule.enabled = true,
             }
         }
+        // Whoever asks whether a rule replaces anything gets the same answer of a
+        // script, whichever field said that it is on.
+        rule.normalize_script();
         Ok(written.rule)
     }
 }
 
 // An old binary ignores the new fields. Every typed output must therefore
 // leave annotation-only rules disabled for the legacy replacement engine, and
-// a rule for one address off in every field that an older one reads.
+// a rule for one address off in every field that an older one reads. One that
+// knows addresses knows no script and no places: for it `conditional_enabled` is
+// off as well.
 impl Serialize for MatchReplaceRule {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let has_address = self.has_address();
+        let (has_address, is_placed) = (self.has_address(), self.is_placed());
+        let is_narrow = has_address || is_placed;
+        let used_in = self.used_in.as_ref().filter(|_| !self.is_used_everywhere());
         let mut out = serializer.serialize_struct(
             "MatchReplaceRule",
             9 + usize::from(self.annotation_only_enabled.is_some())
                 + usize::from(self.annotation_note.is_some())
                 + usize::from(self.annotation_color.is_some())
-                + 3 * usize::from(has_address),
+                + 3 * usize::from(has_address)
+                + usize::from(is_placed)
+                + usize::from(self.script.is_some())
+                + usize::from(used_in.is_some()),
         )?;
         out.serialize_field("id", &self.id)?;
-        out.serialize_field("enabled", &(self.replacement_enabled() && !has_address))?;
+        out.serialize_field("enabled", &(self.replacement_enabled() && !is_narrow))?;
         out.serialize_field("description", &self.description)?;
         out.serialize_field("scope", &self.scope)?;
         out.serialize_field("target", &self.target)?;
@@ -118,7 +168,7 @@ impl Serialize for MatchReplaceRule {
         out.serialize_field("regex", &self.regex)?;
         out.serialize_field("case_sensitive", &self.case_sensitive)?;
         if let Some(enabled) = self.annotation_only_enabled {
-            out.serialize_field("annotation_only_enabled", &(enabled && !has_address))?;
+            out.serialize_field("annotation_only_enabled", &(enabled && !is_narrow))?;
         }
         if let Some(note) = &self.annotation_note {
             out.serialize_field("annotation_note", note)?;
@@ -129,7 +179,16 @@ impl Serialize for MatchReplaceRule {
         if has_address {
             out.serialize_field("host_pattern", &self.host_pattern)?;
             out.serialize_field("path_pattern", &self.path_pattern)?;
-            out.serialize_field("conditional_enabled", &self.is_enabled())?;
+            out.serialize_field("conditional_enabled", &(self.is_enabled() && !is_placed))?;
+        }
+        if self.script.is_some() {
+            out.serialize_field("script", &true)?;
+        }
+        if let Some(places) = used_in {
+            out.serialize_field("used_in", places)?;
+        }
+        if is_placed {
+            out.serialize_field("placed_enabled", &self.is_enabled())?;
         }
         out.end()
     }
@@ -149,6 +208,35 @@ impl MatchReplaceRule {
         !self.host_pattern.is_empty() || !self.path_pattern.is_empty()
     }
 
+    /// Whether it is for a request to this host and path.
+    pub(crate) fn is_at(&self, host: &str, path: &str) -> bool {
+        let part = &self.path_pattern;
+        // `/login?next=/api/me` does not go to `/api/me`. An Intercept rule still
+        // reads the query, as one for `id=5` has to.
+        let alone = path.split('?').next().unwrap_or(path);
+        let path = if part.contains('?') { path } else { alone };
+        crate::scope::is_at(host, path, &self.host_pattern, part)
+    }
+
+    pub(crate) fn is_used_everywhere(&self) -> bool {
+        let places = self.used_in.as_ref();
+        places.is_none_or(|places| UsedIn::ALL.iter().all(|place| places.contains(place)))
+    }
+
+    /// Whether an older version would run it where it is not for, or as what it
+    /// is not.
+    fn is_placed(&self) -> bool {
+        self.script.is_some() || !self.is_used_everywhere()
+    }
+
+    /// What a message and the event log call a script.
+    fn script_name(&self) -> &str {
+        match self.description.trim() {
+            "" => "Script",
+            name => name,
+        }
+    }
+
     fn stage(&self) -> &'static str {
         match self.scope {
             MatchReplaceScope::Request => "request",
@@ -164,6 +252,53 @@ impl MatchReplaceRule {
             return note;
         }
         format!("{note}: {}", self.description)
+    }
+
+    /// The note and the color of a script that did something.
+    fn annotate_as_script(&self, stage: &str, annotations: &mut RuleAnnotations) {
+        let note = self.annotation_note.as_ref().filter(|it| !it.is_empty());
+        (annotations.notes).extend(note.map(|note| format!("Rule ({stage}): {note}")));
+        if self.annotation_color.is_some() {
+            annotations.color.clone_from(&self.annotation_color);
+        }
+    }
+
+    /// Runs the script of the rule, and keeps what it wrote and why it failed.
+    /// None where the message goes on as it is.
+    async fn run_script(
+        &self,
+        script: &Script,
+        request: script::Request,
+        response: Option<script::Response>,
+        annotations: &mut RuleAnnotations,
+    ) -> Option<Done> {
+        let stage = if response.is_some() {
+            "response"
+        } else {
+            "request"
+        };
+        let name = self.script_name();
+        let ran = script.run(&self.replace, request, response).await?;
+        let (done, error) = match ran.done {
+            Ok(done) => (Some(done), None),
+            Err(why) => (None, Some(why)),
+        };
+        let wrote = (!ran.output.is_empty())
+            .then(|| format!("{name} wrote at the {stage}: {}", ran.output));
+        let failed = (error.as_ref())
+            .map(|why| format!("Replace rule failed on the {stage}: {name}: {why}"));
+        for note in wrote.iter().chain(&failed) {
+            let note = script::cut(note, MAX_SCRIPT_NOTE_BYTES);
+            annotations.notes.push(note.to_string());
+        }
+        if wrote.or(failed).is_some() {
+            annotations.scripts.push(ScriptRun {
+                rule: name.to_string(),
+                output: ran.output,
+                error,
+            });
+        }
+        done
     }
 
     /// A rule for header names with nothing to find adds the header written as
@@ -199,6 +334,18 @@ impl MatchReplaceRule {
             || self.annotation_color.is_some()
     }
 
+    /// A script has nothing to find and no target: the rules that find would
+    /// take it for one of them.
+    fn normalize_script(&mut self) {
+        if self.script.is_some() {
+            self.target = MatchReplaceTarget::Any;
+            self.search.clear();
+            self.regex = false;
+            self.enabled = self.is_enabled();
+            self.annotation_only_enabled = None;
+        }
+    }
+
     pub(crate) fn normalize_restored_activation(&mut self) {
         if self.enabled && self.annotation_only_enabled.is_some() {
             self.enabled = false;
@@ -211,6 +358,27 @@ impl MatchReplaceRule {
 pub struct RuleAnnotations {
     pub notes: Vec<String>,
     pub color: Option<String>,
+    pub scripts: Vec<ScriptRun>,
+}
+
+/// What came of a script that failed or wrote something.
+#[derive(Clone, Debug)]
+pub struct ScriptRun {
+    pub rule: String,
+    pub output: String,
+    pub error: Option<String>,
+}
+
+impl RuleAnnotations {
+    fn add(&mut self, later: Self) {
+        for note in later.notes {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        self.color = later.color.or(self.color.take());
+        self.scripts.extend(later.scripts);
+    }
 }
 
 #[derive(Default)]
@@ -419,10 +587,44 @@ pub struct AppliedRequest {
     pub notes: Vec<String>,
     pub traffic_changed: bool,
     pub annotations: RuleAnnotations,
+    /// A script had the request answered here. No rule behind it ran.
+    pub answer: Option<Answer>,
+}
+
+/// What a script wants in place of sending a request, and the name of its rule.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub rule: String,
+    /// None drops the request.
+    pub reply: Option<Reply>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl Answer {
+    /// What the row of the request says of it.
+    pub fn note(&self) -> String {
+        match self.reply {
+            Some(_) => format!("{REPLIED_NOTE}: {}", self.rule),
+            None => format!("Dropped by a Replace rule: {}", self.rule),
+        }
+    }
+
+    /// For those who look at what the server answers.
+    pub fn is_no_answer(&self) -> String {
+        format!("Not sent: the rule {} answered it.", self.rule)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct AppliedResponse {
+    /// The one that a script gave it.
+    pub status: Option<StatusCode>,
     pub headers: HeaderMap,
     pub body: Bytes,
     pub notes: Vec<String>,
@@ -459,27 +661,55 @@ impl MatchReplaceStore {
 
     pub async fn replace_all(&self, rules: Vec<MatchReplaceRule>) -> Vec<MatchReplaceRule> {
         let mut current = self.rules.write().await;
-        *current = sanitize_match_replace_rules(rules);
+        let mut rules = sanitize_match_replace_rules(rules);
+        // A window saves the whole list with each change of one rule: a script
+        // that stays as it was, and on, keeps what is in its variables. The
+        // thread of any other ends with the last message that it has.
+        for rule in rules.iter_mut().filter(|rule| rule.script.is_some()) {
+            let same = current.iter().find(|old| {
+                (old.id, &old.replace) == (rule.id, &rule.replace)
+                    && old.is_enabled()
+                    && rule.is_enabled()
+            });
+            let same = same.and_then(|old| old.script.clone());
+            rule.script = Some(same.unwrap_or_default());
+        }
+        *current = rules;
         current.clone()
     }
 
-    /// The rules for a request to this host and path, and for its response.
-    pub async fn applying_to(&self, host: &str, path: &str) -> Vec<MatchReplaceRule> {
+    /// The rules for a request to this host and path.
+    pub async fn applying_to(
+        &self,
+        place: UsedIn,
+        host: &str,
+        path: &str,
+    ) -> Vec<MatchReplaceRule> {
+        self.applying_to_answer(place, host, path, path).await
+    }
+
+    /// The rules for the answer to a request. One that is a script is for it too
+    /// where it was for the request, whose path it can have changed since:
+    /// `came` is the path before that.
+    pub async fn applying_to_answer(
+        &self,
+        place: UsedIn,
+        host: &str,
+        path: &str,
+        came: &str,
+    ) -> Vec<MatchReplaceRule> {
         let rules = self.rules.read().await;
-        // `/login?next=/api/me` does not go to `/api/me`. An Intercept rule still
-        // reads the query, as one for `id=5` has to.
-        let alone = path.split('?').next().unwrap_or(path);
         let there = |rule: &&MatchReplaceRule| {
-            let part = &rule.path_pattern;
-            let path = if part.contains('?') { path } else { alone };
-            crate::scope::is_at(host, path, &rule.host_pattern, part)
+            let places = rule.used_in.as_ref();
+            places.is_none_or(|places| places.contains(&place))
+                && (rule.is_at(host, path) || rule.script.is_some() && rule.is_at(host, came))
         };
         rules.iter().filter(there).cloned().collect()
     }
 
-    pub async fn apply_request(&self, request: EditableRequest) -> AppliedRequest {
-        let rules = self.applying_to(&request.host, &request.path).await;
-        apply_request_rules(request, rules)
+    pub async fn apply_request(&self, place: UsedIn, request: EditableRequest) -> AppliedRequest {
+        let rules = self.applying_to(place, &request.host, &request.path).await;
+        apply_to_request(request, rules).await
     }
 
     pub async fn apply_response(&self, headers: HeaderMap, body: Bytes) -> AppliedResponse {
@@ -500,6 +730,7 @@ pub fn sanitize_match_replace_rules(rules: Vec<MatchReplaceRule>) -> Vec<MatchRe
         .into_iter()
         .map(|mut rule| {
             rule.normalize_restored_activation();
+            rule.normalize_script();
             rule
         })
         .filter(valid_restored_match_replace_rule)
@@ -556,6 +787,349 @@ fn reads_request_body(rules: &[MatchReplaceRule]) -> bool {
                 MatchReplaceTarget::Any | MatchReplaceTarget::Body
             )
     })
+}
+
+/// Each script by itself, and the rules between two of them together.
+fn in_order(rules: &[MatchReplaceRule]) -> impl Iterator<Item = &[MatchReplaceRule]> {
+    rules.chunk_by(|one, next| one.script.is_none() && next.script.is_none())
+}
+
+/// Runs rules on a request in the order of their list, the scripts among them.
+pub(crate) async fn apply_to_request(
+    request: EditableRequest,
+    rules: Vec<MatchReplaceRule>,
+) -> AppliedRequest {
+    let mut all = AppliedRequest {
+        request,
+        notes: Vec::new(),
+        traffic_changed: false,
+        annotations: RuleAnnotations::default(),
+        answer: None,
+    };
+    for rules in in_order(&rules) {
+        let [rule @ MatchReplaceRule {
+            script: Some(script),
+            ..
+        }] = rules
+        else {
+            let applied = apply_request_rules(all.request, rules.to_vec());
+            all.request = applied.request;
+            all.notes.extend(applied.notes);
+            all.annotations.add(applied.annotations);
+            continue;
+        };
+        if rule.is_enabled() {
+            // In a box, or each request without a script has room for one.
+            Box::pin(run_on_request(rule, script, &mut all)).await;
+        }
+        if all.answer.is_some() {
+            break;
+        }
+    }
+    all.traffic_changed = !all.notes.is_empty();
+    all
+}
+
+const PARTLY_THERE: &str = "only the first part of the body is there";
+
+/// A request as a script gets it, with its body opened, and whether it was
+/// compressed.
+pub(crate) fn as_a_script_reads_it(request: &EditableRequest) -> (script::Request, bool) {
+    let authority = request.host.parse::<http::uri::Authority>().ok();
+    let body = request.try_body_bytes().ok().map(Bytes::from);
+    let opened = (body
+        .as_ref()
+        .filter(|_| has_content_encoding(&request.headers)))
+    .and_then(|body| decode_content_encoding_records(&request.headers, body));
+    let is_opened = opened.is_some();
+    let usual = match &*request.scheme {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
+    let given = script::Request {
+        scheme: request.scheme.clone(),
+        host: (authority.as_ref())
+            .map_or(&*request.host, |it| it.host())
+            .into(),
+        port: authority.and_then(|it| it.port_u16()).or(usual),
+        method: request.method.clone(),
+        path: request.path.clone(),
+        headers: request.headers.clone(),
+        body: match opened.map(Bytes::from).or(body) {
+            Some(body) if !request.preview_truncated => Ok(body),
+            _ => Err(PARTLY_THERE),
+        },
+    };
+    (given, is_opened)
+}
+
+/// The body that a message has after a script: None where it stays as it came.
+/// One that came compressed is open where the script took the word for that away.
+fn body_after(
+    wrote: Option<Bytes>,
+    read: &std::result::Result<Bytes, &'static str>,
+    was_opened: bool,
+    headers: &[HeaderRecord],
+    notes: &mut Vec<String>,
+) -> Option<Bytes> {
+    let read = read.as_ref().ok();
+    let wrote = wrote.filter(|wrote| Some(wrote) != read);
+    let is_text = |body: &Bytes| std::str::from_utf8(body).is_ok();
+    if wrote.as_ref().is_some_and(|wrote| {
+        memchr::memmem::find(wrote, "\u{fffd}".as_bytes()).is_some()
+            && read.is_some_and(|read| !is_text(read))
+    }) {
+        let note = "The body was not UTF-8 text, and a script wrote it as text: bytes of it were lost. Its bytes are in `bytes`.";
+        notes.push(note.to_string());
+    }
+    wrote.or_else(|| {
+        let opens = was_opened && !has_content_encoding(headers);
+        read.filter(|_| opens).cloned()
+    })
+}
+
+fn lengths(headers: &[HeaderRecord]) -> Vec<&str> {
+    let lengths = headers.iter().filter(|it| is_content_length(&it.name));
+    lengths.map(|it| &*it.value).collect()
+}
+
+async fn run_on_request(rule: &MatchReplaceRule, script: &Script, all: &mut AppliedRequest) {
+    let request = &mut all.request;
+    let is_grpc = (request.headers.iter())
+        .any(|header| is_content_type(&header.name) && is_grpc(header.value.as_bytes()));
+    if is_grpc || crate::proxy::is_websocket_upgrade_editable(request) {
+        let note = format!(
+            "{} did not run: a script leaves WebSocket and gRPC alone.",
+            rule.script_name()
+        );
+        all.annotations.notes.push(note);
+        return;
+    }
+    let (asked, was_opened) = as_a_script_reads_it(request);
+    let read = asked.body.clone();
+    let annotations = &mut all.annotations;
+    let Some(done) = rule.run_script(script, asked, None, annotations).await else {
+        return;
+    };
+    let message = match done {
+        Done::Goes(message) => message,
+        Done::Reply(script::Message {
+            status,
+            headers,
+            body,
+            ..
+        }) => {
+            rule.annotate_as_script("request", annotations);
+            all.answer = Some(Answer {
+                rule: rule.script_name().to_string(),
+                reply: Some(Reply {
+                    status: StatusCode::from_u16(status).unwrap_or_default(),
+                    headers: header_map(headers),
+                    body: body.unwrap_or_default(),
+                }),
+            });
+            return;
+        }
+        Done::Drop => {
+            rule.annotate_as_script("request", annotations);
+            all.answer = Some(Answer {
+                rule: rule.script_name().to_string(),
+                reply: None,
+            });
+            return;
+        }
+    };
+    let mut headers = message.headers;
+    let notes = &mut annotations.notes;
+    let body = body_after(message.body, &read, was_opened, &headers, notes);
+    let same = (&message.method, &message.path, &headers)
+        == (&request.method, &request.path, &request.headers);
+    if same && body.is_none() {
+        return;
+    }
+    let length_changed = lengths(&headers) != lengths(&request.headers);
+    (request.method, request.path) = (message.method, message.path);
+    if let Some(body) = &body {
+        if was_opened {
+            strip_content_encoding_records(&mut headers);
+        }
+        let framed = |it: &HeaderRecord| {
+            is_content_length(&it.name) || it.name.eq_ignore_ascii_case("transfer-encoding")
+        };
+        if !body.is_empty() && !headers.iter().any(framed) {
+            headers.push(HeaderRecord {
+                name: "Content-Length".to_string(),
+                value: String::new(),
+            });
+        }
+        (request.body, request.body_encoding) = match std::str::from_utf8(body) {
+            Ok(text) => (text.to_string(), BodyEncoding::Utf8),
+            Err(_) => (STANDARD.encode(body), BodyEncoding::Base64),
+        };
+    }
+    request.headers = headers;
+    if body.is_some() || length_changed {
+        if let Ok(body) = request.try_body_bytes() {
+            normalize_content_length_records(&mut request.headers, body.len());
+        }
+    }
+    rule.annotate_as_script("request", annotations);
+    all.notes.push(script_note(rule, "request"));
+}
+
+fn script_note(rule: &MatchReplaceRule, stage: &str) -> String {
+    let name = rule.script_name();
+    format!("Replace rule applied to the {stage}: {name}")
+}
+
+/// The names of the scripts that are on and have a function for the answer.
+pub(crate) async fn scripts_for_responses(rules: &[MatchReplaceRule]) -> Vec<&str> {
+    let mut names = Vec::new();
+    for rule in rules.iter().filter(|rule| rule.is_enabled()) {
+        let Some(script) = &rule.script else { continue };
+        let engine = Box::pin(script.engine(&rule.replace)).await;
+        if engine.is_ok_and(|it| it.on_response) {
+            names.push(rule.script_name());
+        }
+    }
+    names
+}
+
+/// Why one of them did not run. `waited` is how long its end was waited for, if
+/// that is the reason.
+pub(crate) fn script_left_out_note(name: &str, waited: Option<Duration>) -> String {
+    let why = match waited {
+        Some(waited) => format!(
+            "it had not ended after {} s and was passed on as it arrived",
+            waited.as_secs()
+        ),
+        None => "it was passed on as it arrived".to_string(),
+    };
+    format!("{name} did not run on the response: {why}.")
+}
+
+/// An answer whose body is there, for `apply_to_response`.
+pub(crate) struct WholeResponse<'a> {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+    /// Whether all of the body is there: a script reads no part of one.
+    pub is_whole: bool,
+    /// What was sent for it, as a script gets it.
+    pub request: Option<script::Request>,
+    /// Whether an answer with this status has no body.
+    pub is_bodyless: &'a (dyn Fn(StatusCode) -> bool + Sync),
+}
+
+/// Runs rules on an answer in the order of their list, the scripts among them.
+pub(crate) async fn apply_to_response(
+    response: WholeResponse<'_>,
+    rules: Vec<MatchReplaceRule>,
+) -> AppliedResponse {
+    let WholeResponse {
+        mut status,
+        headers,
+        body,
+        is_whole,
+        request,
+        is_bodyless,
+    } = response;
+    let mut all = AppliedResponse {
+        status: None,
+        headers,
+        body,
+        notes: Vec::new(),
+        traffic_changed: false,
+        annotations: RuleAnnotations::default(),
+    };
+    for rules in in_order(&rules) {
+        let [rule @ MatchReplaceRule {
+            script: Some(script),
+            ..
+        }] = rules
+        else {
+            let applied = apply_response_rules_with_bodyless(
+                all.headers,
+                all.body,
+                rules.to_vec(),
+                is_bodyless(status),
+            );
+            (all.headers, all.body) = (applied.headers, applied.body);
+            all.notes.extend(applied.notes);
+            all.annotations.add(applied.annotations);
+            continue;
+        };
+        let Some(request) = request.as_ref().filter(|_| rule.is_enabled()) else {
+            continue;
+        };
+        Box::pin(run_on_response(
+            rule, script, request, status, is_whole, &mut all,
+        ))
+        .await;
+        status = all.status.unwrap_or(status);
+        if is_bodyless(status) {
+            all.body.clear();
+        }
+    }
+    all.traffic_changed = !all.notes.is_empty();
+    all
+}
+
+async fn run_on_response(
+    rule: &MatchReplaceRule,
+    script: &Script,
+    request: &script::Request,
+    status: StatusCode,
+    is_whole: bool,
+    all: &mut AppliedResponse,
+) {
+    let content_type = all.headers.get(http::header::CONTENT_TYPE);
+    if content_type.is_some_and(|it| is_grpc(it.as_bytes())) {
+        return;
+    }
+    let came = header_records(all.headers.clone());
+    let opened = decode_content_encoding(&all.headers, &all.body).map(Bytes::from);
+    let was_opened = opened.is_some();
+    let read = match is_whole {
+        true => Ok(opened.unwrap_or_else(|| all.body.clone())),
+        false => Err(PARTLY_THERE),
+    };
+    let response = script::Response {
+        status: status.as_u16(),
+        headers: came.clone(),
+        body: read.clone(),
+    };
+    let annotations = &mut all.annotations;
+    let ran = rule.run_script(script, request.clone(), Some(response), annotations);
+    let Some(Done::Goes(message)) = ran.await else {
+        return;
+    };
+    let (mut headers, notes) = (message.headers, &mut annotations.notes);
+    let body = body_after(message.body, &read, was_opened, &headers, notes);
+    let new = StatusCode::from_u16(message.status).unwrap_or(status);
+    if (new, &headers) == (status, &came) && body.is_none() {
+        return;
+    }
+    // The bytes of a header that the script left alone may be no text.
+    let values: Vec<_> = all.headers.values().cloned().collect();
+    let mut raw: Vec<_> = (message.places.iter())
+        .map(|place| values.get((*place)?).cloned())
+        .collect();
+    let length_changed = lengths(&headers) != lengths(&came);
+    if let Some(body) = body {
+        if was_opened {
+            strip_content_encoding_records_with_raw(&mut headers, &mut raw);
+        }
+        all.body = body;
+        normalize_content_length_records_with_raw(&mut headers, &mut raw, all.body.len());
+    } else if length_changed {
+        normalize_content_length_records_with_raw(&mut headers, &mut raw, all.body.len());
+    }
+    all.headers = header_map_preserving_raw(headers, raw);
+    all.status = (new != status).then_some(new).or(all.status);
+    rule.annotate_as_script("response", annotations);
+    all.notes.push(script_note(rule, "response"));
 }
 
 fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -> AppliedRequest {
@@ -747,6 +1321,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
         traffic_changed: !notes.is_empty(),
         notes,
         annotations: annotations.finish(),
+        answer: None,
     }
 }
 
@@ -773,6 +1348,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     });
     if !has_active_response_rule {
         return AppliedResponse {
+            status: None,
             headers,
             body,
             traffic_changed: false,
@@ -944,6 +1520,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
     };
 
     AppliedResponse {
+        status: None,
         headers: final_headers,
         body,
         traffic_changed: !notes.is_empty(),
@@ -1298,6 +1875,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         }
     }
 
@@ -1721,6 +2300,307 @@ mod tests {
         assert!(read.replacement_enabled());
     }
 
+    /// The rule of 0.5.5, which knows addresses, and how it read and wrote them.
+    #[derive(Serialize, Deserialize)]
+    struct RuleOf055 {
+        #[serde(flatten)]
+        rule: RuleWithoutCondition,
+        #[serde(default)]
+        host_pattern: String,
+        #[serde(default)]
+        path_pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conditional_enabled: Option<bool>,
+    }
+
+    impl RuleOf055 {
+        fn has_address(&self) -> bool {
+            !self.host_pattern.is_empty() || !self.path_pattern.is_empty()
+        }
+
+        fn is_on(&self) -> bool {
+            let on = (self.rule.annotation_only_enabled).unwrap_or(self.rule.rule.enabled);
+            on || self.conditional_enabled == Some(true) && self.has_address()
+        }
+    }
+
+    // It would run a script as a rule that finds nothing, and a rule for Replay
+    // on all that a browser sends.
+    #[test]
+    fn a_script_or_a_rule_for_some_places_is_off_for_a_version_that_knows_neither() {
+        let plain = replacing_rule(MatchReplaceScope::Request, "old", "new");
+        let script = MatchReplaceRule {
+            script: Some(Script::default()),
+            target: MatchReplaceTarget::Any,
+            ..replacing_rule(MatchReplaceScope::Request, "", "function onRequest() {}")
+        };
+        let noting = annotation_rule(MatchReplaceScope::Response, MatchReplaceTarget::Body);
+        for (rule, used_in) in [
+            (&script, None),
+            (&script, Some(vec![UsedIn::Proxy, UsedIn::Checks])),
+            (&plain, Some(vec![UsedIn::Replay])),
+            (&noting, Some(vec![UsedIn::Fuzzer])),
+        ] {
+            for (host, on) in [
+                ("", true),
+                ("", false),
+                ("example.com", true),
+                ("example.com", false),
+            ] {
+                let mut rule = MatchReplaceRule {
+                    host_pattern: host.into(),
+                    used_in: used_in.clone(),
+                    ..rule.clone()
+                };
+                match &mut rule.annotation_only_enabled {
+                    Some(enabled) => *enabled = on,
+                    None => rule.enabled = on,
+                }
+                let saved = serde_json::to_string(&rule).unwrap();
+                let old: LegacyRule = serde_json::from_str(&saved).unwrap();
+                assert!(!old.enabled, "{saved}");
+                let old: RuleOf055 = serde_json::from_str(&saved).unwrap();
+                assert!(!old.is_on(), "{saved}");
+
+                // It saves the code, and not what makes it a script: still off.
+                let again = serde_json::to_string(&old).unwrap();
+                let again: MatchReplaceRule = serde_json::from_str(&again).unwrap();
+                assert!(!again.is_enabled() && again.script.is_none(), "{saved}");
+                assert_eq!(again.replace, rule.replace);
+
+                let read: MatchReplaceRule = serde_json::from_str(&saved).unwrap();
+                assert_eq!(read.is_enabled(), on, "{saved}");
+                assert_eq!(read.script.is_some(), rule.script.is_some());
+                assert_eq!(read.used_in, rule.used_in);
+                assert_eq!(serde_json::to_string(&read).unwrap(), saved);
+            }
+        }
+        // All four are everywhere, and a rule without the field is too.
+        let all = MatchReplaceRule {
+            used_in: Some(UsedIn::ALL.to_vec()),
+            ..plain.clone()
+        };
+        let same = |rule| serde_json::to_value(rule).unwrap();
+        assert_eq!(same(&all), same(&plain));
+        assert_eq!(same(&plain).get("used_in"), None);
+        // A writer that says `enabled` means it.
+        let mut written = same(&script);
+        written["enabled"] = true.into();
+        written.as_object_mut().unwrap().remove("placed_enabled");
+        let read: MatchReplaceRule = serde_json::from_value(written).unwrap();
+        assert!(read.replacement_enabled());
+    }
+
+    #[tokio::test]
+    async fn a_rule_is_for_the_places_it_names() {
+        let rule = MatchReplaceRule {
+            used_in: Some(vec![UsedIn::Replay, UsedIn::Checks]),
+            ..replacing_rule(MatchReplaceScope::Request, "old", "new")
+        };
+        let store = MatchReplaceStore::from_rules(vec![rule]);
+        for place in UsedIn::ALL {
+            let rules = store.applying_to(place, "example.com", "/").await;
+            let there = matches!(place, UsedIn::Replay | UsedIn::Checks);
+            assert_eq!(rules.len(), usize::from(there), "{place:?}");
+        }
+    }
+
+    fn script_rule(code: &str) -> MatchReplaceRule {
+        MatchReplaceRule {
+            description: String::new(),
+            target: MatchReplaceTarget::Any,
+            script: Some(Script::default()),
+            ..replacing_rule(MatchReplaceScope::Request, "", code)
+        }
+    }
+
+    fn post(headers: &[(&str, &str)], body: &[u8]) -> EditableRequest {
+        let headers = headers.iter().map(|(name, value)| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+        EditableRequest {
+            scheme: "https".into(),
+            host: "example.com".into(),
+            method: "POST".into(),
+            path: "/pay".into(),
+            headers: headers.collect(),
+            body: STANDARD.encode(body),
+            body_encoding: BodyEncoding::Base64,
+            preview_truncated: false,
+        }
+    }
+
+    fn lines(headers: &[HeaderRecord]) -> Vec<String> {
+        let lines = headers
+            .iter()
+            .map(|it| format!("{}: {}", it.name, it.value));
+        lines.collect()
+    }
+
+    #[tokio::test]
+    async fn scripts_run_among_the_rules_in_the_order_of_the_list() {
+        let plain = |search, replace| replacing_rule(MatchReplaceScope::Request, search, replace);
+        let rules = vec![
+            plain("one", "two"),
+            script_rule("function onRequest(request) { request.body = request.body.replace('two', 'three'); }"),
+            plain("three", "four"),
+            MatchReplaceRule {
+                enabled: false,
+                ..script_rule("function onRequest(request) { request.body = 'off'; }")
+            },
+            script_rule("function onRequest(request) { request.body = request.body.replace('four', 'five'); }"),
+        ];
+        let headers = [("Content-Encoding", "gzip"), ("Content-Length", "99")];
+        let applied = apply_to_request(post(&headers, &gzip(b"one")), rules).await;
+        assert_eq!(applied.request.body, "five");
+        assert_eq!(lines(&applied.request.headers), ["Content-Length: 4"]);
+        assert_eq!(applied.notes.len(), 4);
+        assert_eq!(
+            applied.notes[1],
+            "Replace rule applied to the request: Script"
+        );
+        assert!(applied.traffic_changed && applied.annotations.notes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_script_changes_no_more_of_a_request_than_it_wrote() {
+        let run = |code: &str, request: EditableRequest| {
+            apply_to_request(request, vec![script_rule(code)])
+        };
+        // A header alone: the body stays compressed, and a wrong length wrong.
+        let headers = [("Content-Encoding", "gzip"), ("Content-Length", "99")];
+        let packed = gzip(b"one");
+        let code = "function onRequest(request) { request.headers['X-A'] = request.body; }";
+        let applied = run(code, post(&headers, &packed)).await;
+        assert_eq!(applied.request.body_bytes(), packed);
+        let expected = ["Content-Encoding: gzip", "Content-Length: 99", "X-A: one"];
+        assert_eq!(lines(&applied.request.headers), expected);
+        // Without the word for its compression it goes out open.
+        let code = "function onRequest(request) { delete request.headers['content-encoding']; }";
+        let applied = run(code, post(&headers[..1], &packed)).await;
+        assert_eq!(applied.request.body, "one");
+        // A body where there was none gets its length.
+        let code = "function onRequest(request) { request.body = '한'; }";
+        let applied = run(code, post(&[("Host", "example.com")], b"")).await;
+        let expected = ["Host: example.com", "Content-Length: 3"];
+        assert_eq!(lines(&applied.request.headers), expected);
+        // Nothing written: no note, and no original beside it.
+        let code = "function onRequest(request) { request.body; }";
+        let applied = run(code, post(&headers, b"\xff\x00")).await;
+        assert!(!applied.traffic_changed && applied.annotations.notes.is_empty());
+        assert_eq!(applied.request, post(&headers, b"\xff\x00"));
+        // Bytes that are no text are lost where a script writes them as text.
+        let code = "function onRequest(request) { request.body += '!'; }";
+        let applied = run(code, post(&[], b"\xff")).await;
+        assert!(applied.annotations.notes[0].starts_with("The body was not UTF-8 text"));
+
+        for (name, value) in [
+            ("Content-Type", "application/grpc+proto"),
+            ("Upgrade", "websocket"),
+        ] {
+            let headers = [(name, value), ("Connection", "Upgrade")];
+            let code = "function onRequest(request) { request.path = '/x'; }";
+            let applied = run(code, post(&headers, b"")).await;
+            assert_eq!(applied.request.path, "/pay", "{value}");
+            let note = "Script did not run: a script leaves WebSocket and gRPC alone.";
+            assert_eq!(applied.annotations.notes, [note]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_script_that_fails_leaves_the_message_and_says_why_in_the_row() {
+        let failing = MatchReplaceRule {
+            description: "Sign".into(),
+            annotation_note: Some("signed".into()),
+            annotation_color: Some("red".into()),
+            ..script_rule("function onRequest(request) {\n console.log('at', 1);\n request.path = '/x'; JSON.parse(request.body);\n}")
+        };
+        let applied = apply_to_request(post(&[], b"secret"), vec![failing.clone()]).await;
+        assert_eq!(applied.request.path, "/pay");
+        assert!(!applied.traffic_changed && applied.annotations.color.is_none());
+        let notes = &applied.annotations.notes;
+        assert_eq!(notes[0], "Sign wrote at the request: at 1");
+        let why = "Replace rule failed on the request: Sign: line 3: SyntaxError: ";
+        assert!(notes[1].starts_with(why), "{notes:?}");
+        let run = &applied.annotations.scripts[0];
+        assert_eq!((&*run.rule, &*run.output), ("Sign", "at 1"));
+        assert!(run.error.as_ref().unwrap().starts_with("line 3: "));
+
+        let applied = apply_to_request(post(&[], b"{}"), vec![failing]).await;
+        assert_eq!(applied.request.path, "/x");
+        assert_eq!(applied.annotations.notes[1], "Rule (request): signed");
+        assert_eq!(applied.annotations.color.as_deref(), Some("red"));
+    }
+
+    #[tokio::test]
+    async fn a_script_changes_an_answer_and_leaves_the_bytes_of_its_other_headers() {
+        let code = "function onResponse(response, request) { response.status = 200; response.headers['X-Path'] = request.path; if (response.body) response.body += '!'; }";
+        let mut headers = HeaderMap::new();
+        headers.insert("x-raw", http::HeaderValue::from_bytes(b"\xff").unwrap());
+        headers.insert("content-encoding", "gzip".parse().unwrap());
+        headers.insert("content-length", "99".parse().unwrap());
+        let (asked, _) = as_a_script_reads_it(&post(&[], b""));
+        for (status, body, expected, length) in [
+            (403, gzip(b"one"), &b"one!"[..], "4"),
+            (304, Vec::new(), b"", "99"),
+        ] {
+            let whole = WholeResponse {
+                status: StatusCode::from_u16(status).unwrap(),
+                headers: headers.clone(),
+                body: body.into(),
+                is_whole: true,
+                request: Some(asked.clone()),
+                is_bodyless: &|status| status == StatusCode::NOT_MODIFIED,
+            };
+            let applied = apply_to_response(whole, vec![script_rule(code)]).await;
+            assert_eq!(applied.status, Some(StatusCode::OK));
+            assert_eq!(applied.body, expected);
+            assert_eq!(applied.headers["x-raw"].as_bytes(), b"\xff");
+            assert_eq!(applied.headers["x-path"], "/pay");
+            assert_eq!(applied.headers["content-length"], length);
+            assert_eq!(
+                applied.notes,
+                ["Replace rule applied to the response: Script"]
+            );
+        }
+        let rules = [script_rule(code)];
+        assert_eq!(scripts_for_responses(&rules).await, ["Script"]);
+        let rules = [script_rule("function onRequest() {}")];
+        assert!(scripts_for_responses(&rules).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn variables_of_a_script_outlive_a_save_of_other_rules() {
+        let rule =
+            script_rule("let n = 0; function onRequest(request) { request.path = '/' + ++n; }");
+        let store = MatchReplaceStore::from_rules(vec![rule]);
+        let path = || async {
+            let applied = store.apply_request(UsedIn::Proxy, post(&[], b"")).await;
+            applied.request.path
+        };
+        assert_eq!((&*path().await, &*path().await), ("/1", "/2"));
+        // As a window sends them: the JSON of the whole list, with one more.
+        let as_sent = |rules: &[MatchReplaceRule]| -> Vec<MatchReplaceRule> {
+            serde_json::from_value(serde_json::to_value(rules).unwrap()).unwrap()
+        };
+        let mut rules = as_sent(&store.snapshot().await);
+        rules.push(replacing_rule(MatchReplaceScope::Request, "a", "b"));
+        store.replace_all(rules).await;
+        assert_eq!(path().await, "/3");
+        // Its code is another, or it was off in between: from the beginning.
+        let mut rules = as_sent(&store.snapshot().await);
+        rules[0].replace.push(' ');
+        store.replace_all(rules).await;
+        assert_eq!(path().await, "/1");
+        for on in [false, true] {
+            let mut rules = as_sent(&store.snapshot().await);
+            rules[0].enabled = on;
+            store.replace_all(rules).await;
+        }
+        assert_eq!(path().await, "/1");
+    }
+
     #[tokio::test]
     async fn a_rule_is_for_the_requests_of_its_host_and_path() {
         for (host, path, there) in [
@@ -1739,7 +2619,11 @@ mod tests {
             (rule.host_pattern, rule.path_pattern) = (host.into(), path.into());
             let store = MatchReplaceStore::from_rules(vec![rule]);
             let rules = store
-                .applying_to("shop.example.com:8443", "/api/me?full=1&next=/login")
+                .applying_to(
+                    UsedIn::Proxy,
+                    "shop.example.com:8443",
+                    "/api/me?full=1&next=/login",
+                )
                 .await;
             assert_eq!(rules.len(), usize::from(there), "{host} {path}");
         }
@@ -2089,6 +2973,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert("content-encoding", "gzip".parse().unwrap());
@@ -2166,6 +3052,8 @@ mod tests {
             case_sensitive: false,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         }
     }
 
@@ -2215,23 +3103,28 @@ mod tests {
                 case_sensitive: false,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
         let applied = store
-            .apply_request(EditableRequest {
-                scheme: "https".to_string(),
-                host: "example.com".to_string(),
-                method: "GET".to_string(),
-                path: "/api/example.com".to_string(),
-                headers: vec![HeaderRecord {
-                    name: "host".to_string(),
-                    value: "example.com".to_string(),
-                }],
-                body: "hello example.com".to_string(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            })
+            .apply_request(
+                UsedIn::Proxy,
+                EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "GET".to_string(),
+                    path: "/api/example.com".to_string(),
+                    headers: vec![HeaderRecord {
+                        name: "host".to_string(),
+                        value: "example.com".to_string(),
+                    }],
+                    body: "hello example.com".to_string(),
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                },
+            )
             .await;
 
         assert_eq!(applied.request.host, "example.com");
@@ -2260,23 +3153,28 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
         let applied = store
-            .apply_request(EditableRequest {
-                scheme: "https".to_string(),
-                host: "example.com".to_string(),
-                method: "POST".to_string(),
-                path: "/".to_string(),
-                headers: vec![HeaderRecord {
-                    name: "Content-Length".to_string(),
-                    value: "4".to_string(),
-                }],
-                body: "tiny".to_string(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            })
+            .apply_request(
+                UsedIn::Proxy,
+                EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/".to_string(),
+                    headers: vec![HeaderRecord {
+                        name: "Content-Length".to_string(),
+                        value: "4".to_string(),
+                    }],
+                    body: "tiny".to_string(),
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                },
+            )
             .await;
 
         assert_eq!(applied.request.body, "larger-body");
@@ -2310,30 +3208,35 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
         let compressed = gzip(b"tiny");
         let applied = store
-            .apply_request(EditableRequest {
-                scheme: "https".to_string(),
-                host: "example.com".to_string(),
-                method: "POST".to_string(),
-                path: "/".to_string(),
-                headers: vec![
-                    HeaderRecord {
-                        name: "Content-Encoding".to_string(),
-                        value: "gzip".to_string(),
-                    },
-                    HeaderRecord {
-                        name: "Content-Length".to_string(),
-                        value: compressed.len().to_string(),
-                    },
-                ],
-                body: STANDARD.encode(&compressed),
-                body_encoding: BodyEncoding::Base64,
-                preview_truncated: false,
-            })
+            .apply_request(
+                UsedIn::Proxy,
+                EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/".to_string(),
+                    headers: vec![
+                        HeaderRecord {
+                            name: "Content-Encoding".to_string(),
+                            value: "gzip".to_string(),
+                        },
+                        HeaderRecord {
+                            name: "Content-Length".to_string(),
+                            value: compressed.len().to_string(),
+                        },
+                    ],
+                    body: STANDARD.encode(&compressed),
+                    body_encoding: BodyEncoding::Base64,
+                    preview_truncated: false,
+                },
+            )
             .await;
 
         assert_eq!(applied.request.body, "larger-body");
@@ -2374,30 +3277,35 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
         let compressed = gzip(b"tiny");
         let applied = store
-            .apply_request(EditableRequest {
-                scheme: "https".to_string(),
-                host: "example.com".to_string(),
-                method: "POST".to_string(),
-                path: "/".to_string(),
-                headers: vec![
-                    HeaderRecord {
-                        name: "Content-Encoding".to_string(),
-                        value: "gzip".to_string(),
-                    },
-                    HeaderRecord {
-                        name: "Content-Length".to_string(),
-                        value: compressed.len().to_string(),
-                    },
-                ],
-                body: STANDARD.encode(&compressed),
-                body_encoding: BodyEncoding::Base64,
-                preview_truncated: false,
-            })
+            .apply_request(
+                UsedIn::Proxy,
+                EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/".to_string(),
+                    headers: vec![
+                        HeaderRecord {
+                            name: "Content-Encoding".to_string(),
+                            value: "gzip".to_string(),
+                        },
+                        HeaderRecord {
+                            name: "Content-Length".to_string(),
+                            value: compressed.len().to_string(),
+                        },
+                    ],
+                    body: STANDARD.encode(&compressed),
+                    body_encoding: BodyEncoding::Base64,
+                    preview_truncated: false,
+                },
+            )
             .await;
 
         assert_eq!(applied.request.body_encoding, BodyEncoding::Base64);
@@ -2433,23 +3341,28 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
         let applied = store
-            .apply_request(EditableRequest {
-                scheme: "https".to_string(),
-                host: "example.com".to_string(),
-                method: "POST".to_string(),
-                path: "/".to_string(),
-                headers: vec![HeaderRecord {
-                    name: "Content-Length".to_string(),
-                    value: "4".to_string(),
-                }],
-                body: "body".to_string(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            })
+            .apply_request(
+                UsedIn::Proxy,
+                EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "POST".to_string(),
+                    path: "/".to_string(),
+                    headers: vec![HeaderRecord {
+                        name: "Content-Length".to_string(),
+                        value: "4".to_string(),
+                    }],
+                    body: "body".to_string(),
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                },
+            )
             .await;
 
         assert_eq!(
@@ -2483,23 +3396,28 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
         let applied = store
-            .apply_request(EditableRequest {
-                scheme: "https".to_string(),
-                host: "example.com".to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: vec![HeaderRecord {
-                    name: "X-Test".to_string(),
-                    value: "kept".to_string(),
-                }],
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            })
+            .apply_request(
+                UsedIn::Proxy,
+                EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "GET".to_string(),
+                    path: "/".to_string(),
+                    headers: vec![HeaderRecord {
+                        name: "X-Test".to_string(),
+                        value: "kept".to_string(),
+                    }],
+                    body: String::new(),
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                },
+            )
             .await;
 
         assert_eq!(applied.request.headers[0].name, "X-Test");
@@ -2525,6 +3443,8 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
@@ -2557,6 +3477,8 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
@@ -2590,6 +3512,8 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
@@ -2627,6 +3551,8 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
@@ -2664,6 +3590,8 @@ mod tests {
                 case_sensitive: true,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             }])
             .await;
 
@@ -2704,6 +3632,8 @@ mod tests {
             case_sensitive: true,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
         }];
         let mut headers = HeaderMap::new();
         headers.insert("x-orig", "orig-one".parse().unwrap());
@@ -2757,6 +3687,8 @@ mod tests {
             case_sensitive: false,
             host_pattern: String::new(),
             path_pattern: String::new(),
+            script: None,
+            used_in: None,
             annotation_only_enabled: Some(true),
             annotation_note: Some("matched".to_string()),
             annotation_color: Some("blue".to_string()),
@@ -2797,6 +3729,8 @@ mod tests {
                     case_sensitive: true,
                     host_pattern: String::new(),
                     path_pattern: String::new(),
+                    script: None,
+                    used_in: None,
                     annotation_only_enabled: None,
                     annotation_note: None,
                     annotation_color: None,
@@ -2813,6 +3747,8 @@ mod tests {
                     case_sensitive: true,
                     host_pattern: String::new(),
                     path_pattern: String::new(),
+                    script: None,
+                    used_in: None,
                     annotation_only_enabled: None,
                     annotation_note: None,
                     annotation_color: None,

@@ -160,36 +160,19 @@ pub(crate) fn secrets_to_hide(
     secrets
 }
 
-/// A password or a token in the variables of GraphQL, whose own names tell nothing.
+/// A password or a token in the variables of GraphQL, whose own names tell nothing. The
+/// query can stand in the address, and they in the body.
 fn of_graphql(asks: &EditableRequest) -> Vec<Secret> {
-    // Some send the variables of a JSON body as a text.
-    #[derive(Deserialize)]
-    struct WithText {
-        query: Value,
-        variables: String,
-    }
-    let in_one =
-        |query: Value, variables: &str| format!(r#"{{"query":{query},"variables":{variables}}}"#);
-    let query = asks.path.split_once('?').map(|(_, query)| query);
-    let form = asks.has_form_body().then_some(&*asks.body);
-    let in_pairs = query.into_iter().chain(form).map(|text| {
-        let pairs: HashMap<_, _> = url::form_urlencoded::parse(text.as_bytes()).collect();
-        let of = |name: &str| pairs.get(name).map_or("", |it| &**it);
-        in_one(of("query").into(), of("variables"))
+    let text = format!("{}\n{}", asks.path, asks.body);
+    let all = variables(&text).into_iter().filter_map(|(name, at)| {
+        let value = &text[at];
+        // In a text of JSON it is written for both.
+        let value = from_str(&format!("\"{value}\"")).unwrap_or(value.to_string());
+        let is_a_word = matches!(&*value, "" | "true" | "false" | "null");
+        let is_one = !is_a_word && (is_of_an_account(&name) || tells(&name, &value, false));
+        is_one.then(|| to_hide(value))
     });
-    let with_text = from_str::<WithText>(&asks.body).ok();
-    let with_text = with_text.map(|it| in_one(it.query, &it.variables));
-    let mut secrets = Vec::new();
-    for text in in_pairs.chain(with_text).chain([asks.body.clone()]) {
-        for (name, at) in variables(&text) {
-            let value = &text[at];
-            let is_a_word = matches!(value, "" | "true" | "false" | "null");
-            if !is_a_word && (is_of_an_account(&name) || tells(&name, value, false)) {
-                secrets.push(to_hide(value.into()));
-            }
-        }
-    }
-    secrets
+    all.collect()
 }
 
 /// The password in `Authorization: Basic`, which a page can say again as it is.
@@ -442,6 +425,7 @@ pub(super) struct Accounts<'a> {
     pub is_xml: bool,
     /// The fields for a password in the page that the request came from.
     pub fields: &'a HashSet<String>,
+    pub given: &'a Given,
 }
 
 impl Accounts<'_> {
@@ -466,22 +450,35 @@ impl Accounts<'_> {
         }
     }
 
-    /// Whether it can be a code by its digits, under a name that says no other number.
+    /// Whether it can be a code by its digits, under a name that says no other number. Nor does
+    /// each thing that a query gives it to.
     pub(super) fn has_digits(&self, it: &Input) -> bool {
         let is_one = self.writes && (4..=8).contains(&it.value.len()) && it.is_number();
-        is_one && it.part != Part::Path && !has_a_word(&it.name, NUMBERS)
+        if !is_one || it.part == Part::Path || has_a_word(&it.name, NUMBERS) {
+            return false;
+        }
+        let mut given = self.given.named(it).skip(1).peekable();
+        given.peek().is_none() || !given.all(|it| has_a_word(&it.name, NUMBERS))
     }
 
     /// Those that a value is or has in it.
     pub(super) fn held(&self, it: &Input, deep: usize) -> Vec<Input> {
-        if self.counts(it) {
+        if self.given.named(it).any(|it| self.counts(&it)) {
             return vec![it.clone()];
         }
         if deep == 0 {
             return Vec::new();
         }
-        let all = read(&it.value, self.is_graphql);
-        let all = all.iter().flat_map(|inner| self.held(inner, deep - 1));
+        let all = read(&it.value, self.is_graphql).into_iter();
+        let all = all.flat_map(|inner| {
+            let held = self.held(&inner, deep - 1);
+            // Variables of GraphQL that are a text, or stand in an address or a form.
+            let name = format!("{}.{}", it.name, inner.name);
+            match held.is_empty() && name.contains("variables.") {
+                true => self.held(&Input { name, ..inner }, 0),
+                false => held,
+            }
+        });
         // Each has the whole text once more.
         all.take(MOST_VALUES).collect()
     }
@@ -492,18 +489,20 @@ impl Accounts<'_> {
         found: &[Input],
         signs_in: bool,
     ) -> Vec<Secret> {
-        let all = found.iter().flat_map(|it| self.held(it, DEEP));
+        let all = found.iter().chain(&self.given.defaults);
+        let all = all.flat_map(|it| self.held(it, DEEP));
         let mut all: Vec<_> = all.take(MOST_VALUES).collect();
         // In a sign-in each value that is neither the user nor a choice can be one, under
         // whatever name.
         if signs_in && all.is_empty() {
+            let says = |it: Cow<Input>| {
+                let alone = own_name(&it, self.is_xml);
+                names_the_user(&it.name) || chooses(alone) || is_secret(alone, &it.value)
+            };
             let is_one = |it: &&Input| {
-                let alone = own_name(it, self.is_xml);
                 (matches!(it.part, Part::Form | Part::Json | Part::Xml(_)) || it.is_number())
                     && it.part != Part::Path
-                    && !names_the_user(&it.name)
-                    && !chooses(alone)
-                    && !is_secret(alone, &it.value)
+                    && !self.given.named(it).any(says)
                     && !matches!(&*it.value, "" | "0" | "1" | "true" | "false")
             };
             let mut ones: Vec<_> = found.iter().filter(is_one).collect();
@@ -513,17 +512,20 @@ impl Accounts<'_> {
             }
             all.extend(ones.into_iter().take(MOST_VALUES).cloned());
         }
-        let secret = |name: String, value: String, is_a_users: bool| Secret {
-            // Many call a password `secretkey`.
-            locks: is_a_users || !is_a_key(&name),
+        let is_a_users = signs_in || self.has_user;
+        // Many call a password `secretkey`.
+        let locks = |it: Cow<Input>| self.counts(&it) && !is_a_key(&it.name);
+        let all = all.into_iter().map(|it| Secret {
+            locks: is_a_users || self.given.named(&it).any(locks),
+            name: it.name,
+            value: it.value,
+        });
+        let in_headers = headers.iter().filter_map(in_a_header);
+        let in_headers = in_headers.map(|(name, value)| Secret {
+            locks: !is_a_key(&name),
             name,
             value,
-        };
-        let is_a_users = signs_in || self.has_user;
-        let all = all.into_iter();
-        let all = all.map(|it| secret(it.name, it.value, is_a_users));
-        let in_headers = headers.iter().filter_map(in_a_header);
-        let in_headers = in_headers.map(|(name, value)| secret(name, value, false));
+        });
         let mut secrets: Vec<_> = all.chain(in_headers).collect();
         let is_one = |it: &&Input| it.part != Part::Raw && self.has_digits(it);
         // Beside a user it is more likely a PIN. Else it can be the number of an order, so no

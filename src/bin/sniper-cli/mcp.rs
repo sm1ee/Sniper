@@ -10,13 +10,17 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Range,
     sync::{Arc, LazyLock, Mutex},
 };
 
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, from_its_key, in_headers, named, tells, Text, CUT, SHORTEST},
+        hidden::{
+            encoded, from_its_key, in_headers, named_beside, tells, uses_beside, Text, Use, CUT,
+            SHORTEST,
+        },
         pictures, File,
     },
     browser::drive,
@@ -485,9 +489,16 @@ impl Secrets {
     }
 
     /// A text without these values, the ones that have a number and the ones
-    /// that their names tell. `session` is Sniper's own id of the session.
-    fn hide(&mut self, text: &str, mut values: HashSet<String>, session: &str) -> Result<String> {
-        let mut named = named(text);
+    /// that their names tell. `beside` is the rest of a request that it is a part
+    /// of, and `session` is Sniper's own id of the session.
+    fn hide(
+        &mut self,
+        text: &str,
+        beside: &str,
+        mut values: HashSet<String>,
+        session: &str,
+    ) -> Result<String> {
+        let mut named = named_beside(text, beside);
         let is_all = |at: &std::ops::Range<usize>| at.len() == text.len();
         named.retain(|at| {
             let value = &text[at.clone()];
@@ -529,34 +540,50 @@ impl Secrets {
     /// stand in one of `held` in the same field: a value goes back to where it
     /// was, and to no other place. A short one goes to where some value is hidden
     /// in that field, for a refusal would tell that another one stands there.
-    /// `mask` hides what the shape of an answer shows, as the answer that shows
-    /// this text will.
+    /// A variable of GraphQL goes back where the query uses it for the same alone.
+    /// `beside` is the rest of the request, as it was and as it will be. `mask`
+    /// hides what the shape of an answer shows, as the answer that shows this text
+    /// will.
     fn put_back(
         &self,
         text: &str,
         held: &[String],
+        [was_beside, beside]: [&str; 2],
         mask: &dyn Fn(&str) -> String,
     ) -> Result<String> {
+        if !text.contains(HIDDEN) {
+            return Ok(text.to_string());
+        }
         let (mut whole, mut rest) = (String::new(), text);
         let mut put = Vec::new();
-        let as_shown = |text: &str| self.clone().hide(&mask(text), HashSet::new(), "");
-        let mut held_shown = None;
+        let as_shown = |text: &str, beside: &str| {
+            let mut secrets = self.clone();
+            secrets.hide(&mask(text), beside, HashSet::new(), "")
+        };
+        let with_uses = |text: String| (uses(&text, was_beside), text);
+        let (now, mut held_shown) = (uses(text, beside), None);
+        let held: Vec<_> = held.iter().cloned().map(with_uses).collect();
         while let Some(at) = rest.find(HIDDEN) {
             let end = rest[at..].find(']').map(|end| at + end + 1);
             let shown = &rest[at..end.unwrap_or(rest.len())];
             let value = self.behind(shown).with_context(|| not_its_field(shown))?;
             whole += &rest[..at];
             let field = field_before(&whole);
+            let its = use_at(&now, text.len() - rest.len() + at);
+            if its == Some(&None) {
+                bail!(not_its_field(shown));
+            }
             // JSON can have it with escapes.
             let escaped = json!(value).to_string();
             let escaped = escaped[1..escaped.len() - 1].to_string();
-            let is_there = |text: &str, value: &str| {
+            let is_there = |(uses, text): &(Vec<_>, String), value: &str| {
                 let mut places = text.match_indices(value);
-                places.any(|(at, _)| field_before(&text[..at]) == field)
+                places.any(|(at, _)| field_before(&text[..at]) == field && use_at(uses, at) == its)
             };
             let value = if value.len() < SHORTEST {
                 if held_shown.is_none() {
-                    let shown: Result<Vec<_>> = held.iter().map(|text| as_shown(text)).collect();
+                    let shown = held.iter().map(|(_, text)| as_shown(text, was_beside));
+                    let shown: Result<Vec<_>> = shown.map(|it| it.map(with_uses)).collect();
                     held_shown = Some(shown?);
                 }
                 let mut held = held_shown.iter().flatten();
@@ -574,12 +601,9 @@ impl Secrets {
             rest = &rest[at + shown.len()..];
         }
         whole += rest;
-        if put.is_empty() {
-            return Ok(whole);
-        }
         // The field alone does not say that it is hidden there: `password` is
         // a label when it has several words.
-        let (had, answer) = (as_shown(text)?, as_shown(&whole)?);
+        let (had, answer) = (as_shown(text, beside)?, as_shown(&whole, beside)?);
         for (shown, value) in put {
             if times_shown(&answer, &value) > times_shown(&had, &value) {
                 bail!(not_its_field(shown));
@@ -587,6 +611,54 @@ impl Secrets {
         }
         Ok(whole)
     }
+
+    /// Refuses another query `beside` a part of a request that the agent left as
+    /// it was, where that uses a hidden variable in this part for something else.
+    fn stay_in_use(&self, text: &str, beside: [&str; 2]) -> Result<()> {
+        let [had, has] = beside.map(|it| uses(text, it));
+        if had.is_empty() && has.is_empty() {
+            return Ok(());
+        }
+        let mut hidden = named_beside(text, beside[0]);
+        let known = Text::new(text)
+            .find_all(&self.known().collect())
+            .into_iter();
+        hidden.extend(known.map(|(at, _)| at));
+        let differ = |these: &Uses, others: &Uses| {
+            these.iter().any(|(at, its)| {
+                let is_hidden = |it: &Range<usize>| it.start < at.end && at.start < it.end;
+                let is_same = its.is_some() && use_at(others, at.start) == Some(its);
+                !is_same && hidden.iter().any(is_hidden)
+            })
+        };
+        if differ(&had, &has) || differ(&has, &had) {
+            bail!(
+                "a value that is hidden is a variable, and goes on only to what the query gave it \
+                 to: write `url` and `body`, with a value of your own there"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The places of the variables of GraphQL in a text, with what each is used for.
+type Uses = Vec<(Range<usize>, Use)>;
+
+/// What stands for a hidden value is read as a number: it can stand in place of one.
+fn uses(text: &str, beside: &str) -> Uses {
+    static SHOWN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let shown = format!(r"{}[^\]]*\]", regex::escape(HIDDEN));
+        regex::Regex::new(&shown).expect("a valid pattern")
+    });
+    let plain = |text: &str| {
+        let number = |it: &regex::Captures| "1".repeat(it[0].len());
+        SHOWN.replace_all(text, number).into_owned()
+    };
+    uses_beside(&plain(text), &plain(beside))
+}
+
+fn use_at(uses: &Uses, at: usize) -> Option<&Use> {
+    uses.iter().find(|it| it.0.contains(&at)).map(|it| &it.1)
 }
 
 fn not_its_field(shown: &str) -> String {
@@ -614,6 +686,14 @@ fn field_before(text: &str) -> (String, String, String) {
         .filter_map(|end| Some(lower.rfind(end)? + end.len()));
     if let Some(end) = ends.max().filter(|end| *end < inner.len()) {
         inner = &inner[end..];
+    }
+    // So has JSON: `%7B%22user%22%3A%22bob%22%2C%22password%22%3A%22`.
+    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new("(?i)(?:%7b|%2c)(?:%20)*(%22[^%]+%22%3a(?:%20)*(?:%22)?)$")
+            .expect("a valid pattern")
+    });
+    if let Some(key) = KEY.captures(inner).and_then(|it| it.get(1)) {
+        inner = key.as_str();
     }
     (
         name.to_ascii_lowercase(),
@@ -917,9 +997,16 @@ impl Tools {
     /// A text without what signs in anywhere in the session. Sniper knows the
     /// values, so without its answer nothing is shown.
     async fn hide(&self, text: &str) -> Result<String> {
+        self.hide_beside(text, "").await
+    }
+
+    /// The same for the body of a request: a query in its address says what the
+    /// variables in it are.
+    async fn hide_beside(&self, text: &str, address: &str) -> Result<String> {
         let values = self.values_in(text).await?;
         let session = self.session.to_string();
-        self.secrets.lock().unwrap().hide(text, values, &session)
+        let mut secrets = self.secrets.lock().unwrap();
+        secrets.hide(text, address, values, &session)
     }
 
     async fn values_in(&self, text: &str) -> Result<HashSet<String>> {
@@ -970,9 +1057,9 @@ impl Tools {
         let (limit, around) = (search.rows().limit.unwrap_or_default(), search.around());
         let (mut text, mut notes) = (String::new(), String::new());
         let (mut count, mut shown, mut next) = (0, 0, None);
-        let request = Some(("request", &record.request));
-        let response = record.response.as_ref().map(|it| ("response", it));
-        for (side, message) in request.into_iter().chain(response) {
+        let request = Some(("request", &record.request, &*record.path));
+        let response = record.response.as_ref().map(|it| ("response", it, ""));
+        for (side, message, address) in request.into_iter().chain(response) {
             if message.body_encoding == BodyEncoding::Base64 {
                 notes += &format!("The {side} body is binary and was not searched.\n");
                 continue;
@@ -983,7 +1070,7 @@ impl Tools {
             // Before it is searched: a guess at a value finds nothing. The
             // positions are those of `body_text`, which hides it first too.
             let body = marked(&message.body_preview, message.preview_truncated);
-            let body = self.hide(&body).await?;
+            let body = self.hide_beside(&body, address).await?;
             let (mut at, mut position) = (0, 0);
             for place in searcher.find_iter(&body) {
                 position += body[at..place.start()].chars().count();
@@ -1227,6 +1314,7 @@ impl Tools {
             (Some(from), _) => format!(
                 "#{number} request body\n\n{}",
                 self.body_text(
+                    &request.path,
                     &request.body,
                     &request.body_encoding,
                     request.preview_truncated,
@@ -1240,6 +1328,7 @@ impl Tools {
                 format!(
                     "#{number} response body\n\n{}",
                     self.body_text(
+                        "",
                         &response.body_preview,
                         &response.body_encoding,
                         response.preview_truncated,
@@ -1267,6 +1356,7 @@ impl Tools {
         }
         let body = self
             .body_text(
+                &request.path,
                 &request.body,
                 &request.body_encoding,
                 request.preview_truncated,
@@ -1290,6 +1380,7 @@ impl Tools {
         }
         let request = (record.original_request.as_ref(), Some(&record.request));
         let response = (record.original_response.as_ref(), record.response.as_ref());
+        let had_path = record.original_path.as_ref().unwrap_or(&record.path);
         for (side, (was, is)) in [("request", request), ("response", response)] {
             let (Some(was), Some(is)) = (was, is) else {
                 continue;
@@ -1311,7 +1402,7 @@ impl Tools {
                 "request" => (
                     line(
                         record.original_method.as_ref().unwrap_or(&record.method),
-                        record.original_path.as_ref().unwrap_or(&record.path),
+                        had_path,
                     ),
                     line(&record.method, &record.path),
                 ),
@@ -1331,20 +1422,25 @@ impl Tools {
             if was.body_preview == is.body_preview && was.body_encoding == is.body_encoding {
                 continue;
             }
+            let addresses = match side {
+                "request" => [&**had_path, &*record.path],
+                _ => ["", ""],
+            };
             let binary = |message: &sniper::model::MessageRecord| {
                 message.body_encoding == BodyEncoding::Base64
             };
             let part = match was.body_preview.is_empty() || binary(was) || binary(is) {
                 true => {
                     let (body, is_cut) = (&was.body_preview, was.preview_truncated);
-                    self.body_text(body, &was.body_encoding, is_cut, 0, "")
+                    self.body_text(addresses[0], body, &was.body_encoding, is_cut, 0, "")
                         .await?
                 }
                 // Before they are cut: a value can lie across the end.
                 false => {
                     let was = marked(&was.body_preview, was.preview_truncated);
                     let is = marked(&is.body_preview, is.preview_truncated);
-                    let (was, is) = (self.hide(&was).await?, self.hide(&is).await?);
+                    let was = self.hide_beside(&was, addresses[0]).await?;
+                    let is = self.hide_beside(&is, addresses[1]).await?;
                     match [unnumbered(&was), unnumbered(&is)] {
                         [was, is] if was == is => "(something that is hidden)".to_string(),
                         [was, is] => part_that_differs(&was, &is),
@@ -1376,6 +1472,7 @@ impl Tools {
         }
         let body = self
             .body_text(
+                "",
                 &response.body_preview,
                 &response.body_encoding,
                 response.preview_truncated,
@@ -1412,7 +1509,7 @@ impl Tools {
                 .await;
             let (utf8, field) = (BodyEncoding::Utf8, "response_body_from");
             let text = file.text.as_deref().unwrap_or_default();
-            let text = self.body_text(text, &utf8, false, from, field).await?;
+            let text = self.body_text("", text, &utf8, false, from, field).await?;
             return Ok(format!("{name}, in the source map of {of}\n\n{text}"));
         }
         let read = format!("Read the files of {}", cut(&record.path, 300));
@@ -1441,9 +1538,10 @@ impl Tools {
         Ok(format!("{text}\nName (bytes)\n{}", shown.join("\n")))
     }
 
-    /// One part of a body, which says how to read on.
+    /// One part of a body, which says how to read on. `address` is that of a request.
     async fn body_text(
         &self,
+        address: &str,
         body: &str,
         encoding: &BodyEncoding,
         is_cut: bool,
@@ -1467,7 +1565,7 @@ impl Tools {
             return Ok(shown);
         }
         // Before it is cut: a value can lie across two parts.
-        let body = self.hide(&marked(body, is_cut)).await?;
+        let body = self.hide_beside(&marked(body, is_cut), address).await?;
         let total = body.chars().count();
         if from >= total {
             return Ok(format!("(It ends at character {total}.)"));
@@ -2789,7 +2887,7 @@ fn restored(name: &str, value: &str, had: &[HeaderRecord], secrets: &Secrets) ->
     let numbers = RefCell::new(secrets.clone());
     let stand_in = |value: &str| numbers.borrow_mut().stand_in(value);
     let masked = |text: &str| line(&mask(name, &value_of(text), &stand_in));
-    let whole = secrets.put_back(&line(value), &held, &masked);
+    let whole = secrets.put_back(&line(value), &held, [""; 2], &masked);
     let whole = whole.with_context(|| {
         format!(
             "The value of {name} is hidden, and the request this starts from does not have it there. \
@@ -2833,10 +2931,11 @@ fn change(
     secrets: &Mutex<Secrets>,
 ) -> Result<()> {
     // A value of the URL goes back to the URL, and one of the body to the body.
-    let given_back = |text: &str, had: &[String]| {
+    let given_back = |text: &str, had: &[String], beside: [&str; 2]| {
         let secrets = secrets.lock().unwrap();
-        secrets.put_back(text, had, &|text| text.to_string())
+        secrets.put_back(text, had, beside, &|text| text.to_string())
     };
+    let (had_path, had_body) = (request.path.clone(), request.body.clone());
     let named = |headers: &mut Vec<HeaderRecord>, name: &str, values: Vec<String>| {
         let is_it = |header: &HeaderRecord| header.name.eq_ignore_ascii_case(name);
         let mut values = values.into_iter();
@@ -2857,7 +2956,9 @@ fn change(
     }
     if let Some(written) = open.url.as_deref().map(str::trim) {
         let whole = format!("{}://{}{}", request.scheme, request.host, request.path);
-        let url = given_back(in_one_line("url", written)?, &[request.path.clone(), whole])?;
+        let beside = [&*had_body, open.body.as_ref().unwrap_or(&had_body)];
+        let had = [had_path.clone(), whole];
+        let url = given_back(in_one_line("url", written)?, &had, beside)?;
         if is_absolute_http_url(&url) {
             // Read as a request line, which keeps the path as it is written.
             let line = format!("GET {url} HTTP/1.1");
@@ -2878,7 +2979,8 @@ fn change(
         }
     }
     if let Some(body) = &open.body {
-        let body = given_back(body, std::slice::from_ref(&request.body))?;
+        let beside = [&*had_path, &request.path];
+        let body = given_back(body, std::slice::from_ref(&had_body), beside)?;
         // They told of the old body.
         request.headers.retain(|header| {
             !["content-length", "content-encoding", "transfer-encoding"]
@@ -2892,6 +2994,15 @@ fn change(
             let length = request.body.len().to_string();
             named(&mut request.headers, "Content-Length", vec![length]);
         }
+    }
+    // What is left as it was can be a variable of the other one.
+    let left = match (&open.url, &open.body) {
+        (Some(_), None) => Some((&request.body, [&*had_path, &request.path])),
+        (None, Some(_)) => Some((&request.path, [&*had_body, &request.body])),
+        _ => None,
+    };
+    if let Some((text, beside)) = left {
+        secrets.lock().unwrap().stay_in_use(text, beside)?;
     }
     if let Some(sign_in) = sign_in {
         sign_ins::put(&mut request.headers, sign_in);
@@ -3106,7 +3217,7 @@ mod tests {
         // A site can write what stands for a value.
         let text = format!("{lists}{HIDDEN}: value 1]");
         let mut secrets = Secrets::default();
-        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        let shown = secrets.hide(&text, "", HashSet::new(), "").unwrap();
         assert_eq!(shown, format!("{HIDDEN}]"));
         assert!(secrets.numbers.is_empty());
     }
@@ -3139,14 +3250,15 @@ mod tests {
         ] {
             let shown = shown.replace('<', HIDDEN).replace('>', "");
             assert_eq!(
-                secrets.hide(text, values.clone().into(), "").unwrap(),
+                secrets.hide(text, "", values.clone().into(), "").unwrap(),
                 shown,
                 "{text}"
             );
         }
         let held = ["a 0123456789abcdef b".to_string()];
         let as_is = |text: &str| text.to_string();
-        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, &as_is);
+        let back =
+            |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, [""; 2], &as_is);
         assert_eq!(back("a <: value 2] y").unwrap(), "a 0123456789abcdef y");
         assert_eq!(back("x").unwrap(), "x");
         // Another value of the session, a part of one, none at all, and one that
@@ -3163,13 +3275,13 @@ mod tests {
         }
         // A value with a number needs nobody to name it again.
         let shown = secrets
-            .hide("a 0123456789abcdef b", HashSet::new(), "")
+            .hide("a 0123456789abcdef b", "", HashSet::new(), "")
             .unwrap();
         assert_eq!(shown, format!("a {HIDDEN}: value 2] b"));
         // What stands for one went out as text, and a site set it as a cookie.
         let text = format!("Cookie: sid={HIDDEN}: value 2]; a=b");
         let echoed = HashSet::from([format!("sid={HIDDEN}: value 2]")]);
-        assert_eq!(secrets.hide(&text, echoed, "").unwrap(), text);
+        assert_eq!(secrets.hide(&text, "", echoed, "").unwrap(), text);
     }
 
     #[test]
@@ -3182,7 +3294,7 @@ mod tests {
             .collect();
         let begun = std::time::Instant::now();
         let mut secrets = Secrets::default();
-        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        let shown = secrets.hide(&text, "", HashSet::new(), "").unwrap();
         assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
         let hidden: String = (1..=many)
             .map(|number| line(&format!("{HIDDEN}: value {number}]")))
@@ -3195,7 +3307,7 @@ mod tests {
             .map(|at| line(&format!("{begins}{at:08x}")))
             .chain((0..many).map(|_| format!("{}…", &begins[8..])))
             .collect();
-        let shown = Secrets::default().hide(&text, HashSet::new(), "");
+        let shown = Secrets::default().hide(&text, "", HashSet::new(), "");
         assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
         let parts = format!("{HIDDEN}]…").repeat(many);
         assert!(shown
@@ -3215,6 +3327,22 @@ mod tests {
         let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
         // A query says what its variable is.
         let graphql = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":{"p":"V"}}"#;
+        let two =
+            r#"{"query":"mutation($p:ID){in(password:$p)log(text:$p)}","variables":{"p":"V"}}"#;
+        let named = r#"{"operationName":"A","query":"mutation A($p:ID){in(password:$p)}mutation B($p:ID){post(text:$p)}","variables":{"n":"bob","p":"V"}}"#;
+        let whole_in_a_form = format!("user=1&data={}", encoded(named));
+        let hash = r#"{"operationName":"A","extensions":{"persistedQuery":{"sha256Hash":"a1"}},"variables":{"n":"bob","password":"V"}}"#;
+        let stored = r#"{"doc_id":"12","variables":{"n":"bob","id":"7","password":"V"}}"#;
+        let by_number = r#"{"variables":{"n":"bob","password":"V"},"id":12}"#;
+        let stored_in_a_form =
+            "a=1&doc_id=12&variables=%7B%22n%22%3A%22bob%22%2C%22password%22%3A%22V%22%7D";
+        let as_a_text = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":"{\"n\":\"bob\",\"p\":\"V\"}"}"#;
+        let default = r#"{"query":"mutation($p:ID=\"V\"){in(password:$p)}"}"#;
+        let whole = json!({ "payload": as_a_text }).to_string();
+        let other = graphql.replace("password:", "text:");
+        let batch = format!("[{graphql},{}]", other.replace("\"V\"", "\"x\""));
+        let encoded = "user=1&query=mutation(%24p%3AID)%7Bin(password%3A%24p)%7D&\
+                       variables=%7B%22n%22%3A%22bob%22%2C%22p%22%3A%22V%22%7D";
         for (had, written, is_its_own) in [
             (json, r#"{"user":"eve","password":"V","ref":"L"}"#, true),
             (
@@ -3225,6 +3353,150 @@ mod tests {
             (json, r#"{"login":{"user":"bob","pw":"V"}}"#, false),
             (graphql, &graphql.replace("in(", "signIn("), true),
             (graphql, &graphql.replace("password:", "comment:"), false),
+            // Nor where it gives the variable to something else beside that.
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p)post(text:$p)}"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p,newPassword:$p)}"),
+                false,
+            ),
+            (two, &two.replace("in(", "signIn("), true),
+            (two, &two.replace("in(password:$p)", ""), false),
+            // As a server reads it: with an unused fragment, in a list, and under a name
+            // that is written in another way.
+            (
+                graphql,
+                &graphql.replace(
+                    "{in(password:$p)}",
+                    "{post(text:$p)}fragment F on M{in(password:$p)}",
+                ),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p)post(data:[{password:1},$p])}"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("$p)}", "$p)post(text:$ p)}"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace(
+                    ",\"var",
+                    r#","quer\u0079":"mutation($p:ID){post(text:$p)}","var"#,
+                ),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace(
+                    ",\"var",
+                    r#","document":"mutation($p:ID){post(text:$p)}","var"#,
+                ),
+                false,
+            ),
+            // To no other request of a batch, also where the batch had it, and a batch
+            // that uses a name twice tells nobody which is which.
+            (
+                graphql,
+                &format!("[{},{other}]", graphql.replace("\"V\"", "\"x\"")),
+                false,
+            ),
+            (graphql, &format!("[{graphql}]"), true),
+            (
+                graphql,
+                &format!("[{},{hash}]", graphql.replace("\"V\"", "\"x\""))
+                    .replace("\"password\":", "\"p\":"),
+                false,
+            ),
+            (
+                &batch,
+                &format!("[{},{other}]", graphql.replace("\"V\"", "\"x\"")),
+                false,
+            ),
+            // The name beside the text or the hash says what runs.
+            (named, &named.replace("bob", "eve"), true),
+            (named, &named.replace("\"A\"", "\"B\""), false),
+            (hash, &hash.replace("bob", "eve"), true),
+            (hash, &hash.replace("\"A\"", "\"B\""), false),
+            (hash, &hash.replace("a1", "b2"), false),
+            // Also where a server calls the stored query something else, beside the variables.
+            (stored, &stored.replace("bob", "eve"), true),
+            (stored, &stored.replace("\"7\"", "\"8\""), true),
+            (stored, &stored.replace("12", "13"), false),
+            (
+                stored,
+                &stored.replace("{\"doc", "{\"id\":\"13\",\"doc"),
+                false,
+            ),
+            (
+                stored,
+                &stored.replace("}}", "},\"i\\u0064\":\"13\"}"),
+                false,
+            ),
+            (by_number, &by_number.replace("bob", "eve"), true),
+            (by_number, &by_number.replace("12", "13"), false),
+            (
+                by_number,
+                &by_number.replace("\"id\"", "\"queryId\""),
+                false,
+            ),
+            (
+                stored_in_a_form,
+                &stored_in_a_form.replace("bob", "eve"),
+                true,
+            ),
+            (
+                stored_in_a_form,
+                &stored_in_a_form.replace("12", "13"),
+                false,
+            ),
+            (
+                graphql,
+                &graphql.replace("{\"query", "{\"id\":5,\"query"),
+                true,
+            ),
+            // So it does where the query has the value, or where all of it is a text.
+            (default, &default.replace("in(", "signIn("), true),
+            (default, &default.replace("password:", "comment:"), false),
+            (
+                default,
+                &default.replace("$p)}", "$p)post(text:$p)}"),
+                false,
+            ),
+            (&whole, &whole.replace("bob", "eve"), true),
+            (&whole, &whole.replace("password:", "comment:"), false),
+            (&whole, &whole.replace("$p)}", "$p)post(text:$p)}"), false),
+            (
+                &whole_in_a_form,
+                &whole_in_a_form.replace("bob", "eve"),
+                true,
+            ),
+            (
+                &whole_in_a_form,
+                &whole_in_a_form.replace("password", "text"),
+                false,
+            ),
+            // And where the variables are a text, or stand in an address or a form.
+            (as_a_text, &as_a_text.replace("bob", "eve"), true),
+            (
+                as_a_text,
+                &as_a_text.replace("password:", "comment:"),
+                false,
+            ),
+            (as_a_text, &as_a_text.replace("p\\", "u\\"), false),
+            (encoded, &encoded.replace("bob", "eve"), true),
+            (encoded, &encoded.replace("password", "comment"), false),
+            (encoded, &encoded.replace("%22p%22", "%22u%22"), false),
+            (encoded, &encoded.replace("bob", "V"), false),
+            (encoded, graphql, false),
             (json, r#"{"user":"V"}"#, false),
             (json, r#"{"password":"L"}"#, false),
             (json, r#"{"note":"L"}"#, false),
@@ -3270,7 +3542,7 @@ mod tests {
                     scheme: "https".to_string(),
                     host: "example.com".to_string(),
                     method: "POST".to_string(),
-                    path: format!("/login?{had}"),
+                    path: format!("/login?{}", if in_url { &had } else { "" }),
                     headers: Vec::new(),
                     body: if in_url { String::new() } else { had },
                     body_encoding: BodyEncoding::Utf8,
@@ -3294,6 +3566,112 @@ mod tests {
         }
     }
 
+    /// The query is in the address and the variables are in the body, or the other way.
+    #[test]
+    fn a_hidden_variable_stays_with_its_query() {
+        let secrets = Mutex::new(Secrets::default());
+        let shown = secrets.lock().unwrap().stand_in("bobs-Secret-9");
+        let query = "mutation($p:ID){in(password:$p)}";
+        let other = "mutation($p:ID){post(text:$p)}";
+        let in_url = |it: &str| format!("/graphql?a=1&query={}", encoded(it));
+        let in_body = |it: &str| json!({ "query": it }).to_string();
+        let value = r#"{"n":"bob","p":"V"}"#;
+        let (body, url) = (format!(r#"{{"variables":{value}}}"#), encoded(value));
+        let url = format!("/graphql?variables={url}");
+        let stored = body.replace("\"p\"", "\"password\"");
+        let by_id = "/graphql?doc_id=12".to_string();
+        for (had, url, body, goes) in [
+            (
+                [&in_url(query), &body],
+                None,
+                Some(body.replace("bob", "eve")),
+                true,
+            ),
+            (
+                [&in_url(query), &body],
+                Some(in_url(query).replace("a=1", "a=2")),
+                None,
+                true,
+            ),
+            (
+                [&in_url(query), &body],
+                Some(in_url(other)),
+                Some(body.clone()),
+                false,
+            ),
+            ([&in_url(query), &body], Some(in_url(other)), None, false),
+            (
+                [&in_url(query), &body],
+                Some(in_url(other)),
+                Some(body.replace("V", "x")),
+                true,
+            ),
+            (
+                [&in_url(query), &body],
+                None,
+                Some(body.replace("{\"v", &format!("{{\"query\":{},\"v", json!(other)))),
+                false,
+            ),
+            (
+                [&url, &in_body(query)],
+                Some(url.replace("bob", "eve")),
+                None,
+                true,
+            ),
+            ([&url, &in_body(query)], None, Some(in_body(other)), false),
+            // A stored query by its ID.
+            (
+                [&by_id, &stored],
+                Some("/graphql?doc_id=12&a=1".to_string()),
+                None,
+                true,
+            ),
+            (
+                [&by_id, &stored],
+                Some("/graphql?doc_id=13".to_string()),
+                None,
+                false,
+            ),
+            // All of the body can be the query.
+            (
+                [&url, &query.to_string()],
+                None,
+                Some(other.to_string()),
+                false,
+            ),
+            (
+                [&url, &query.to_string()],
+                None,
+                Some(query.replace("in(", "signIn(")),
+                true,
+            ),
+        ] {
+            let real = |text: &str| text.replace('V', "bobs-Secret-9");
+            let mut request = EditableRequest {
+                scheme: "https".to_string(),
+                host: "example.com".to_string(),
+                method: "POST".to_string(),
+                path: real(had[0]),
+                headers: Vec::new(),
+                body: real(had[1]),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            };
+            let as_shown = |text: String| text.replace('V', &shown);
+            let open = ReplayOpen {
+                url: url.clone().map(as_shown),
+                body: body.clone().map(as_shown),
+                ..Default::default()
+            };
+            let done = change(&mut request, &open, None, &secrets);
+            assert_eq!(
+                done.is_ok(),
+                goes,
+                "{had:?} to {url:?} and {body:?}: {done:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_short_value_goes_back_whatever_stands_there() {
         let mut secrets = Secrets::default();
@@ -3305,10 +3683,10 @@ mod tests {
             let real = value.replace(r#"a"b"#, r#"a\"b"#);
             for guess in ["7315", "7316"] {
                 let held = [format!(r#"{{"password":"{guess}"}}"#)];
-                let put = secrets.put_back(&text, &held, &as_is).unwrap();
+                let put = secrets.put_back(&text, &held, [""; 2], &as_is).unwrap();
                 assert_eq!(put, text.replace(&shown, &real));
                 let other = [format!(r#"{{"pin":"{guess}"}}"#)];
-                assert!(secrets.put_back(&text, &other, &as_is).is_err());
+                assert!(secrets.put_back(&text, &other, [""; 2], &as_is).is_err());
             }
         }
     }

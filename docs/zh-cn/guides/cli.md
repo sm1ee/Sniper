@@ -96,6 +96,24 @@ sniper-cli --output compact session group list
 - `session group list` 输出每个会话的 `group` 和 `created_by`。`session list` 保持原有字段不变。
 - `session group rename` 在一次写入中迁移该分组下的所有会话。若目标名称已存在，则并入已有分组。
 
+## Replace 规则与脚本
+
+```bash
+sniper-cli --output compact capture auto-replace list --summary
+sniper-cli capture auto-replace test --script sign.js --id 128
+sniper-cli capture auto-replace add-script sign.js --host api.example.com --used-in proxy,replay --yes
+sniper-cli capture auto-replace test --rule sign --id 128 --place replay
+sniper-cli capture auto-replace set --file rules.json --dry-run
+```
+
+`list` 完整输出规则，格式与 `set` 接受的相同：`set` 会替换整个列表。`list --summary` 为每条规则输出一条简短记录，包括名称、用在哪里、是否启用，以及脚本的第一行。
+
+`add-script` 把一个 JavaScript 文件作为规则加到列表末尾，不改动其他规则。规则名称取自 `--name`，未传入时取自文件名。如果已有同名脚本，则更新它的代码：没有传入的选项保持原样，并且除非传入 `--off`，脚本会启用。新脚本用于代理、Replay 和 Fuzzer；除非 `--used-in` 指定，否则不用于各项检查。用 `-` 代替文件名时，从 stdin 读取代码。
+
+`test` 对一条已捕获的请求及其响应运行一条规则，并显示两者修改前后的内容。它不发送也不保存任何内容。规则可以是已保存的规则（`--rule`）、脚本（`--script`）或 JSON 格式的规则（`--file`）。
+
+错误会指出脚本中的行。在捕获记录中，`notes` 说明哪条规则修改了它、哪个脚本失败及其原因，以及哪个脚本因响应边到达边转发而没有运行。脚本能做什么，见[使用 Sniper 调试 HTTP](http-debugging.md)。
+
 <a id="reads-writes-and-the-manifest"></a>
 ## 读写规则与 manifest
 

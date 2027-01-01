@@ -196,13 +196,13 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   assert.deepEqual(f.get("accessWhich").children.map((line) => line.textContent), ["GET /orders/2", "All 2 shown in HTTP"]);
   assert.equal(f.get("accessWhom").children[0].textContent, "Send as");
   assert.equal(Node.focused, f.get("accessStart"));
-  assert.deepEqual(labels("accessWhom"), [["as:bob", false], ["signed_out", true]]);
-  // Twice as it was captured, and once signed out.
-  assert.equal(f.get("accessCounts").textContent, "3 requests.");
+  assert.deepEqual(labels("accessWhom"), [["as:bob", true], ["signed_out", true]]);
+  // Twice as it was captured, and once for each that is ticked.
+  assert.equal(f.get("accessCounts").textContent, "4 requests.");
   assert.deepEqual(f.sent, [{ session_id: "s1", requests: ["q2"], preview: true }]);
 
   const [bob, nobody] = f.get("accessWhom").querySelectorAll("input");
-  nobody.checked = false;
+  bob.checked = nobody.checked = false;
   nobody.send("change");
   assert.equal(f.get("accessStart").disabled, true);
   assert.equal(f.get("accessCounts").textContent, "Choose one above.");
@@ -230,17 +230,15 @@ test("the dialog opens with who was asked last in this session", async () => {
   const ask = async () => { await f.controller.ask("q2"); await settle(); };
   f.app.showScreen();
   await ask();
-  const [bob, , nobody] = f.get("accessWhom").querySelectorAll("input");
-  bob.checked = true;
-  nobody.checked = false;
-  bob.send("change");
+  const [, cy, nobody] = f.get("accessWhom").querySelectorAll("input");
+  cy.checked = nobody.checked = false;
+  cy.send("change");
   // A dialog that was closed asked nobody.
   f.controller.close();
   await ask();
-  assert.deepEqual(ticks(), [["as:bob", false], ["as:cy", false], ["signed_out", true]]);
-  const [again, , out] = f.get("accessWhom").querySelectorAll("input");
-  again.checked = true;
-  out.checked = false;
+  assert.deepEqual(ticks(), [["as:bob", true], ["as:cy", true], ["signed_out", true]]);
+  const [, again, out] = f.get("accessWhom").querySelectorAll("input");
+  again.checked = out.checked = false;
   again.send("change");
   f.get("accessForm").send("submit");
   await settle();
@@ -251,18 +249,19 @@ test("the dialog opens with who was asked last in this session", async () => {
   f.app.session = "s2";
   f.controller.syncSession();
   await ask();
-  assert.deepEqual(ticks(), [["as:bob", false], ["as:cy", false], ["signed_out", true]]);
+  assert.deepEqual(ticks(), [["as:bob", true], ["as:cy", true], ["signed_out", true]]);
 });
 
 test("a cache is asked signed out, and only where the server saw one", async () => {
   const f = fixture({ preview: { cache_requests: 15 } });
   await f.controller.ask("q2");
-  const boxes = f.get("accessWhom").querySelectorAll("input"), [, nobody, cache] = boxes;
-  assert.deepEqual(boxes.map((box) => [box.value, box.checked]), [["as:bob", false], ["signed_out", true], ["cache", false]]);
+  const boxes = f.get("accessWhom").querySelectorAll("input"), [bob, nobody, cache] = boxes;
+  assert.deepEqual(boxes.map((box) => [box.value, box.checked]), [["as:bob", true], ["signed_out", true], ["cache", false]]);
   const press = (box, on) => {
     box.checked = on;
     f.get("accessWhom").send("change", { target: box });
   };
+  press(bob, false);
   press(nobody, false);
   press(cache, true);
   assert.equal(nobody.checked, true);

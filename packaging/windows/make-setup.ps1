@@ -52,7 +52,8 @@ try {
     & $Compiler "/DAppVersion=$($package.version)" "/DAppArch=$arch" "/DBinaryDirectory=$binaries" "/DOutputDirectory=$dist" (Join-Path $PSScriptRoot 'sniper.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
     $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $name" | Set-Content -LiteralPath "$installer.sha256" -Encoding ascii
+    # Only LF: with CRLF, shasum -c on macOS and Linux looks for a name that ends in CR.
+    "$hash  $name`n" | Set-Content -LiteralPath "$installer.sha256" -Encoding ascii -NoNewline
     Write-Host "Created $installer"
 }
 finally { Pop-Location }

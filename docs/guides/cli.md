@@ -154,6 +154,35 @@ sniper-cli --output compact session group list
 - `session group rename` moves every session of the group in one write. A
   group that has the new name already takes them in.
 
+## Replace rules and scripts
+
+```bash
+sniper-cli --output compact capture auto-replace list --summary
+sniper-cli capture auto-replace test --script sign.js --id 128
+sniper-cli capture auto-replace add-script sign.js --host api.example.com --used-in proxy,replay --yes
+sniper-cli capture auto-replace test --rule sign --id 128 --place replay
+sniper-cli capture auto-replace set --file rules.json --dry-run
+```
+
+`list` prints the rules in full, as `set` takes them: `set` replaces the whole list.
+`list --summary` has one short row for each, with its name, where it is used,
+whether it is on, and the first line of a script.
+
+`add-script` puts in a JavaScript file as a rule, at the end of the list, and leaves
+the other rules alone. Its name is `--name`, or that of the file. Where a script has
+that name already, it gets the new code: what you leave out stays as it was, and it is
+on unless you say `--off`. A new one is used in the proxy, Replay and the Fuzzer, and
+not in the checks unless `--used-in` says so. With `-` the code comes from stdin.
+
+`test` runs one rule on a captured request and its answer, and shows both before and
+after. It sends nothing and saves nothing. The rule is a saved one (`--rule`), a script
+(`--script`) or a rule as JSON (`--file`).
+
+An error names the line of the script. In a capture, the `notes` of the row say which
+rule changed it, which script failed and why, and which one did not run on an answer
+that was passed on as it arrived. What a script can do is in
+[Debugging HTTP with Sniper](http-debugging.md#a-rule-as-a-script).
+
 ## Reads, writes and the manifest
 
 Operations marked `side_effect: "write"` in `sniper-cli manifest` need

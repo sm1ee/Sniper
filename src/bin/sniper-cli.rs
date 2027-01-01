@@ -4681,11 +4681,18 @@ enum WebSocketCommand {
 enum AutoReplaceCommand {
     /// List the rules.
     #[command(after_help = "`auto-replace` and `match-replace` are the same command.")]
-    List(SessionIdArgs),
+    List(AutoReplaceListArgs),
     /// Replace the whole list of rules. A saved rule that is not in the new list
     /// is deleted.
     #[command(after_help = "`auto-replace` and `match-replace` are the same command.")]
     Set(AutoReplaceSetArgs),
+    /// Put in a script from a JavaScript file. The script rule with its name is
+    /// changed where there is one, and the other rules stay.
+    #[command(after_help = SCRIPT_HELP)]
+    AddScript(AutoReplaceAddScriptArgs),
+    /// Run one rule on a captured request and its answer, and show both before and
+    /// after. Nothing is sent and nothing changes.
+    Test(AutoReplaceTestArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -4833,6 +4840,70 @@ struct AutoReplaceSetArgs {
     /// Read the same JSON from stdin.
     #[arg(long)]
     stdin: bool,
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AutoReplaceListArgs {
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// One short row for each rule: its name, whether it is on, where it is used,
+    /// and the first line of a script in place of its code
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    summary: bool,
+}
+
+/// What a flag leaves out stays as it is in a script that is there.
+#[derive(Args, Debug, Serialize)]
+struct AutoReplaceAddScriptArgs {
+    /// The JavaScript file, or `-` for stdin
+    file: PathBuf,
+    /// The name of the rule. Without it, the name of the file
+    #[arg(long)]
+    name: Option<String>,
+    /// The host it is for, such as *.example.com. An empty one is any host
+    #[arg(long)]
+    host: Option<String>,
+    /// A part of the path it is for. An empty one is any path
+    #[arg(long)]
+    path: Option<String>,
+    /// Whose requests it is for. A new script is for proxy,replay,fuzzer: with
+    /// checks too, a check takes what the script writes for the server's answer
+    #[arg(long, value_delimiter = ',', value_parser = USED_IN)]
+    used_in: Vec<String>,
+    /// Leave it off. Without this it is on, also where it was off
+    #[arg(long)]
+    off: bool,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+#[derive(Args, Debug, Serialize)]
+#[command(group(
+    ArgGroup::new("rule_source")
+        .args(["file", "script", "rule"])
+        .multiple(false)
+        .required(true)
+))]
+struct AutoReplaceTestArgs {
+    /// One rule as JSON, written as `set` takes it, or `-` for stdin
+    #[arg(long)]
+    file: Option<PathBuf>,
+    /// A script as a JavaScript file, or `-` for stdin
+    #[arg(long)]
+    script: Option<PathBuf>,
+    /// A saved rule, by its name or its ID
+    #[arg(long, value_name = "NAME_OR_ID")]
+    rule: Option<String>,
+    /// The captured request, by its number in HTTP or its ID
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    id: String,
+    /// Run it as it would run there, and not where the rule is not used.
+    /// Without this, where the rule is used does not count
+    #[arg(long, value_parser = USED_IN)]
+    place: Option<String>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -5035,7 +5106,19 @@ struct ResponseInterceptForwardPayload {
 }
 
 /// What `--file` holds, for `--help` and `schema input`.
-const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. A rule with a host_pattern or path_pattern is listed with enabled false, and conditional_enabled is whether it is on. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
+const AUTO_REPLACE_FILE: &str = r#"The whole new list as JSON, each rule with a new UUID as its id, or {"rules": the list}. `enabled` turns a rule on or off. One with a host_pattern, a path_pattern, a used_in or a script is listed with enabled false, and placed_enabled or else conditional_enabled is whether it is on: to change that, write enabled and leave both out. used_in names where a rule is used, of proxy, replay, fuzzer and checks; without it that is everywhere. A script has "script": true and its JavaScript in replace, with target any and an empty search; auto-replace add-script puts one in from a file. Example: [{"id":"00000000-0000-4000-8000-000000000001","enabled":true,"description":"Turn the beta on","scope":"response","target":"body","search":"\"beta\":false","replace":"\"beta\":true","regex":false,"case_sensitive":true}]"#;
+/// Where a rule can be used, as `used_in` names it.
+const USED_IN: [&str; 4] = ["proxy", "replay", "fuzzer", "checks"];
+const SCRIPT_HELP: &str = r#"A script has onRequest(request), onResponse(response, request), or both:
+
+  function onRequest(request) {
+    const body = JSON.parse(request.body);
+    body.price = 1;
+    request.body = JSON.stringify(body);
+    request.headers["X-Sign"] = hmacSha256("my-key", request.body);
+  }
+
+docs/guides/http-debugging.md has all that a script can do. Try one first with auto-replace test."#;
 const SCANNER_RULE_FILE: &str = r#"The rule as JSON, with an id of your choice. target is response_body, response_header or request_header, and header_name the header to look at. Example: {"id":"internal-host","name":"Internal host","enabled":true,"target":"response_body","header_name":"","pattern":"[a-z]+\\.internal","severity":"low","category":"custom","description":"A name of the inner network."}"#;
 const SEQUENCE_FILE: &str = r#"The sequence as JSON, with a new UUID for each id. A later step takes what an earlier one extracted as {{token}}. Example: {"id":"00000000-0000-4000-8000-000000000001","name":"Sign in","steps":[{"id":"00000000-0000-4000-8000-000000000002","label":"Get a token","request":{"scheme":"https","host":"example.com","method":"GET","path":"/token","headers":[{"name":"Accept","value":"application/json"}],"body":""},"extractions":[{"variable_name":"token","source":"response_body","pattern":"\"token\":\"([^\"]+)\"","group":1}]}]}"#;
 
@@ -6146,7 +6229,7 @@ impl_op_names! {
         Drop => "capture.intercept.drop", ForwardAll => "capture.intercept.forward_all",
     };
     WebSocketCommand => { List => "capture.websocket.list", Get => "capture.websocket.get" };
-    AutoReplaceCommand => { List => "capture.auto_replace.list", Set => "capture.auto_replace.set" };
+    AutoReplaceCommand => { List => "capture.auto_replace.list", Set => "capture.auto_replace.set", AddScript => "capture.auto_replace.add_script", Test => "capture.auto_replace.test" };
     ResponseInterceptCommand => {
         List => "capture.response_intercept.list", Get => "capture.response_intercept.get",
         Wait => "capture.response_intercept.wait", Forward => "capture.response_intercept.forward",
@@ -6290,8 +6373,10 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.intercept.forward_all", "capture intercept forward-all", "Forward all held requests.", Write, true, &[], vec![json!({})]);
         ("capture.websocket.list", "capture web-socket list", "List captured WebSocket sessions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.websocket.get", "capture web-socket get --id <uuid>", "Get one WebSocket session and its newest frames, 1000 at most. `older_before_index` is there when older ones exist: pass it as before_index to read on.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("capture.auto_replace.list", "capture auto-replace list", "List match/replace rules.", Read, false, &[], vec![json!({})]);
+        ("capture.auto_replace.list", "capture auto-replace list", "List match/replace rules. One with `script` is a script: its name is the description and its code is in replace.", Read, false, &[], vec![json!({}), json!({"summary":true})]);
         ("capture.auto_replace.set", "capture auto-replace set", "Replace the whole list of match/replace rules. A saved rule that is not in the new list is deleted.", Write, false, &[], vec![json!({"stdin":true})]);
+        ("capture.auto_replace.add_script", "capture auto-replace add-script <file.js> [--name <name>] [--host <host>] [--path <part>] [--used-in proxy,replay] [--off]", "Put in a Replace rule that is a script, from a JavaScript file (`-` for stdin) with onRequest, onResponse or both. The script rule with that name is changed where there is one: what is left out stays as it was, and it is on unless `off`. The other rules stay. A new one is for proxy, replay and fuzzer. An error in the code names its line, and nothing is saved.", Write, false, &["file"], vec![json!({"file":"sign.js","host":"*.example.com","used_in":["proxy","replay"]})]);
+        ("capture.auto_replace.test", "capture auto-replace test --script <file.js> --id <number>", "Run one rule on a captured request and its answer as they came, and give both before and after: a `script` file, a `file` with one rule as JSON, or a saved `rule` by its name or ID, on or off. `answered` says that a script replied or dropped the request, `output` has what console.log wrote, `notes` what the row would say, such as why the rule did not run, and `error` why it failed, with the line. Nothing is sent and nothing changes.", Read, false, &["id"], vec![json!({"script":"sign.js","id":12}), json!({"rule":"Sign","id":12,"place":"replay"})]);
         ("capture.response_intercept.list", "capture response-intercept list", "List held responses.", Read, false, &[], vec![json!({})]);
         ("capture.response_intercept.wait", "capture response-intercept wait", "Poll for a held response, then return its full detail without forwarding it. Timeout zero performs one queue check; the polling budget excludes API discovery and detail retrieval.", Read, false, &[], vec![json!({"timeout":30,"poll_interval":200})]);
         ("capture.response_intercept.get", "capture response-intercept get --id <uuid>", "Get one held response.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -8890,7 +8975,8 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
         "capture.http.get"
         | "capture.http.annotate"
         | "capture.http.replay"
-        | "capture.http.fuzzer" => &["id"],
+        | "capture.http.fuzzer"
+        | "capture.auto_replace.test" => &["id"],
         "capture.http.compare" => &["before", "after"],
         "replay.open" | "fuzzer.set_template" => &["transaction_id"],
         _ => &[],
@@ -9046,6 +9132,60 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "default":false,
             "description":"Take the cookies and sign-in headers out of the request. Not with sign_in."
         }));
+    }
+    let replace: &[(&str, Value)] = match operation {
+        "capture.auto_replace.list" => &[(
+            "summary",
+            json!({"type":"boolean","default":false,"description":"For each rule its id, name, kind (script, replace or mark), on, used_in, host and path, with the first line of a script or what a rule finds and puts in its place."}),
+        )],
+        "capture.auto_replace.add_script" => &[
+            (
+                "file",
+                json!({"type":"string","minLength":1,"description":"Path of the JavaScript file, or - for stdin."}),
+            ),
+            (
+                "name",
+                json!({"type":["string","null"],"description":"The name of the rule; omitted or null is the name of the file."}),
+            ),
+            (
+                "host",
+                json!({"type":["string","null"],"description":"The host it is for, such as *.example.com. An empty text is any host."}),
+            ),
+            (
+                "path",
+                json!({"type":["string","null"],"description":"A part of the path it is for. An empty text is any path."}),
+            ),
+            (
+                "used_in",
+                json!({"type":["array","null"],"items":{"type":"string","enum":USED_IN},"description":"Whose requests it is for. A new script is for proxy, replay and fuzzer."}),
+            ),
+            (
+                "off",
+                json!({"type":["boolean","null"],"default":false,"description":"Leave it off. Without this it is on, also where it was off."}),
+            ),
+        ],
+        "capture.auto_replace.test" => &[
+            (
+                "file",
+                json!({"type":["string","null"],"description":"Path of a JSON file with one rule, written as capture.auto_replace.set takes it, or - for stdin. Exactly one of file, script and rule."}),
+            ),
+            (
+                "script",
+                json!({"type":["string","null"],"description":"Path of a JavaScript file, or - for stdin."}),
+            ),
+            (
+                "rule",
+                json!({"type":["string","null"],"description":"A saved rule, by its name or its ID."}),
+            ),
+            (
+                "place",
+                json!({"type":["string","null"],"enum":["proxy","replay","fuzzer","checks",null],"description":"Run it as it would run there. Omitted or null: where the rule is used does not count."}),
+            ),
+        ],
+        _ => &[],
+    };
+    for (field, schema) in replace {
+        properties.insert((*field).into(), schema.clone());
     }
     if operation == "replay.list" {
         properties.insert(
@@ -9344,7 +9484,6 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         | "capture.intercept.off"
         | "capture.intercept.list"
         | "capture.intercept.forward_all"
-        | "capture.auto_replace.list"
         | "capture.response_intercept.list"
         | "capture.response_intercept.forward_all"
         | "capture.intercept_rule.list"
@@ -9364,7 +9503,10 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         | "capture.oast.get" => "id session_id",
         "capture.websocket.list" => "session_id query limit offset sort_key sort_direction in_scope_only live_only page",
         "capture.websocket.get" => "id session_id frame_limit before_index",
+        "capture.auto_replace.list" => "session_id summary",
         "capture.auto_replace.set" => "session_id file stdin",
+        "capture.auto_replace.add_script" => "file name host path used_in off session_id",
+        "capture.auto_replace.test" => "file script rule id place session_id",
         "capture.response_intercept.forward" => "id session_id response_file stdin",
         "capture.intercept_rule.create" => "session_id scope all host_pattern path_pattern method_filter method enabled",
         "sequence.create" => "file stdin session_id",
@@ -9647,6 +9789,8 @@ fn auto_replace_input_preview(command: &AutoReplaceCommand) -> Value {
     match command {
         AutoReplaceCommand::List(args) => json_preview(args),
         AutoReplaceCommand::Set(args) => json_preview(args),
+        AutoReplaceCommand::AddScript(args) => json_preview(args),
+        AutoReplaceCommand::Test(args) => json_preview(args),
     }
 }
 
@@ -10211,6 +10355,21 @@ fn auto_replace_api_preview(command: &AutoReplaceCommand) -> Value {
             "POST",
             session_query_path("/api/match-replace", args.session_id),
             Some(json!({ "note": "replacement rules from file/stdin" })),
+        ),
+        AutoReplaceCommand::AddScript(args) => api_preview(
+            "POST",
+            session_query_path("/api/match-replace", args.session_id),
+            Some(
+                json!({ "note": "the rules as they are, with the script in the place of the one with its name or at the end" }),
+            ),
+        ),
+        AutoReplaceCommand::Test(args) => api_preview(
+            "POST",
+            "/api/match-replace/test",
+            Some(json!({
+                "session_id": args.session_id, "request": args.id, "place": args.place,
+                "rule": "the rule from the file, or the saved one",
+            })),
         ),
     }
 }
@@ -12050,7 +12209,44 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             },
         },
         "capture.auto_replace.list" => {
-            cap_auto_replace(AutoReplaceCommand::List(call_session_id(operation, input)?))
+            cap_auto_replace(AutoReplaceCommand::List(AutoReplaceListArgs {
+                session_id: call_optional(operation, input, "session_id")?,
+                summary: call_bool(operation, input, "summary")?,
+            }))
+        }
+        "capture.auto_replace.add_script" => {
+            let used_in = call_optional::<Vec<String>>(operation, input, "used_in")?;
+            let used_in = used_in.unwrap_or_default();
+            check_used_in(&used_in)?;
+            cap_auto_replace(AutoReplaceCommand::AddScript(AutoReplaceAddScriptArgs {
+                file: call_required(operation, input, "file")?,
+                name: call_optional(operation, input, "name")?,
+                host: call_optional(operation, input, "host")?,
+                path: call_optional(operation, input, "path")?,
+                used_in,
+                off: call_bool(operation, input, "off")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            }))
+        }
+        "capture.auto_replace.test" => {
+            let args = AutoReplaceTestArgs {
+                file: call_optional_path(operation, input, "file")?,
+                script: call_optional_path(operation, input, "script")?,
+                rule: call_optional(operation, input, "rule")?,
+                id: call_request(operation, input, "id")?,
+                place: call_optional_enum_string(operation, input, "place", &USED_IN)?,
+                session_id: call_optional(operation, input, "session_id")?,
+            };
+            validate_call_exactly_one(
+                operation,
+                "rule_source",
+                &[
+                    ("file", args.file.is_some()),
+                    ("script", args.script.is_some()),
+                    ("rule", args.rule.is_some()),
+                ],
+            )?;
+            cap_auto_replace(AutoReplaceCommand::Test(args))
         }
         "capture.auto_replace.set" => {
             let file = call_optional_path(operation, input, "file")?;
@@ -12640,6 +12836,22 @@ fn command_uses_stdin(command: &Command) -> bool {
                     command: AutoReplaceCommand::Set(args),
                 },
         } => args.stdin,
+        Command::Capture {
+            command:
+                CaptureCommand::AutoReplace {
+                    command: AutoReplaceCommand::AddScript(args),
+                },
+        } => is_stdin(&args.file),
+        Command::Capture {
+            command:
+                CaptureCommand::AutoReplace {
+                    command: AutoReplaceCommand::Test(args),
+                },
+        } => args
+            .file
+            .iter()
+            .chain(&args.script)
+            .any(|file| is_stdin(file)),
         Command::Capture {
             command:
                 CaptureCommand::ResponseIntercept {
@@ -17624,6 +17836,9 @@ async fn handle_auto_replace(api: ApiClient, command: AutoReplaceCommand) -> Res
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
             let path = session_query_path("/api/match-replace", session_id);
             let rules: Vec<MatchReplaceRule> = api.get_json(&path).await?;
+            if args.summary {
+                return print_json(&rules.iter().map(replace_rule_row).collect::<Vec<_>>());
+            }
             print_json(&rules)
         }
         AutoReplaceCommand::Set(args) => {
@@ -17647,7 +17862,155 @@ async fn handle_auto_replace(api: ApiClient, command: AutoReplaceCommand) -> Res
             let rules: Vec<MatchReplaceRule> = api.post_json(&path, &payload).await?;
             print_json(&rules)
         }
+        AutoReplaceCommand::AddScript(args) => {
+            let name = script_name(args.name.as_deref(), &args.file)?;
+            let code = read_file_or_stdin(&args.file)?;
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let path = session_query_path("/api/match-replace", Some(session_id));
+            let had: Vec<MatchReplaceRule> = api.get_json(&path).await?;
+            let (rules, at) = with_script(&had, &name, code, &args)?;
+            // Another writer can have changed a rule since.
+            let body = json!({ "rules": rules, "expected_rules": [had] });
+            let saved: Vec<MatchReplaceRule> = api.post_json(&path, &body).await?;
+            let mut row = replace_rule_row(saved.get(at).context("the rule was not saved")?);
+            row["new"] = json!(at == had.len());
+            print_json(&row)
+        }
+        AutoReplaceCommand::Test(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let rule = if let Some(named) = &args.rule {
+                let path = session_query_path("/api/match-replace", Some(session_id));
+                let rules: Vec<MatchReplaceRule> = api.get_json(&path).await?;
+                rules[rule_named(&rules, named)?].clone()
+            } else if let Some(file) = &args.script {
+                script_rule("Script", read_file_or_stdin(file)?)?
+            } else {
+                let file = args
+                    .file
+                    .context("name a rule with --file, --script or --rule")?;
+                serde_json::from_str(&read_file_or_stdin(&file)?).map_err(|error| {
+                    anyhow!("failed to parse the rule, one JSON object: {error}")
+                })?
+            };
+            let body = json!({
+                "session_id": session_id, "rule": rule, "request": args.id, "place": args.place,
+            });
+            let tested: Value = api.post_json("/api/match-replace/test", &body).await?;
+            print_json(&tested)
+        }
     }
+}
+
+fn is_stdin(file: &Path) -> bool {
+    file == Path::new("-")
+}
+
+fn read_file_or_stdin(file: &Path) -> Result<String> {
+    match is_stdin(file) {
+        true => read_text_input(None, true),
+        false => read_text_input(Some(file.to_path_buf()), false),
+    }
+}
+
+fn script_name(name: Option<&str>, file: &Path) -> Result<String> {
+    let of_the_file = || {
+        let stem = (!is_stdin(file)).then(|| file.file_stem()).flatten();
+        stem.map(|stem| stem.to_string_lossy().into_owned())
+    };
+    let name = name.map(str::to_string).or_else(of_the_file);
+    name.map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .context("name the script with --name")
+}
+
+fn check_used_in(places: &[String]) -> Result<()> {
+    match places.iter().find(|place| !USED_IN.contains(&&***place)) {
+        Some(place) => bail!(
+            "`{place}` is no place; used_in takes {}",
+            USED_IN.join(", ")
+        ),
+        None => Ok(()),
+    }
+}
+
+/// A new one, which the checks leave out: they would judge what it writes.
+fn script_rule(name: &str, code: String) -> Result<MatchReplaceRule> {
+    Ok(serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": name, "scope": "request",
+        "target": "any", "search": "", "replace": code, "regex": false, "case_sensitive": false,
+        "script": true, "used_in": ["proxy", "replay", "fuzzer"],
+    }))?)
+}
+
+/// The rules with the script in them, and its place there.
+fn with_script(
+    had: &[MatchReplaceRule],
+    name: &str,
+    code: String,
+    args: &AutoReplaceAddScriptArgs,
+) -> Result<(Vec<MatchReplaceRule>, usize)> {
+    let mut rules = had.to_vec();
+    let same = |rule: &MatchReplaceRule| rule.description.trim() == name;
+    if rules.iter().any(|rule| same(rule) && rule.script.is_none()) {
+        bail!("the rule `{name}` is no script; give this one another --name");
+    }
+    let at = match rules.iter().any(same) {
+        true => rule_named(&rules, name)?,
+        false => {
+            rules.push(script_rule(name, String::new())?);
+            rules.len() - 1
+        }
+    };
+    let rule = &mut rules[at];
+    rule.replace = code;
+    rule.enabled = !args.off;
+    if let Some(host) = &args.host {
+        rule.host_pattern.clone_from(host);
+    }
+    if let Some(path) = &args.path {
+        rule.path_pattern.clone_from(path);
+    }
+    if !args.used_in.is_empty() {
+        rule.used_in = Some(serde_json::from_value(json!(args.used_in))?);
+    }
+    Ok((rules, at))
+}
+
+fn rule_named(rules: &[MatchReplaceRule], named: &str) -> Result<usize> {
+    let id = Uuid::parse_str(named.trim()).ok();
+    let is_it =
+        |rule: &MatchReplaceRule| id == Some(rule.id) || rule.description.trim() == named.trim();
+    let mut found = (rules.iter().enumerate()).filter(|(_, rule)| is_it(rule));
+    match (found.next(), found.next()) {
+        (Some((at, _)), None) => Ok(at),
+        (None, _) => bail!("no Replace rule is called `{named}`; see auto-replace list --summary"),
+        _ => bail!("several Replace rules are called `{named}`; name one by its ID, see auto-replace list --summary"),
+    }
+}
+
+/// A rule in one short row, where a script has its first line for its code.
+fn replace_rule_row(rule: &MatchReplaceRule) -> Value {
+    let mut row = json!({
+        "id": rule.id, "name": rule.description, "on": rule.is_enabled(),
+        "used_in": rule.used_in.as_ref().map_or(json!(USED_IN), |places| json!(places)),
+        "host": rule.host_pattern, "path": rule.path_pattern,
+    });
+    if rule.script.is_some() {
+        let first = rule
+            .replace
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty());
+        row["kind"] = json!("script");
+        row["first_line"] = json!(first);
+        return row;
+    }
+    row["kind"] = json!(rule.annotation_only_enabled.map_or("replace", |_| "mark"));
+    row["scope"] = json!(rule.scope);
+    row["target"] = json!(rule.target);
+    row["search"] = json!(rule.search);
+    row["replace"] = json!(rule.replace);
+    row
 }
 
 async fn handle_response_intercept(
@@ -28315,6 +28678,61 @@ mod tests {
             assert!(session_id_schema.get("format").is_none());
             assert_eq!(session_id_schema["type"], json!(["string", "null"]));
         }
+    }
+
+    #[test]
+    fn a_script_is_taken_by_flag_and_by_call() {
+        let (add, test) = (
+            "capture.auto_replace.add_script",
+            "capture.auto_replace.test",
+        );
+        let by_flag = |flags: &str| {
+            let command = Cli::try_parse_from(flags.split(' ')).unwrap().command;
+            assert!(super::command_uses_stdin(&command), "{flags}");
+            dry_run_command(&command).unwrap()
+        };
+        let by_call = |operation: &str, input: Value| {
+            command_from_operation_input(operation, &input).map_err(|error| format!("{error:#}"))
+        };
+        for (flags, operation, input) in [
+            (
+                "sniper-cli capture auto-replace add-script - --name A --used-in proxy,checks",
+                add,
+                json!({ "file": "-", "name": "A", "used_in": ["proxy", "checks"] }),
+            ),
+            (
+                "sniper-cli capture match-replace test --script - --id 12 --place replay",
+                test,
+                json!({ "script": "-", "id": 12, "place": "replay" }),
+            ),
+        ] {
+            let called = dry_run_command(&by_call(operation, input).unwrap()).unwrap();
+            let flagged = by_flag(flags);
+            assert_eq!(called["api"], flagged["api"]);
+            assert_eq!(called["input"], flagged["input"]);
+        }
+        for (operation, input, why) in [
+            (
+                add,
+                json!({ "file": "a.js", "used_in": ["tcp"] }),
+                "`tcp` is no place",
+            ),
+            (
+                test,
+                json!({ "script": "a.js", "id": 1, "place": "tcp" }),
+                "place",
+            ),
+            (test, json!({ "id": 1 }), "rule_source"),
+            (
+                test,
+                json!({ "id": 1, "rule": "A", "script": "a.js" }),
+                "rule_source",
+            ),
+        ] {
+            let refused = by_call(operation, input).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        assert!(super::script_name(None, std::path::Path::new("-")).is_err());
     }
 
     #[test]

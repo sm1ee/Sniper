@@ -1,4 +1,5 @@
 use std::{
+    cell::LazyCell,
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -22,7 +23,7 @@ use uuid::Uuid;
 
 use regex::{Regex, RegexBuilder};
 
-use crate::agent::hidden::Unseen;
+use crate::agent::hidden::{named_beside, Unseen};
 use crate::model::{
     compact_annotation_client_versions_for_insert, MessageRecord, TrafficKind, TransactionRecord,
     TransactionSummary,
@@ -6181,14 +6182,20 @@ fn push_matches(
     searcher: &AhoCorasick,
     request: &BodySearchRequest,
     unseen: Option<&Unseen>,
+    path: &str,
     found: &mut Vec<BodySearchMatch>,
     outcome: &mut BodySearchOutcome,
 ) {
+    // The query of its variables can be in the address, or far from the words.
+    let told = LazyCell::new(|| match side {
+        "request-body" => named_beside(haystack, path),
+        _ => Vec::new(),
+    });
     for m in searcher.find_iter(haystack) {
         let is_head = side.ends_with("headers");
         let words = match_context(haystack, m.start(), m.len(), request.context_bytes);
         let words = match unseen {
-            Some(unseen) => unseen.around(haystack, m.range(), words, is_head),
+            Some(unseen) => unseen.around(haystack, &told, m.range(), words, is_head),
             None => Some((words, Vec::new())),
         };
         let Some((words, mut hidden)) = words else {
@@ -6222,7 +6229,14 @@ fn collect_record_matches(
     let mut found = Vec::new();
     let mut search = |haystack: &str, side: &'static str| {
         push_matches(
-            haystack, side, searcher, request, unseen, &mut found, outcome,
+            haystack,
+            side,
+            searcher,
+            request,
+            unseen,
+            &record.path,
+            &mut found,
+            outcome,
         )
     };
     if request.sides.url {

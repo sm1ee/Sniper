@@ -54,7 +54,8 @@ try {
     if (Test-Path -LiteralPath $archive) { throw "Archive already exists: $archive" }
     Compress-Archive -LiteralPath $stage -DestinationPath $archive
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    "$hash  $name.zip" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+    # Only LF: with CRLF, shasum -c on macOS and Linux looks for a name that ends in CR.
+    "$hash  $name.zip`n" | Set-Content -LiteralPath "$archive.sha256" -Encoding ascii -NoNewline
     Write-Host "Created $archive"
 }
 finally {

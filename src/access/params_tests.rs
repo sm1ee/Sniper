@@ -1792,8 +1792,18 @@ async fn a_server_that_refuses_each_request_says_nothing_of_a_name() {
 #[tokio::test]
 async fn a_password_that_is_refused_does_not_go_out_with_each_name() {
     let app = serve(|_| status(401, "Who is it?")).await;
-    for (name, value) in [("authorization", "Basic Ym9iOndyb25n"), ("x-pin", "4711")] {
-        let id = app.walk("/search?q=shoe", &[(name, value)]).await;
+    let graphql = "/graphql?query=query(%24p%3AID)%7Bbox(pin%3A%24p)%7Bid%7D%7D\
+                   &variables=%7B%22p%22%3A%224711%22%7D";
+    for (name, path, headers) in [
+        (
+            "authorization",
+            "/search?q=shoe",
+            &[("authorization", "Basic Ym9iOndyb25n")][..],
+        ),
+        ("x-pin", "/search?q=shoe", &[("x-pin", "4711")]),
+        ("variables.p", graphql, &[]),
+    ] {
+        let id = app.walk(path, headers).await;
         let mut record = app.session.store.get(id).await.unwrap();
         (record.id, record.status) = (Uuid::new_v4(), Some(401));
         let refused = record.id;

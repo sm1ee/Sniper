@@ -76,9 +76,9 @@ instance's scratch directory, was replaced with the default ~/.sniper
 location. The v0.3.2 images are retained for existing direct links.
 
 
-sniper-v0.5.5-*.jpg, and web/screenshot.png, web/screenshot-agent.png and
+sniper-v0.5.6-*.jpg, and web/screenshot.png, web/screenshot-agent.png and
 web/screenshot-map.png
-Screenshots of the real Sniper v0.5.5 web interface, captured on 2027-01-01
+Screenshots of the real Sniper v0.5.6 web interface, captured on 2027-01-01
 in headless Chrome at 1280x800 CSS pixels and device scale 2, with the app's
 text size set to 15px in its Display settings and the scroll bars hidden; the
 JPEGs are scaled to 2304x1440, the PNGs are not. The sessions hold synthetic

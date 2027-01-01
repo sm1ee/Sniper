@@ -7583,7 +7583,7 @@ button.utility-button.replay-tab-add {
   cursor: pointer;
 }
 
-.session-table .history-row:hover td {
+.session-table .history-row:not(.selected):hover td {
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
@@ -8084,7 +8084,7 @@ button.utility-button.replay-tab-add {
 .findings-title > span { overflow: hidden; text-overflow: ellipsis; }
 .findings-table td.findings-under { padding-left: 24px; color: var(--text-soft); }
 .findings-table .history-row { cursor: pointer; }
-.findings-table .history-row:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.findings-table .history-row:not(.selected):hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 
 .severity-badge {
   display: inline-block;
@@ -8229,6 +8229,8 @@ button.utility-button.replay-tab-add {
 /* What came of sending it again: quiet text that opens the two responses. */
 .findings-check { display: flex; flex-shrink: 0; max-width: 60%; padding: 0 4px; }
 .findings-check .view-tab { overflow: hidden; text-overflow: ellipsis; }
+/* Why there is no Retest is read to its end: no press and no tooltip has the rest. */
+.findings-check .view-tab:disabled { pointer-events: none; white-space: normal; overflow-wrap: anywhere; text-align: right; }
 .findings-detail-line[hidden], .findings-check[hidden], .findings-jump-btn[hidden] { display: none; }
 
 .findings-desc-text {
@@ -9210,6 +9212,91 @@ button.utility-button.replay-tab-add {
   display: none;
 }
 
+/* A script has its code in their place, as high as the pane leaves room. */
+#matchReplaceForm:has(option[value="script"]:checked) .not-for-a-script,
+#matchReplaceForm:not(:has(option[value="script"]:checked)) .for-a-script {
+  display: none;
+}
+
+#matchReplaceForm:has(option[value="script"]:checked) {
+  display: flex;
+  flex-direction: column;
+}
+
+#matchReplaceForm > * {
+  flex-shrink: 0;
+}
+
+#matchReplaceForm > .match-replace-code {
+  display: flex;
+  flex: 1 0 240px;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+
+.match-replace-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+:is(.match-replace-code-head, .match-replace-places) > span {
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+}
+
+.match-replace-code-box {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.match-replace-code-box > .pane-footer[hidden] {
+  display: none;
+}
+
+.match-replace-code-box:has(.cm-focused) {
+  border-color: var(--point-border);
+  box-shadow: 0 0 0 1px var(--point-soft);
+}
+
+.match-replace-code-box > .cm-container {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.match-replace-places {
+  display: grid;
+  gap: 6px;
+}
+
+.match-replace-places .settings-toggle {
+  gap: 6px;
+}
+
+.match-replace-error {
+  margin: 0;
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+/* The line of an error, to press. */
+.rule-error-line {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
 .match-replace-replace-head {
   display: flex;
   align-items: center;
@@ -9497,6 +9584,33 @@ button.utility-button.replay-tab-add {
   padding: 12px 16px;
   font-size: var(--font-xs);
   line-height: 1.55;
+}
+
+/* What a tested rule said, under what it changed. */
+.compare-foot {
+  display: grid;
+  gap: 8px;
+  max-height: 25vh;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+  overflow: auto;
+}
+
+.compare-foot[hidden] {
+  display: none;
+}
+
+.compare-foot p {
+  margin: 0;
+}
+
+.compare-foot pre {
+  margin: 0;
+  color: var(--text-soft);
+  font-family: var(--mono);
+  font-size: var(--font-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .compare-tabs {
@@ -10149,6 +10263,7 @@ button.utility-button.replay-tab-add {
   background: var(--line);
 }
 
+.context-menu-item[hidden] { display: none; }
 .context-menu-item {
   /* Flex, not block: the shortcut hint sits on the trailing edge and the label
      keeps the leading edge whatever the menu width turns out to be. */
@@ -11711,7 +11826,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .recon-table th[data-sort="evidence"] { width: 124px; }
 .recon-table th[data-sort="sources"] { width: 125px; }
 .recon-table tbody tr[data-endpoint-key], .recon-table tbody tr[data-template-id] { cursor: pointer; }
-.recon-table tbody tr:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.recon-table tbody tr:not(.recon-selected):hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .recon-table td { vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
 .recon-table thead th { position: sticky; top: 0; z-index: 1; background: var(--panel-elevated); }
 /* A sticky header cell stacks on its own, so the next one would cover a

@@ -13228,6 +13228,8 @@ mod tests {
                 case_sensitive: false,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             })
             .collect();
         let mut metadata = super::default_session_metadata("counts");
@@ -17898,6 +17900,8 @@ mod tests {
                 case_sensitive: false,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             };
         snapshot.match_replace_rules = vec![
             rule("Strip CSP", true, MatchReplaceTarget::HeaderName),
@@ -18377,6 +18381,8 @@ mod tests {
                         case_sensitive: false,
                         host_pattern: String::new(),
                         path_pattern: String::new(),
+                        script: None,
+                        used_in: None,
                     })
                     .collect(),
             )

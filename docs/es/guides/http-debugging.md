@@ -716,6 +716,98 @@ Scope solo compara hosts:
 La API acepta la vista acotada como `in_scope_only`, pero `capture http list` no
 tiene esa opción; filtra con `--host`.
 
+<a id="changing-messages-with-replace-rules"></a>
+## Cambiar mensajes con reglas Replace
+
+**Capture ▸ Replace** contiene las reglas que cambian los mensajes de paso. Una
+regla busca un texto o una regex en una parte de la petición o de la respuesta y
+pone otro en su lugar. **Host and path** la limita a algunas direcciones, y
+**Note and color** marca las filas que cambió. **Test** ejecuta la regla tal como
+está en el editor, guardada o no, sobre la petición marcada en HTTP o, si no hay
+ninguna, sobre la más reciente a la que se aplica, y muestra lo que cambia. No
+envía nada ni añade ninguna fila.
+
+<a id="where-a-rule-is-used"></a>
+### Dónde se usa una regla
+
+**Used in** tiene una casilla para cada uno de cuatro lugares. Una regla nueva
+las tiene todas marcadas.
+
+| Casilla | De quién son las peticiones |
+| --- | --- |
+| **Proxy** | Lo que envían por el proxy los navegadores, las aplicaciones y otros clientes |
+| **Replay** | Replay, Send at once, Sequence y el agente |
+| **Fuzzer** | El Fuzzer |
+| **Checks** | Check access y las demás comprobaciones, Retest, Active Scan y Get scripts |
+
+Una comprobación juzga lo que vuelve. Con **Checks** marcada, juzga una respuesta
+que cambió tu regla: si un script convierte un 403 en un 200, Check access dice
+que la otra cuenta recibe los datos. Por eso **Checks** se desmarca cuando una
+regla pasa a ser un script. Márcala para una regla sin la que el servidor no
+acepta ninguna petición, como una firma.
+
+<a id="a-rule-as-a-script"></a>
+### Una regla como script
+
+Elige **Script** como **Target** para escribir la regla en JavaScript. Tiene una
+de estas dos funciones, o ambas, y **Examples** ofrece cinco ejemplos para
+empezar. Este firma cada petición:
+
+```js
+const key = "my-key";
+
+function onRequest(request) {
+  request.headers["X-Timestamp"] = String(Date.now());
+  request.headers["X-Signature"] = hmacSha256(key, request.method + request.path + request.body);
+}
+```
+
+Y este pasa el token de un inicio de sesión a las peticiones posteriores:
+
+```js
+let token = null;
+
+function onResponse(response, request) {
+  if (request.path === "/login") token = JSON.parse(response.body).access_token;
+}
+
+function onRequest(request) {
+  if (token) request.headers["Authorization"] = "Bearer " + token;
+}
+```
+
+| | Lo que tiene un script |
+| --- | --- |
+| `request` | `method`, `path` con su consulta, `headers`, `body` como texto y `bytes`, para leer y escribir. `scheme`, `host` y `port`, solo para leer: ninguna regla lleva una petición a otro servidor. En `onResponse` es la petición que se envió, solo para leer |
+| `response` | `status`, `headers`, `body` y `bytes`, para leer y escribir. Un cuerpo comprimido se descomprime antes |
+| `headers` | `headers["x-sign"]` sin distinguir mayúsculas de minúsculas, `null` si no existe. `delete headers["x-sign"]`, `headers.add(name, value)`, `headers.all(name)` y `for (const [name, value] of headers)` |
+| `return reply({ status, headers, body })` | En `onRequest`: responde Sniper y no envía nada |
+| `return drop()` | En `onRequest`: no se envía nada y el cliente recibe un 403 de Sniper, como con **Drop** en Intercept. En Replay, un error nombra la regla |
+| `md5` `sha1` `sha256` `sha512` | `sha256(data)` en hexadecimal, o `sha256(data, "base64")` y `"bytes"` |
+| `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`, con el mismo tercer valor |
+| `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`, también con `ecb` y `gcm`. En GCM, la etiqueta va al final de los datos |
+| `base64Encode` `base64UrlEncode` `hexEncode` | Y sus `…Decode`, que devuelven bytes: `toText(base64Decode(text))`. También están `atob` y `btoa` |
+| `toBytes` `toText` `URLSearchParams` `uuid()` | Lo que indica su nombre |
+| `console.log` | Aparece en **Test** y en las notas de la fila |
+
+Los datos y las claves son un texto o bytes (`Uint8Array`). Las variables
+declaradas fuera de las funciones conservan su valor de un mensaje al siguiente,
+hasta que guardes otro código o cierres la sesión.
+
+Cuando un script falla, el mensaje sigue como estaba, y la fila indica por qué y
+en qué línea. Lo mismo vale cuando un script no llega a ejecutarse:
+
+- Una llamada dispone de 1 segundo y 64 MB. Un mensaje que espera más de 5
+  segundos a las llamadas anteriores sigue sin el script.
+- Un cuerpo puede tener 16 MB, y una respuesta tiene que terminar: una sin
+  longitud que no ha acabado a los 10 segundos sigue sin el script, igual que
+  los server-sent events. WebSocket y gRPC quedan fuera.
+- Una sesión puede tener 20 scripts activados, cada uno con 256 KB de código
+  como máximo.
+- No hay archivos, red, temporizadores ni imports.
+- En el Fuzzer, las comprobaciones y Send at once, `reply` y `drop` son un error
+  de esa petición, no una respuesta del servidor.
+
 ## Reenviar una petición con cambios
 
 En la UI, haz clic derecho en una fila del historial, elige **Send to Replay**
@@ -900,9 +992,9 @@ peticiones que capturó una versión anterior no llevan nombre.
 **Check access** encuentra endpoints que entregan los datos de un usuario a otra
 cuenta, o a alguien sin sesión iniciada. Recorre un servicio como un usuario,
 haz clic derecho en una petición del historial HTTP y elige **Check ▸ Check
-access…**, solo para ella o para todas las que se muestran. Marca los inicios de
-sesión guardados para sus hosts, **Signed out** o ambos. El diálogo cuenta lo
-que sale al pulsar **Check**.
+access…**, solo para ella o para todas las que se muestran. Los inicios de sesión
+guardados para sus hosts y **Signed out** ya están marcados: desmarca aquellos
+con los que no se deba pedir. El diálogo cuenta lo que sale al pulsar **Check**.
 
 Envía GET, HEAD y consultas GraphQL a hosts dentro del Scope, para 2000
 endpoints como máximo: de cada uno, la petición más reciente con un 2xx, dos

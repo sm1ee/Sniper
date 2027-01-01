@@ -1416,12 +1416,37 @@ Check the owner.
         let by_form = "application/x-www-form-urlencoded";
         let as_a_text =
             serde_json::json!({ "query": query, "variables": json["variables"].to_string() });
+        let by_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("query", query)
+            .finish();
+        let its_own = query.replace("$p: String!", &format!("$p: String = \"{password}\""));
         for (path, kind, body) in [
+            (
+                format!("/graphql?{by_query}"),
+                "application/json",
+                serde_json::json!({ "variables": json["variables"] }).to_string(),
+            ),
+            (
+                "/graphql".to_string(),
+                "application/json",
+                serde_json::json!({ "query": its_own, "variables": { "u": "alice" } }).to_string(),
+            ),
+            (
+                "/graphql".to_string(),
+                "application/json",
+                serde_json::json!({ "query": query, "variables": { "p": { "raw": password } } })
+                    .to_string(),
+            ),
             ("/graphql".to_string(), "application/json", json.to_string()),
             (
                 "/graphql".to_string(),
                 "application/json",
                 as_a_text.to_string(),
+            ),
+            (
+                "/graphql".to_string(),
+                "application/json",
+                serde_json::json!({ "payload": json.to_string() }).to_string(),
             ),
             ("/graphql".to_string(), by_form, form.clone()),
             (

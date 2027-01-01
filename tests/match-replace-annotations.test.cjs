@@ -17,19 +17,19 @@ function fixture(rules = [rule()], pending = false) {
   const classes = () => ({ toggle() {} });
   const field = () => ({ value: '', checked: false, disabled: false, listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; } });
   const els = Object.fromEntries(['Scope', 'Target', 'Search', 'Replace', 'ReplaceLabel', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor',
-    'Annotation', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Address'].map(name => [`matchReplace${name}`, field()]));
+    'Annotation', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Address', 'Description'].map(name => [`matchReplace${name}`, field()]));
   const toggles = new Map();
   const toggle = id => { if (!toggles.has(id)) toggles.set(id, { ...field(), dataset: { ruleToggle: id } }); return toggles.get(id); };
   Object.assign(els, { matchReplaceTableBody: { innerHTML: '', querySelectorAll(selector) {
     if (selector === '[data-rule-toggle]') return state.matchReplaceRules.map(r => toggle(r.id));
     return [];
   } }, matchReplaceEditorHeader: { classList: classes() }, matchReplaceForm: { classList: classes() },
-  matchReplaceEditorPath: {}, matchReplaceEditorTitle: {}, saveMatchReplaceRuleButton: {} });
+  matchReplaceEditorPath: {}, matchReplaceEditorTitle: {}, saveMatchReplaceRuleButton: {}, testMatchReplaceRuleButton: {} });
   const requests = [], toasts = [];
   const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'matchReplaceRulePlace', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
     'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'rulesWithTheOneShown', 'loadMatchReplaceRules', 'jsonArray',
-    'followMatchReplaceChange', 'readMatchReplaceRules',
+    'followMatchReplaceChange', 'readMatchReplaceRules', 'putRulesUnderEdits',
     ...helpers.filter(name => appSource.includes(`function ${name}(`))], {
     state, els, TextEncoder, workspaceStateGeneration: 0,
     HTTP_COLOR_TAG_OPTIONS: new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']),
@@ -540,5 +540,42 @@ test('the window follows rules saved elsewhere, but not over a new rule', async 
   // New rule is clicked while the rules are being read.
   f.c.followMatchReplaceChange(event('Rules updated')); f.c.createNewMatchReplaceRule(); f.respond(1, [rule()]); await tick();
   assert.equal(f.state.matchReplaceRules[0].id, 'new-rule');
-  f.c.followMatchReplaceChange(event('Rules updated')); assert.equal(f.requests.length, 2);
+  f.c.followMatchReplaceChange(event('Rules updated')); f.respond(2, [rule({ enabled: false })]); await tick();
+  assert.deepEqual(plain(f.state.matchReplaceRules.map(r => [r.id, r.enabled])), [['new-rule', true], ['rule-a', false]]);
+});
+// With a draft in the editor, the list went on showing the rules of before: a script
+// that sniper-cli had switched on stood there as off.
+test('the list follows rules saved elsewhere under what is typed', async () => {
+  const f = fixture(['a', 'b'].map(id => rule({ id, enabled: false })), true); f.edit('AnnotationNote', 'draft');
+  f.c.followMatchReplaceChange({ data: '"Rules updated"' });
+  f.respond(0, [rule({ id: 'a', path_pattern: '/me' }), rule({ id: 'b' }), rule({ id: 'c' })]); await tick();
+  assert.deepEqual(plain(f.state.matchReplaceRules.map(r => [r.id, r.enabled, r.annotation_note ?? '', r.path_pattern ?? ''])),
+    [['a', true, 'draft', '/me'], ['b', true, '', ''], ['c', true, '', '']]);
+  assert.equal(f.state.matchReplaceDirty, true); assert.equal(f.toasts.length, 0);
+  const saving = f.c.saveMatchReplaceRules(); f.respond(1); assert.equal(await saving, true, 'nothing of theirs is lost by it');
+  assert.equal(f.requests[1].body.expected_rules[0][0].path_pattern, '/me');
+});
+// What they wrote there would be gone without a word.
+test('a save over a field that changed elsewhere too is refused first', async () => {
+  const f = fixture([rule({ enabled: false })], true); f.edit('Replace', 'mine');
+  const theirs = [rule({ replace: 'theirs' })];
+  f.c.followMatchReplaceChange({ data: '"Rules updated"' }); f.respond(0, theirs); await tick();
+  const [shown] = f.state.matchReplaceRules; assert.equal(shown.replace, 'mine'); assert.equal(shown.enabled, true, 'it runs');
+  const saving = f.c.saveMatchReplaceRules();
+  assert.equal(f.requests[1].body.expected_rules[0][0].replace, 'replacement.example.com', 'the server has another one');
+  refuse(f, 1); await tick(); f.respond(2, theirs); assert.equal(await saving, false);
+  assert.match(f.toasts[0][0], /changed elsewhere/);
+  const again = f.c.saveMatchReplaceRules(); assert.equal(f.requests[3].body.expected_rules[0][0].replace, 'theirs');
+  f.respond(3); assert.equal(await again, true);
+});
+// New header hides Find and the note, and only their fields still had them: a turn
+// into a script from there wiped them.
+test('a rule that passes New header on its way to a script keeps its note and what it finds', () => {
+  const f = fixture([rule({ regex: true, annotation_note: 'why', annotation_color: 'red', enabled: false, annotation_only_enabled: true })]);
+  f.edit('Target', 'new_header'); f.edit('Target', 'script');
+  const [now] = f.state.matchReplaceRules;
+  assert.deepEqual([now.script, now.annotation_note, now.annotation_color, now.search], [true, 'why', 'red', '']);
+  f.edit('Target', 'body');
+  assert.deepEqual([now.search, now.regex, now.replace, now.annotation_note, now.annotation_only_enabled], ['example.com', true, 'replacement.example.com', 'why', true]);
+  assert.equal(f.c.matchReplaceRuleUnsaved(now), false);
 });

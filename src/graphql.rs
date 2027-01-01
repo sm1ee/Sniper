@@ -314,7 +314,8 @@ struct Part<'a> {
     /// Empty where it has none.
     name: &'a str,
     text: &'a str,
-    variables: Vec<&'a str>,
+    /// Each with the value that it has where a request gives it none.
+    variables: Vec<(&'a str, &'a str)>,
     /// What it asks for first, by the names of the schema.
     fields: Vec<&'a str>,
     /// The fragments that it uses.
@@ -331,6 +332,21 @@ struct Part<'a> {
 pub(crate) fn given(text: &str) -> Vec<(&str, &str)> {
     let parts = parts(text).unwrap_or_default();
     parts.into_iter().flat_map(|it| it.gives).collect()
+}
+
+/// How many operations a text has, and none where it is no GraphQL. Of several, a name beside
+/// the text says which one runs.
+pub(crate) fn operations(text: &str) -> usize {
+    let parts = parts(text).unwrap_or_default();
+    parts.iter().filter(|it| it.kind.is_some()).count()
+}
+
+/// The variables that a text has a value for itself, each with that as it is written: `p`
+/// and `"…"` for `mutation($p: String = "…")`.
+pub(crate) fn defaults(text: &str) -> Vec<(&str, &str)> {
+    let parts = parts(text).unwrap_or_default();
+    let all = parts.into_iter().flat_map(|it| it.variables);
+    all.filter(|(_, it)| !it.is_empty()).collect()
 }
 
 /// The operations and the fragments of a text, or None for one that is no
@@ -396,17 +412,24 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
         }
     }
     let (mut depth, mut before, mut spreads, mut to) = (1usize, "{", false, "");
+    let mut outer = Vec::new();
     while depth > 0 {
         let token = tokens.next()?;
-        // In a list, `to` is the name of all of it.
+        // In a list, `to` is the name of all of it, also behind an object in it.
         match token.strip_prefix('$') {
             Some(variable) => found.gives.push((variable, to)),
             None if token == ":" => to = before,
             None => {}
         }
         match token {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth -= 1,
+            "(" | "[" | "{" => {
+                outer.push(to);
+                depth += 1;
+            }
+            ")" | "]" | "}" => {
+                to = outer.pop().unwrap_or_default();
+                depth -= 1;
+            }
             // The name before it was the one that the answer has it under.
             ":" if depth == 1 => {
                 found.fields.pop();
@@ -431,15 +454,19 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
     Some(found)
 }
 
-/// Reads what stands in parentheses that are open: the variables in it.
-fn arguments<'a>(tokens: &mut Tokens<'a>) -> Option<Vec<&'a str>> {
+/// Reads what stands in parentheses that are open: the variables in it, each with the
+/// text or the number that it is without another.
+fn arguments<'a>(tokens: &mut Tokens<'a>) -> Option<Vec<(&'a str, &'a str)>> {
     let (mut depth, mut before, mut variables) = (1usize, "", Vec::new());
     while depth > 0 {
         let token = tokens.next()?;
         match token {
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" => depth -= 1,
-            ":" if depth == 1 => variables.extend(before.strip_prefix('$')),
+            ":" if depth == 1 => variables.extend(before.strip_prefix('$').map(|it| (it, ""))),
+            _ if depth == 1 && before == "=" => {
+                variables.last_mut().into_iter().for_each(|it| it.1 = token);
+            }
             _ => {}
         }
         before = token;
@@ -549,13 +576,13 @@ pub fn in_script(script: &str, left: &mut usize) -> Vec<Written> {
             // A name of one letter takes the room of many when it is kept.
             let names = part.variables.len() + part.uses.len();
             *left = left.saturating_sub(part.text.len() + 64 * names);
-            let own = |names: &[&str]| names.iter().map(|it| it.to_string()).collect();
+            let own = |name: &str| name.to_string();
             found.push(Written {
                 kind: part.kind,
                 name: part.name.to_string(),
                 text: part.text.to_string(),
-                variables: own(&part.variables),
-                uses: own(&part.uses),
+                variables: part.variables.iter().map(|it| own(it.0)).collect(),
+                uses: part.uses.into_iter().map(own).collect(),
             });
         }
     }

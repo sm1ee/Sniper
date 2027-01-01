@@ -96,6 +96,24 @@ sniper-cli --output compact session group list
 - `session group list`는 세션마다 `group`과 `created_by`를 출력합니다. `session list`의 필드는 그대로입니다.
 - `session group rename`은 그룹의 모든 세션을 한 번에 옮깁니다. 새 이름의 그룹이 이미 있으면 그 그룹에 합칩니다.
 
+## Replace 규칙과 스크립트
+
+```bash
+sniper-cli --output compact capture auto-replace list --summary
+sniper-cli capture auto-replace test --script sign.js --id 128
+sniper-cli capture auto-replace add-script sign.js --host api.example.com --used-in proxy,replay --yes
+sniper-cli capture auto-replace test --rule sign --id 128 --place replay
+sniper-cli capture auto-replace set --file rules.json --dry-run
+```
+
+`list`는 `set`이 받는 형식 그대로 규칙 전체를 출력합니다. `set`은 목록 전체를 바꿉니다. `list --summary`는 규칙마다 이름, 적용할 곳, 켜져 있는지, 스크립트의 첫 줄이 담긴 짧은 행을 하나씩 출력합니다.
+
+`add-script`는 JavaScript 파일을 규칙으로 목록 끝에 추가하고 다른 규칙은 건드리지 않습니다. 이름은 `--name`에 준 값이고, 없으면 파일 이름입니다. 같은 이름의 스크립트가 이미 있으면 그 스크립트의 코드를 바꿉니다. 이때 주지 않은 옵션의 값은 그대로 남고, `--off`를 주지 않으면 규칙이 켜집니다. 새 스크립트는 프록시, Replay, Fuzzer에 적용되고, 점검에는 `--used-in`으로 지정해야 적용됩니다. `-`를 주면 코드를 stdin에서 읽습니다.
+
+`test`는 캡처한 요청과 그 응답에 규칙 하나를 실행하고, 요청과 응답의 실행 전후를 보여 줍니다. 아무것도 보내거나 저장하지 않습니다. 저장된 규칙(`--rule`), 스크립트(`--script`), JSON으로 쓴 규칙(`--file`)을 쓸 수 있습니다.
+
+오류에는 스크립트의 몇 번째 줄인지 나옵니다. 캡처에서는 행의 `notes`에 어떤 규칙이 그 행을 바꿨는지, 어떤 스크립트가 왜 실패했는지, 도착하는 대로 넘긴 응답에 어떤 스크립트가 실행되지 않았는지 나옵니다. 스크립트로 할 수 있는 일은 [Sniper로 HTTP 디버깅하기](http-debugging.md#a-rule-as-a-script)에 있습니다.
+
 <a id="reads-writes-and-the-manifest"></a>
 ## 읽기, 쓰기, manifest
 

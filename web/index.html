@@ -702,11 +702,12 @@
                   <h2 id="matchReplaceEditorTitle">New rule</h2>
                   <div class="toolbar-actions">
                     <button class="primary-action keeps-place" id="saveMatchReplaceRuleButton" type="button" disabled hidden>Save</button>
+                    <button class="secondary-action" id="testMatchReplaceRuleButton" type="button">Test</button>
                     <button class="secondary-action" id="deleteMatchReplaceRuleButton" type="button">Delete</button>
                   </div>
                 </header>
                 <div class="settings-form hidden" id="matchReplaceForm">
-                  <label class="settings-field">
+                  <label class="settings-field not-for-a-script">
                     <span>Message</span>
                     <select id="matchReplaceScope">
                       <option value="request">Request</option>
@@ -722,9 +723,29 @@
                       <option value="header_value">Header value</option>
                       <option value="body">Body</option>
                       <option value="new_header">New header</option>
+                      <option value="script">Script</option>
                     </select>
                   </label>
-                  <div class="match-replace-search-group">
+                  <label class="settings-field for-a-script">
+                    <span>Name</span>
+                    <input id="matchReplaceDescription" type="text" />
+                  </label>
+                  <div class="match-replace-code for-a-script">
+                    <div class="match-replace-code-head">
+                      <span>Code</span>
+                      <button class="view-tab" id="matchReplaceExamplesButton" type="button" aria-haspopup="menu">Examples</button>
+                    </div>
+                    <div class="match-replace-code-box">
+                      <div id="matchReplaceCodeCM" class="cm-container" data-editor-label="Code"></div>
+                      <footer class="pane-footer" id="matchReplaceCodeFooter" hidden>
+                        <label class="pane-search" aria-label="Search code">
+                          <input id="matchReplaceCodeSearch" type="search" placeholder="Search code" />
+                        </label>
+                        <span id="matchReplaceCodeSearchMeta"></span>
+                      </footer>
+                    </div>
+                  </div>
+                  <div class="match-replace-search-group not-for-a-script">
                     <label class="settings-field">
                       <span>Find</span>
                       <input id="matchReplaceSearch" type="text" placeholder="foo.example.com" />
@@ -740,9 +761,19 @@
                       </label>
                     </div>
                   </div>
-                  <div class="settings-field">
+                  <div class="settings-field not-for-a-script">
                     <label class="match-replace-replace-head"><span id="matchReplaceReplaceLabel">Replace</span><input class="switch-input" id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked /></label>
                     <input id="matchReplaceReplace" type="text" aria-label="Replacement" placeholder="bar.example.com" />
+                  </div>
+                  <p class="match-replace-error" id="matchReplaceError" role="alert" hidden></p>
+                  <div class="match-replace-places" id="matchReplacePlaces" role="group" aria-labelledby="matchReplacePlacesLabel">
+                    <span id="matchReplacePlacesLabel">Used in</span>
+                    <div class="match-replace-search-options">
+                      <label class="settings-toggle"><input type="checkbox" value="proxy" /><span>Proxy</span></label>
+                      <label class="settings-toggle"><input type="checkbox" value="replay" /><span>Replay</span></label>
+                      <label class="settings-toggle"><input type="checkbox" value="fuzzer" /><span>Fuzzer</span></label>
+                      <label class="settings-toggle"><input type="checkbox" value="checks" /><span>Checks</span></label>
+                    </div>
                   </div>
                   <details id="matchReplaceAddress">
                     <summary>Host and path</summary>
@@ -845,6 +876,7 @@
                         <button class="context-menu-item" id="findingsDetailJump" type="button" role="menuitem">Show in HTTP</button>
                         <button class="context-menu-item" id="findingsDetailOtherSite" type="button" role="menuitem" hidden>Try as another site…</button>
                         <button class="context-menu-item" id="findingsDetailSendFuzzer" type="button" role="menuitem" data-shortcut="mod+i">Send to Fuzzer</button>
+                        <button class="context-menu-item" id="findingsDetailReport" type="button" role="menuitem">Copy report</button>
                         <button class="context-menu-item" id="findingsDetailEdit" type="button" role="menuitem">Edit…</button>
                         <button class="context-menu-item" id="findingsDetailHide" type="button" role="menuitem">Hide</button>
                       </div>
@@ -2399,7 +2431,7 @@
     </div>
 
     <div class="modal-backdrop hidden" id="compareModal">
-      <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="compareTitle">
+      <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="compareTitle" aria-describedby="compareFoot">
         <header class="modal-header">
           <h2 id="compareTitle">Compare</h2>
           <div class="compare-tabs">
@@ -2410,6 +2442,7 @@
         </header>
         <div class="modal-body compare-body">
           <pre id="compareDiffView" class="simple-code-view compare-diff-view" tabindex="0"></pre>
+          <div class="compare-foot" id="compareFoot" hidden></div>
         </div>
       </div>
     </div>
@@ -2679,6 +2712,7 @@
     <script src="/agent-code.js" defer></script>
     <script src="/agent.js" defer></script>
     <script src="/replay-changes.js" defer></script>
+    <script src="/script-rule.js" defer></script>
     <script src="/sources.js" defer></script>
     <script src="/sign-ins.js" defer></script>
     <script src="/access.js" defer></script>

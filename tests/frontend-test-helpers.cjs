@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8")
 // Load only the named functions: running app.js itself would start the UI and
 // make API requests. Top-level functions in this file end at column zero.
 function loadFunctions(names, globals = {}) {
-  const context = vm.createContext({ console, agentController: null, _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
+  const context = vm.createContext({ console, agentController: null, SniperScriptRule: require("../web/script-rule.js"), _historySources: null, _replaySources: null, findRunningFuzzerAttack: async () => {}, ...globals });
   if (["readApiErrorMessage", "viewSessionById", "deleteSessionById", "recordMainListenerInto", "loadOlderWebsocketFrames", "readReplaySendError"].some(name => names.includes(name))) {
     names = [...new Set([...names, "withoutIds"])];
   }
@@ -93,6 +93,15 @@ function loadFunctions(names, globals = {}) {
   }
   if (names.some(name => ["tableArrowStep", "isEditableTarget"].includes(name))) names = [...new Set([...names, "keepsArrows"])];
   if (names.includes("loadTransactions")) names = [...new Set([...names, "heldHistoryRows"])];
+  // The editor of Replace rules. A fixture without a code editor has no scripts.
+  if (names.includes("syncMatchReplaceEditor")) {
+    names = [...new Set([...names, "syncRuleFields", "noteMatchReplaceEdit", "editMatchReplaceRule"])];
+    if (!names.includes("showRuleError")) context.showRuleError ??= () => {};
+  }
+  if (names.includes("renderMatchReplaceRules")) {
+    names = [...new Set([...names, "focusRuleEditor", "ruleErrorText"])];
+    if (!names.includes("renderRuleCode")) context.renderRuleCode ??= () => {};
+  }
   // A button that is still there after its work has the focus again. What the
   // focus goes to otherwise is in goes-on-focus.test.cjs.
   if (!names.includes("goOnHere")) {

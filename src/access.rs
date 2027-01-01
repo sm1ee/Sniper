@@ -313,7 +313,7 @@ fn session_load_error(error: anyhow::Error) -> ApiError {
 }
 
 /// The request of History with this id or number.
-async fn named(session: &SessionContext, request: &str) -> Result<Uuid, String> {
+pub(crate) async fn named(session: &SessionContext, request: &str) -> Result<Uuid, String> {
     let request = request.trim().trim_start_matches('#');
     match (Uuid::parse_str(request), request.parse()) {
         (Ok(id), _) => Ok(id),

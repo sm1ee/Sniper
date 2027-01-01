@@ -335,7 +335,9 @@ sniper-cli capture intercept forward --id <uuid> --dry-run
 sniper-cli capture response-intercept forward --id <uuid> --dry-run
 sniper-cli capture web-socket list --limit 20
 sniper-cli capture web-socket get --id <uuid>
-sniper-cli capture auto-replace list
+sniper-cli --output compact capture auto-replace list --summary
+sniper-cli capture auto-replace test --script sign.js --id <number or uuid>
+sniper-cli capture auto-replace add-script sign.js --host api.example.com --dry-run
 sniper-cli capture auto-replace set --file rules.json --dry-run
 sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --dry-run
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
@@ -369,6 +371,7 @@ On every launch the desktop app overwrites this skill in the default skill folde
 - Read `capture http get`, `replay list` or `capture web-socket get` before you assume anything about stored request state. `replay list` prints the whole workspace, each tab with its request and answers: find the tab with `--summary`, one short row for each.
 - `capture web-socket get` gives the newest 1,000 frames. When `older_before_index` is in the answer there are older ones: pass it as `--before-index` before you say that a message is not there.
 - Give a match-replace rule a `host_pattern` (as in Scope) and a `path_pattern` (a part of the path) when it is for one place; without them it changes every site. Such a rule is listed with `enabled: false`, for older versions: `conditional_enabled` is whether it is on.
+- A match-replace rule can be a script: JavaScript with `onRequest(request)`, `onResponse(response, request)` or both, for what no search and replace can do, such as signing a body anew. Put one in with `capture auto-replace add-script <file.js>`, which changes the script with that name if there is one, and not with `set`, which replaces the whole list. Run `capture auto-replace test` on a captured request first: it sends nothing, and an error has its line. `--used-in` takes `proxy`, `replay`, `fuzzer` and `checks`; leave `checks` out unless the user asks, as a check then takes what the script writes for the server's answer. `enabled` and `conditional_enabled` of a script or of a rule with `used_in` are both false in `list`: `placed_enabled` is whether it is on. After a capture read the `notes` of the row: they say which script failed or did not run, and why.
 - `templates library download` contacts GitHub; ask the user before you run it with `--yes`. `--main` takes main's newest commit: templates not released yet, with no checksum. A downloaded library then updates itself once a day; run `templates library auto-update --enabled false` only when the user asks. Turned-on templates check only captured traffic of in-scope hosts and never send requests; their findings appear under category `nuclei`.
 - Known-vulnerability findings (category `known_cve`) come from a library's version string alone. Report them as leads to confirm, never as confirmed vulnerabilities. Sniper fetches their data once a day; `vulndata update` contacts raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, so run it only when the user asks.
 - `templates scan start` sends requests to the targets. Run `templates scan preview` first, show the user what it will send, and start it with `--yes` only when they agree. Never add `--allow-risk` on your own. Its findings are `nuclei:<template-id>`. Every exchange joins HTTP history unless `--history matched`; `--on` sends the templates turned on.

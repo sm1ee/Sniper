@@ -12,6 +12,7 @@ function fixture() {
   const input = () => ({ value: "" });
   const classes = new Set();
   const els = {
+    searchInput: input(), websocketSearchInput: input(),
     targetScopeEditor: input(), targetScopeExcludeEditor: input(), targetTree: { dataset: {}, querySelectorAll: () => [] },
     saveTargetScopeButton: { classList: { toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); } } },
   };
@@ -25,8 +26,9 @@ function fixture() {
     "currentSessionId", "sessionQueryPath", "formatScopePatternsText", "scopePatternLines", "scopeLists", "syncTargetScopeDraft",
     "saveTargetScope", "changeSavedScope", "addHostToScope", "hostForScope", "hostMatchesScopePattern", "normalizeHostForMatching",
     "hostWithoutPort", "asciiHost", "reloadScopeUnderDraft", "renderTarget", "savedOver", "changedElsewhere", "requireOkResponse",
-    "readApiErrorMessage", "formatStructuredApiErrorMessage",
+    "readApiErrorMessage", "formatStructuredApiErrorMessage", "currentUnsavedEdits", "keepUnsavedEdits", "restoreUnsavedEdits",
   ], {
+    unsavedEdits: new Map(), sessionSearches: new Map(), proxySettingsDirty: () => false,
     state, els, document, URLSearchParams, workspaceStateGeneration: 0, console: { error() {} },
     expectedActiveSessionIdForWrite: () => null, renderInterceptStatus() {}, renderProxySettings() {},
     renderTargetScopeBlock() {}, invalidateVisibleEntriesCache() {}, scheduleRefresh() {}, writeRows() {},
@@ -175,6 +177,45 @@ test("Undo leaves the same host where it was typed on the Scope page, not saved"
   assert.equal(f.unsaved(), true);
   assert.equal(await f.context.saveTargetScope({ skipReload: true }), true);
   assert.deepEqual(f.server.scope_patterns, ["a.example.com", "api.example.com"]);
+});
+
+test("a typed host is kept when the window leaves the session before Undo is answered", async () => {
+  for (const typed of ["a.example.com\napi.example.com", "a.example.com\napi.example.com\nother.example.com"]) for (const until of ["read", "saved"]) {
+    const f = fixture(), { context: c, state } = f;
+    // As reloadSessionWorkspace does on the way to another session, and back.
+    const show = async (id) => {
+      c.keepUnsavedEdits();
+      c.workspaceStateGeneration += 1;
+      Object.assign(state, { activeSession: { id }, targetScopeDirty: false, targetScopeBegan: null, targetScopeEditorSessionId: null });
+      if (id === "session-a") { await c.loadTargetSiteMap(true); c.restoreUnsavedEdits(); } else f.els.targetScopeEditor.value = "";
+    };
+    await c.loadTargetSiteMap();
+    f.type(typed);
+    await c.addHostToScope("api.example.com");
+    const ask = c.fetch, post = c.postRuntimeSettings;
+    if (until === "read") c.fetch = async (...given) => { c.fetch = ask; await show("session-b"); return ask(...given); };
+    else c.postRuntimeSettings = async (...given) => { const said = await post(...given); await show("session-b"); return said; };
+    await f.actions[0][2]();
+    assert.deepEqual([state.activeSession.id, f.server.scope_patterns, f.els.targetScopeEditor.value], ["session-b", ["a.example.com"], ""]);
+    c.postRuntimeSettings = post;
+    await show("session-a");
+    assert.deepEqual([f.els.targetScopeEditor.value, f.unsaved()], [typed, true], until);
+    assert.equal(await c.saveTargetScope({ skipReload: true }), true, "nobody else changed it");
+    assert.deepEqual(f.server.scope_patterns, typed.split("\n"));
+  }
+});
+
+test("an Undo that fails leaves the host saved, and a save goes on from there", async () => {
+  const f = fixture(), post = f.context.postRuntimeSettings;
+  await f.context.loadTargetSiteMap();
+  f.type("a.example.com\napi.example.com");
+  await f.context.addHostToScope("api.example.com");
+  f.context.postRuntimeSettings = async () => { throw new Error("offline"); };
+  await assert.rejects(f.actions[0][2](), /offline/);
+  f.context.postRuntimeSettings = post;
+  f.type("a.example.com\napi.example.com\nother.example.com");
+  assert.equal(await f.context.saveTargetScope({ skipReload: true }), true);
+  assert.deepEqual(f.server.scope_patterns, ["a.example.com", "api.example.com", "other.example.com"]);
 });
 
 test("a typed host that was taken out again before Undo does not come back", async () => {

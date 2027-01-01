@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use chrono::Utc;
 use sniper::{
-    match_replace::{MatchReplaceRule, MatchReplaceScope, MatchReplaceStore, MatchReplaceTarget},
+    match_replace::{
+        MatchReplaceRule, MatchReplaceScope, MatchReplaceStore, MatchReplaceTarget, UsedIn,
+    },
     model::{
         BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, TrafficKind, TransactionRecord,
     },
@@ -145,6 +147,8 @@ async fn bench_all_hot_paths() {
                 case_sensitive: false,
                 host_pattern: String::new(),
                 path_pattern: String::new(),
+                script: None,
+                used_in: None,
             })
             .collect();
         let store = MatchReplaceStore::from_rules(rules);
@@ -161,7 +165,7 @@ async fn bench_all_hot_paths() {
         let t0 = Instant::now();
         let mut changed_count = 0usize;
         for _ in 0..1_000 {
-            let applied = store.apply_request(req.clone()).await;
+            let applied = store.apply_request(UsedIn::Proxy, req.clone()).await;
             if applied.traffic_changed {
                 changed_count += 1;
             }

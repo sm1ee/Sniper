@@ -96,6 +96,25 @@ sniper-cli --output compact session group list
 - `session group list` は各セッションの `group` と `created_by` を出力します。`session list` の出力フィールドは従来どおりです。
 - `session group rename` はそのグループの全セッションを1回の書き込みで移動します。移動先のグループ名がすでに存在する場合はそこへ統合されます。
 
+<a id="replace-rules-and-scripts"></a>
+## Replaceルールとスクリプト
+
+```bash
+sniper-cli --output compact capture auto-replace list --summary
+sniper-cli capture auto-replace test --script sign.js --id 128
+sniper-cli capture auto-replace add-script sign.js --host api.example.com --used-in proxy,replay --yes
+sniper-cli capture auto-replace test --rule sign --id 128 --place replay
+sniper-cli capture auto-replace set --file rules.json --dry-run
+```
+
+`list` は、ルール全体を `set` が受け取る形式で出力します。`set` は一覧全体を置き換えます。`list --summary` は、ルールごとに短い項目を1つ出力します。項目に入るのは、名前、使う場所、オンかどうか、スクリプトの最初の行です。
+
+`add-script` は、JavaScriptファイルをルールとして一覧の末尾に追加し、ほかのルールは変更しません。ルールの名前は `--name` の値で、指定しなければファイル名です。同じ名前のスクリプトがすでにある場合は、そのコードを新しいものに替えます。このとき、指定しなかった項目は元のままですが、`--off` を付けない限りオンになります。新しいスクリプトは、プロキシ、Replay、Fuzzerで使います。検査では、`--used-in` で指定しない限り使いません。`-` を指定すると、コードを標準入力から読み込みます。
+
+`test` は、キャプチャ済みのリクエストとそのレスポンスに1つのルールを実行し、それぞれの変更前と変更後を表示します。何も送信せず、何も保存しません。ルールには、保存済みのもの（`--rule`）、スクリプト（`--script`）、JSONのルール（`--file`）のどれかを指定します。
+
+エラーには、スクリプトの行番号が入ります。キャプチャした行の `notes` には、その行を変更したルール、失敗したスクリプトとその理由、届いたまま渡したレスポンスに対して実行されなかったスクリプトが入ります。スクリプトでできることは、[SniperでのHTTPデバッグ](http-debugging.md#a-rule-as-a-script) を参照してください。
+
 <a id="reads-writes-and-the-manifest"></a>
 ## 読み取り・書き込みとマニフェスト
 
