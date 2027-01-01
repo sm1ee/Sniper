@@ -106,7 +106,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 |---|---|
 | **Proxy** | HTTP転送、HTTPS MITM、gRPC呼び出し、認証付き上流HTTP/SOCKS5プロキシチェーン、永続ルートCA、`https://sniper` 証明書ページ。**Connect elsewhere** は、リクエストとTLSの名前をそのままにして、ホストを別のサーバーへ接続 |
 | **Browsers** | ワンクリックでプロキシとCAが設定済みのブラウザを起動。AIエージェントからの操作にも対応 |
-| **Capture** | HTTP履歴、フレームを検索できるWebSocketセッション、Interceptキュー、Replaceルール、HTML・画像レスポンスのサンドボックス描画。**hosts not read** はHTTPSを読み取れなかったホストとその理由を一覧表示。**Import…** はHARファイルやBurpで保存したリクエストを取り込み、**Save as HAR** はSniperが把握しているログイン情報を隠したHARファイルを書き出す |
+| **Capture** | HTTP履歴、フレームを検索できるWebSocketセッション、Interceptキュー、HTML・画像レスポンスのサンドボックス描画。**hosts not read** はHTTPSを読み取れなかったホストとその理由を一覧表示。**Import…** はHARファイルやBurpで保存したリクエストを取り込み、**Save as HAR** はSniperが把握しているログイン情報を隠したHARファイルを書き出す。**Replace** はルールでメッセージを変更する。検索と置換のほか、署名、復号、応答、破棄ができるJavaScriptの [スクリプト](../ja/guides/http-debugging.md#a-rule-as-a-script) も使える |
 | **TCP** | 非HTTPプロトコル向けリレー。ターゲットへのTCP/UDPリスナー（TLS復号、許可時の他端末アクセス対応）およびHTTPを運ばないCONNECTトンネル（TLSなら復号）を処理。接続ごとにHex/Textでメッセージ単位に表示・検索でき、Interceptで読み込みデータの保留・編集・転送・破棄、Replayで再送可能（[ガイド](../guides/tcp-relay.md)） |
 | **Findings** | 機密データ、公開されたソースコードとファイル、言語ごとのエラーとデバッグ画面、CORS、不足ヘッダー、JWTの問題、Service Mapが特定した管理エンドポイントやバックエンドアドレスのパッシブ検査。サイト・ホスト・エンドポイント・値ごとに1件だけ記録し、同じホストの同じ問題は展開できる1行にまとめる。**Rescan** で既存トラフィックを再検査。リクエストのメニューの **Check inputs…** は、値ごとに無害な記号を送り、サーバーが正しく扱えない値を示す。サーバーのファイルを開く値、別サイトへリダイレクトする値、レスポンスヘッダーを作る値、データベースの演算子として読まれる値も見つける。**Guess parameters…** はGETに約1,450個のパラメーター名か104個のヘッダーを試し、応答が変わるものを示す。**Add finding…** は自分で見つけたものを書き留める。**Copy report** はfindingをリクエスト付きのレポートにし、サインイン情報は除く |
 | **Scan ▸ Recon** | スコープ内クローラー、urlscan、Waybackによるセッションごとのエンドポイント探索。外部サービスごとの同意確認と上限設定に対応 |
