@@ -1850,6 +1850,49 @@ mod tests {
             ] {
                 assert_eq!(told(&text), hidden, "{text}");
             }
+            // The variables as a text, and both in an address and in a form.
+            let in_a_text = |it: &str| {
+                let it = serde_json::json!(it).to_string();
+                it[1..it.len() - 1].to_string()
+            };
+            let (asks, its) = (in_a_text(variables), query.as_str().unwrap());
+            let text = format!(r#"{{"variables": "{asks}","query": {query},"a":"b"}}"#);
+            let hidden_in_it: Vec<_> = hidden.iter().map(|it| in_a_text(it)).collect();
+            assert_eq!(told(&text), hidden_in_it, "{text}");
+            let (asks, its) = (encoded(variables), encoded(its));
+            let hidden: Vec<_> = hidden.iter().map(|it| encoded(it)).collect();
+            for text in [
+                format!("GET /graphql?query={its}&variables={asks} HTTP/1.1\nhost: example.com\n"),
+                format!("variables={asks}&operationName=L&query={}", its.replace("%20", "+")),
+                // As a browser writes it, and in a text of JSON.
+                format!(
+                    r#"{{"url":"/graphql?a=b&query={its}","next":"/graphql?query={its}&variables={}","b":1}}"#,
+                    asks.replace("%3A", ":").replace("%7B", "{").replace("%7D", "}").replace("%2C", ",")
+                ),
+            ] {
+                assert_eq!(told(&text), hidden, "{text}");
+            }
+        }
+        // A name of its own tells as much there, and a search says nothing.
+        let json = encoded(r#"{"input":{"password":"Vb7kQ2","note":"Xy9pL4"}}"#);
+        let text = format!(
+            "/graphql?query=mutation(%24input%3AIn)%7Ba(b%3A%24input)%7Bid%7D%7D&variables={json}"
+        );
+        assert_eq!(told(&text), ["Vb7kQ2"], "{text}");
+        // A letter of another encoding, and a query in another one.
+        let query = "mutation($p: ID) { in(password: $p) { id } }";
+        let text = format!(
+            "variables=%7B%22n%22%3A%22%FF%22%2C%22p%22%3A%22Vb7kQ2%22%7D&query={}",
+            encoded(query)
+        );
+        assert_eq!(told(&text), ["Vb7kQ2"], "{text}");
+        let text = format!(r#"{{"query":{{"query":"{query}","variables":{{"p":"Vb7kQ2"}}}}}}"#);
+        assert_eq!(told(&text), ["Vb7kQ2"], "{text}");
+        for text in [
+            "/search?query=password&variables=Vb7kQ2",
+            "/search?variables=%7B%22p%22%3A%22Vb7kQ2%22%7D",
+        ] {
+            assert!(told(text).is_empty(), "{text}");
         }
     }
 

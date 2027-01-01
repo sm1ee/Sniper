@@ -826,47 +826,117 @@ fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
     }
 }
 
-/// Where a text has the values of the variables of GraphQL, each with the name of what a
-/// query in the same text gives it to.
+/// Where a text has the values of the variables of GraphQL, each with its name and with
+/// that of what a query in the same text gives it to: in JSON, where the variables can be a
+/// text themselves, in an address and in a form.
 pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
-    static FIELD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#""(query|variables)"\s*:\s*"#).expect("valid"));
-    let (mut names, mut values) = (HashMap::<String, Vec<String>>::new(), Vec::new());
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(query|variables)"\s*:\s*|\b(query|variables)="#).expect("valid")
+    });
+    let (mut names, mut values) = (HashMap::new(), Vec::new());
     // A text can have thousands of them that end nowhere.
     let (mut end, mut left) = (0, 16 * graphql::LONGEST_TEXT);
+    let mut left_of_pairs = 4 * graphql::LONGEST_TEXT;
     for field in FIELD.captures_iter(text) {
         let from = field.get(0).expect("whole").end();
         let to = text.ceil_char_boundary(from + graphql::LONGEST_TEXT);
-        let (rest, is_query) = (&text[from..to], &field[1] == "query");
-        if from < end || !rest.starts_with(if is_query { '"' } else { '{' }) {
-            continue;
-        }
-        if left == 0 {
-            break;
-        }
-        let mut read = Deserializer::from_str(rest).into_iter::<Value>();
-        match read.next() {
-            Some(Ok(Value::String(query))) => {
-                gives(&query, &mut names);
+        let (rest, is_a_pair) = (&text[from..to], field.get(2).is_some());
+        let is_query = field[0].contains("query");
+        let (meant, places) = if is_a_pair {
+            // An address in JSON ends with a quote, and variables that nobody encoded have some.
+            let ends =
+                |it: char| it.is_whitespace() || "&#<>".contains(it) || is_query && it == '"';
+            let value = &rest[..rest.find(ends).unwrap_or(rest.len())];
+            if value.len() > left_of_pairs {
+                continue;
             }
-            Some(Ok(_)) => values.push(from..from + read.byte_offset()),
-            _ => {
+            left_of_pairs -= value.len();
+            meant(value, from, false)
+        } else {
+            let begins = if is_query { "\"" } else { "\"{" };
+            if from < end || !rest.starts_with(|it| begins.contains(it)) {
+                continue;
+            }
+            if left == 0 {
+                break;
+            }
+            let mut read = Deserializer::from_str(rest).into_iter::<Value>();
+            if !matches!(read.next(), Some(Ok(_))) {
                 left = left.saturating_sub(rest.len());
                 continue;
             }
+            end = from + read.byte_offset();
+            match rest.starts_with('"') {
+                true => meant(&text[from + 1..end - 1], from + 1, true),
+                false => (text[from..end].to_string(), (from..=end).collect()),
+            }
+        };
+        match is_query {
+            true => gives(&meant, &mut names),
+            false if meant.trim_start().starts_with('{') => values.push((meant, places)),
+            false => {}
         }
-        end = from + read.byte_offset();
     }
-    let mut found = Vec::new();
-    for ((variable, _), value) in values.into_iter().flat_map(|at| members(&text[at])) {
-        for name in names.get(&variable).into_iter().flatten() {
-            strings(text, name, value, &mut found);
+    let mut all = Vec::new();
+    for (text, places) in &values {
+        let mut read = Deserializer::from_str(text).into_iter::<Value>();
+        let Some(Ok(Value::Object(_))) = read.next() else {
+            continue;
+        };
+        for ((variable, _), value) in members(text[..read.byte_offset()].trim_start()) {
+            let given = names.get(&variable).into_iter().flatten();
+            for name in given.chain([&variable]) {
+                let mut found = Vec::new();
+                strings(text, name, value, &mut found);
+                // A field of an input has a name of its own.
+                let own = |it: &str| it.rsplit('.').next().unwrap_or_default().to_string();
+                let found = found.into_iter();
+                all.extend(found.map(|it| (own(&it.name), places[it.at.start]..places[it.at.end])));
+            }
         }
     }
-    // A field of an input has a name of its own.
-    let own = |it: &str| it.rsplit('.').next().unwrap_or_default().to_string();
-    let found = found.into_iter();
-    found.map(|it| (own(&it.name), it.at)).collect()
+    all
+}
+
+/// What a text means that is written for JSON or for an address, and where each byte of that
+/// stands, and its end: the text begins at `from`.
+fn meant(text: &str, from: usize, in_json: bool) -> (String, Vec<usize>) {
+    let (mut meant, mut places, mut at) = (Vec::new(), Vec::new(), 0);
+    while let Some(letter) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let escape = |length: usize| {
+            let it = rest.get(..length)?;
+            match in_json {
+                true => from_str::<String>(&format!("\"{it}\""))
+                    .ok()
+                    .map(String::into_bytes),
+                false => u8::from_str_radix(it.strip_prefix('%')?, 16)
+                    .ok()
+                    .map(|it| vec![it]),
+            }
+        };
+        // `\n`, `\u00e9` and a letter of two of these, and `%22`.
+        let lengths: &[usize] = match letter {
+            '\\' if in_json => &[2, 6, 12],
+            '%' if !in_json => &[3],
+            _ => &[],
+        };
+        let found = lengths.iter().find_map(|it| Some((escape(*it)?, *it)));
+        let (bytes, length) = found.unwrap_or_else(|| {
+            let is_a_blank = letter == '+' && !in_json;
+            let plain = if is_a_blank { ' ' } else { letter };
+            (plain.to_string().into_bytes(), letter.len_utf8())
+        });
+        places.resize(places.len() + bytes.len(), from + at);
+        meant.extend(bytes);
+        at += length;
+    }
+    places.push(from + at);
+    // In another encoding each letter keeps its place.
+    let plain = |it: &u8| if it.is_ascii() { char::from(*it) } else { '?' };
+    let meant = String::from_utf8(meant);
+    let meant = meant.unwrap_or_else(|it| it.as_bytes().iter().map(plain).collect());
+    (meant, places)
 }
 
 /// What a check sends.

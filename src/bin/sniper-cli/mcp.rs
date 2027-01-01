@@ -615,6 +615,14 @@ fn field_before(text: &str) -> (String, String, String) {
     if let Some(end) = ends.max().filter(|end| *end < inner.len()) {
         inner = &inner[end..];
     }
+    // So has JSON: `%7B%22user%22%3A%22bob%22%2C%22password%22%3A%22`.
+    static KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new("(?i)(?:%7b|%2c)(?:%20)*(%22[^%]+%22%3a(?:%20)*(?:%22)?)$")
+            .expect("a valid pattern")
+    });
+    if let Some(key) = KEY.captures(inner).and_then(|it| it.get(1)) {
+        inner = key.as_str();
+    }
     (
         name.to_ascii_lowercase(),
         begins[named.len()..].split_whitespace().collect(),
@@ -3215,6 +3223,9 @@ mod tests {
         let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
         // A query says what its variable is.
         let graphql = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":{"p":"V"}}"#;
+        let as_a_text = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":"{\"n\":\"bob\",\"p\":\"V\"}"}"#;
+        let encoded = "user=1&query=mutation(%24p%3AID)%7Bin(password%3A%24p)%7D&\
+                       variables=%7B%22n%22%3A%22bob%22%2C%22p%22%3A%22V%22%7D";
         for (had, written, is_its_own) in [
             (json, r#"{"user":"eve","password":"V","ref":"L"}"#, true),
             (
@@ -3225,6 +3236,19 @@ mod tests {
             (json, r#"{"login":{"user":"bob","pw":"V"}}"#, false),
             (graphql, &graphql.replace("in(", "signIn("), true),
             (graphql, &graphql.replace("password:", "comment:"), false),
+            // So it does where the variables are a text, or stand in an address or a form.
+            (as_a_text, &as_a_text.replace("bob", "eve"), true),
+            (
+                as_a_text,
+                &as_a_text.replace("password:", "comment:"),
+                false,
+            ),
+            (as_a_text, &as_a_text.replace("p\\", "u\\"), false),
+            (encoded, &encoded.replace("bob", "eve"), true),
+            (encoded, &encoded.replace("password", "comment"), false),
+            (encoded, &encoded.replace("%22p%22", "%22u%22"), false),
+            (encoded, &encoded.replace("bob", "V"), false),
+            (encoded, graphql, false),
             (json, r#"{"user":"V"}"#, false),
             (json, r#"{"password":"L"}"#, false),
             (json, r#"{"note":"L"}"#, false),
