@@ -24665,6 +24665,11 @@ function syncMatchReplaceEditor() {
   const read = (field, value, shown = oneLine) => (field.value === shown(value ?? "") ? value : field.value);
   const chosen = els.matchReplaceTarget.value, asScript = chosen === "script";
   if (asScript !== Boolean(rule.script)) {
+    if (asScript && matchReplaceRuleAddsHeader(rule)) {
+      // Only the fields that New header hides still have Find and the note.
+      els.matchReplaceTarget.value = "header_name";
+      syncMatchReplaceEditor();
+    }
     // The other form of the rule, with what was in its fields before.
     noteMatchReplaceEdit(rule, SniperScriptRule.turned(rule, asScript));
     renderMatchReplaceRules();

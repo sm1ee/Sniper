@@ -568,3 +568,14 @@ test('a save over a field that changed elsewhere too is refused first', async ()
   const again = f.c.saveMatchReplaceRules(); assert.equal(f.requests[3].body.expected_rules[0][0].replace, 'theirs');
   f.respond(3); assert.equal(await again, true);
 });
+// New header hides Find and the note, and only their fields still had them: a turn
+// into a script from there wiped them.
+test('a rule that passes New header on its way to a script keeps its note and what it finds', () => {
+  const f = fixture([rule({ regex: true, annotation_note: 'why', annotation_color: 'red', enabled: false, annotation_only_enabled: true })]);
+  f.edit('Target', 'new_header'); f.edit('Target', 'script');
+  const [now] = f.state.matchReplaceRules;
+  assert.deepEqual([now.script, now.annotation_note, now.annotation_color, now.search], [true, 'why', 'red', '']);
+  f.edit('Target', 'body');
+  assert.deepEqual([now.search, now.regex, now.replace, now.annotation_note, now.annotation_only_enabled], ['example.com', true, 'replacement.example.com', 'why', true]);
+  assert.equal(f.c.matchReplaceRuleUnsaved(now), false);
+});
