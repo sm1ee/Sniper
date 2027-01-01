@@ -169,6 +169,11 @@ test("what the other columns leave is the Title's, which tells one finding from 
   assert.ok(1000 - others >= 270, "nor does the title for the category");
 });
 
+test("the row that was pressed looks selected while the pointer is on it still", () => {
+  assert.match(css, /\.findings-table \.history-row:not\(\.selected\):hover td \{/);
+  assert.match(css, /\.recon-table tbody tr:not\(\.recon-selected\):hover td \{/);
+});
+
 // It is a flex box, which the attribute alone does not hide: "Try as another site…"
 // stood in the menu of each finding.
 test("an entry of a menu that does not fit is not shown", () => {

@@ -8084,7 +8084,7 @@ button.utility-button.replay-tab-add {
 .findings-title > span { overflow: hidden; text-overflow: ellipsis; }
 .findings-table td.findings-under { padding-left: 24px; color: var(--text-soft); }
 .findings-table .history-row { cursor: pointer; }
-.findings-table .history-row:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.findings-table .history-row:not(.selected):hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 
 .severity-badge {
   display: inline-block;
@@ -11713,7 +11713,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .recon-table th[data-sort="evidence"] { width: 124px; }
 .recon-table th[data-sort="sources"] { width: 125px; }
 .recon-table tbody tr[data-endpoint-key], .recon-table tbody tr[data-template-id] { cursor: pointer; }
-.recon-table tbody tr:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+.recon-table tbody tr:not(.recon-selected):hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .recon-table td { vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
 .recon-table thead th { position: sticky; top: 0; z-index: 1; background: var(--panel-elevated); }
 /* A sticky header cell stacks on its own, so the next one would cover a
