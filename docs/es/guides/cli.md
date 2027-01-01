@@ -162,6 +162,37 @@ sniper-cli --output compact session group list
 - `session group rename` mueve todas las sesiones del grupo en una sola
   escritura. Si ya existe un grupo con el nuevo nombre, las absorbe.
 
+<a id="replace-rules-and-scripts"></a>
+## Reglas Replace y scripts
+
+```bash
+sniper-cli --output compact capture auto-replace list --summary
+sniper-cli capture auto-replace test --script sign.js --id 128
+sniper-cli capture auto-replace add-script sign.js --host api.example.com --used-in proxy,replay --yes
+sniper-cli capture auto-replace test --rule sign --id 128 --place replay
+sniper-cli capture auto-replace set --file rules.json --dry-run
+```
+
+`list` imprime las reglas completas, tal como las recibe `set`: `set` reemplaza
+la lista entera. `list --summary` da una fila corta por regla, con su nombre,
+dónde se usa, si está activada y la primera línea de un script.
+
+`add-script` añade un archivo JavaScript como regla, al final de la lista, y no
+toca las demás reglas. Su nombre es `--name` o el del archivo. Si ya hay un
+script con ese nombre, recibe el código nuevo: lo que no indiques queda como
+estaba, y el script queda activado salvo que pongas `--off`. Uno nuevo se usa en
+el proxy, Replay y el Fuzzer, y no en las comprobaciones salvo que `--used-in`
+lo indique. Con `-`, el código llega por stdin.
+
+`test` ejecuta una regla sobre una petición capturada y su respuesta, y muestra
+ambas antes y después. No envía ni guarda nada. La regla es una guardada
+(`--rule`), un script (`--script`) o una regla en JSON (`--file`).
+
+Un error nombra la línea del script. En una captura, las `notes` de la fila
+indican qué regla la cambió, qué script falló y por qué, y cuál no se ejecutó
+sobre una respuesta que se pasó tal como llegaba. Lo que puede hacer un script
+está en [Depuración de HTTP con Sniper](http-debugging.md#a-rule-as-a-script).
+
 <a id="reads-writes-and-the-manifest"></a>
 ## Lecturas, escrituras y el manifiesto
 
