@@ -450,10 +450,15 @@ impl Accounts<'_> {
         }
     }
 
-    /// Whether it can be a code by its digits, under a name that says no other number.
+    /// Whether it can be a code by its digits, under a name that says no other number. Nor does
+    /// each thing that a query gives it to.
     pub(super) fn has_digits(&self, it: &Input) -> bool {
         let is_one = self.writes && (4..=8).contains(&it.value.len()) && it.is_number();
-        is_one && it.part != Part::Path && !has_a_word(&it.name, NUMBERS)
+        if !is_one || it.part == Part::Path || has_a_word(&it.name, NUMBERS) {
+            return false;
+        }
+        let mut given = self.given.named(it).skip(1).peekable();
+        given.peek().is_none() || !given.all(|it| has_a_word(&it.name, NUMBERS))
     }
 
     /// Those that a value is or has in it.

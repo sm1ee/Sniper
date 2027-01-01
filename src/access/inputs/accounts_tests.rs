@@ -1143,6 +1143,18 @@ fn what_the_person_says_yes_to() {
             "",
         ),
         (
+            graphql("username: $a, year: $b", json!({ "a": "bob", "b": "2024" })),
+            "",
+        ),
+        // One of these names alone says that it is a number.
+        (
+            graphql(
+                "username: $a, year: $b, geheim: $b",
+                json!({ "a": "bob", "b": "2024" }),
+            ),
+            "variables.b",
+        ),
+        (
             graphql(
                 "action: $a, email: $b, geheim: $c",
                 json!({ "a": "login", "b": "bob", "c": "ab12" }),
