@@ -854,10 +854,15 @@ async fn bodies<'a>(
     session: &SessionContext,
     requests: impl Iterator<Item = &'a EditableRequest>,
 ) -> Vec<String> {
-    let texts = requests
-        .map(|request| (body_text(&request.body, &request.body_encoding), 0))
-        .collect();
-    without_values(state, session, texts).await
+    // A query of GraphQL in the address says what the variables in the body are.
+    let whole = |request: &EditableRequest| {
+        let address = request.path.replace(['\r', '\n'], " ");
+        let body = body_text(&request.body, &request.body_encoding);
+        (format!("{address}\n{body}"), 0)
+    };
+    let shown = without_values(state, session, requests.map(whole).collect()).await;
+    let body = |text: String| text.split_once('\n').unwrap_or_default().1.to_string();
+    shown.into_iter().map(body).collect()
 }
 
 fn has_position(text: &str) -> bool {
@@ -3313,6 +3318,35 @@ button "Near" @26 https://pay.example.com/b"#,
         let shown = rules(&[], &[script(&long, json!({}))]);
         assert_eq!(shown.lines().count(), 2_002);
         assert!(shown.ends_with("\n+ last();\n"));
+    }
+
+    // The query that says what `p` is stands in the address.
+    #[tokio::test]
+    async fn a_card_hides_a_body_by_what_stands_in_its_address() {
+        let dir = std::env::temp_dir().join(format!("sniper-cards-{}", Uuid::new_v4()));
+        let state = AppState::new(crate::config::AppConfig {
+            data_dir: dir.clone(),
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 10,
+            max_transaction_entries: 10,
+            body_preview_bytes: 1024,
+        })
+        .unwrap();
+        let session = state.session().await;
+        let mut request = Destination::new("https", "example.com", None).request;
+        request.path = "/graphql?query=mutation(%24p%3AID)%7Bin(password%3A%24p)%7D".into();
+        request.body = r#"{"variables":{"n":"bob","p":"Vb7kQ2"}}"#.into();
+        let plain = EditableRequest {
+            path: "/login".into(),
+            body: "user=bob\npassword=Vb7kQ2".into(),
+            ..request.clone()
+        };
+        let shown = bodies(&state, &session, [&request, &plain].into_iter()).await;
+        assert_eq!(shown[0], r#"{"variables":{"n":"bob","p":"[hidden]"}}"#);
+        assert_eq!(shown[1], "user=bob\npassword=[hidden]");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // The name was put in front, and the end was cut off for it.
