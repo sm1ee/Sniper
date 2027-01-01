@@ -321,6 +321,16 @@ struct Part<'a> {
     uses: Vec<&'a str>,
     /// Those of them that stand beside `fields`.
     spreads: Vec<&'a str>,
+    /// The variables that it gives to an argument or to a field of an input, each with
+    /// the name of that.
+    gives: Vec<(&'a str, &'a str)>,
+}
+
+/// The variables of a text, each with the name that it is given to: `p` and `password` for
+/// `login(password: $p)`. Nothing for a text that is no GraphQL.
+pub(crate) fn given(text: &str) -> Vec<(&str, &str)> {
+    let parts = parts(text).unwrap_or_default();
+    parts.into_iter().flat_map(|it| it.gives).collect()
 }
 
 /// The operations and the fragments of a text, or None for one that is no
@@ -350,6 +360,7 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
         fields: Vec::new(),
         uses: Vec::new(),
         spreads: Vec::new(),
+        gives: Vec::new(),
     };
     let mut token = tokens.next()?;
     if token != "{" {
@@ -384,9 +395,15 @@ fn part<'a>(tokens: &mut Tokens<'a>) -> Option<Part<'a>> {
             return None;
         }
     }
-    let (mut depth, mut before, mut spreads) = (1usize, "{", false);
+    let (mut depth, mut before, mut spreads, mut to) = (1usize, "{", false, "");
     while depth > 0 {
         let token = tokens.next()?;
+        // In a list, `to` is the name of all of it.
+        match token.strip_prefix('$') {
+            Some(variable) => found.gives.push((variable, to)),
+            None if token == ":" => to = before,
+            None => {}
+        }
         match token {
             "(" | "[" | "{" => depth += 1,
             ")" | "]" | "}" => depth -= 1,

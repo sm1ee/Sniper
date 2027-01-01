@@ -1399,6 +1399,50 @@ Check the owner.
         assert!(report.contains(says), "{report}");
     }
 
+    /// `p` tells nothing, and a server can say again what it got.
+    #[tokio::test]
+    async fn a_report_hides_the_password_in_a_variable_of_graphql() {
+        let password = "Gr33n+Kettle";
+        let query = "mutation($u: String!, $p: String!) { login(user: $u, password: $p) { id } }";
+        let json =
+            serde_json::json!({ "query": query, "variables": { "u": "alice", "p": password } });
+        let pairs = [
+            ("query", query),
+            ("variables", &json["variables"].to_string()),
+        ];
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        let by_form = "application/x-www-form-urlencoded";
+        for (path, kind, body) in [
+            ("/graphql".to_string(), "application/json", json.to_string()),
+            ("/graphql".to_string(), by_form, form.clone()),
+            (
+                format!("/graphql?{form}"),
+                "application/json",
+                String::new(),
+            ),
+        ] {
+            let (state, session) = fixture().await;
+            let sent = message(
+                &[("host", "shop.example.com"), ("content-type", kind)],
+                body.as_bytes(),
+            );
+            let says = format!("No user alice with {password}");
+            let answer = message(&[("content-type", "text/plain")], says.as_bytes());
+            let id = found(&session, (sent, Some(answer)), |it| {
+                it.path = path.clone();
+                it.detail = format!("It says {password} again.");
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(!report.contains("Kettle"), "{path} {kind}: {report}");
+            for shown in ["No user alice with [hidden]", "It says [hidden] again."] {
+                assert!(report.contains(shown), "{path} {kind}: {report}");
+            }
+        }
+    }
+
     // All that comes after it was code.
     #[tokio::test]
     async fn a_fence_that_the_detail_leaves_open_ends_with_it() {

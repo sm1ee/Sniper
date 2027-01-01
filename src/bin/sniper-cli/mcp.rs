@@ -3213,6 +3213,8 @@ mod tests {
         let nested = "user=bob&next=%2Fa%3Fid%3D2%26token%3DL";
         let deeper = "user=bob&next=b%253Fid%253D2%2526token%253DL";
         let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
+        // A query says what its variable is.
+        let graphql = r#"{"query":"mutation($p:ID){in(password:$p)}","variables":{"p":"V"}}"#;
         for (had, written, is_its_own) in [
             (json, r#"{"user":"eve","password":"V","ref":"L"}"#, true),
             (
@@ -3221,6 +3223,8 @@ mod tests {
                 true,
             ),
             (json, r#"{"login":{"user":"bob","pw":"V"}}"#, false),
+            (graphql, &graphql.replace("in(", "signIn("), true),
+            (graphql, &graphql.replace("password:", "comment:"), false),
             (json, r#"{"user":"V"}"#, false),
             (json, r#"{"password":"L"}"#, false),
             (json, r#"{"note":"L"}"#, false),

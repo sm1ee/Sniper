@@ -11,7 +11,7 @@ use std::{
 use regex::{Match, Regex};
 
 use crate::{
-    access::inputs::is_of_an_account,
+    access::inputs::{is_of_an_account, variables},
     model::percent_encode,
     scanner::{percent_decode, spells_letters_of_another_script},
     service_map_auth::{is_scheme, mask},
@@ -899,6 +899,10 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             }
         }
     }
+    let of_graphql = variables(text).into_iter();
+    found.extend(
+        of_graphql.filter_map(|(name, at)| tells(&name, &text[at.clone()], false).then_some(at)),
+    );
     let apart = ELEMENT.captures_iter(text).map(|it| (it, false));
     for (field, typed) in apart.chain(ON_A_PAGE.captures_iter(text).map(|it| (it, true))) {
         let value = field.get(2).expect("a value");
@@ -1325,6 +1329,15 @@ mod tests {
             format!("://{}", many(":b@")),
             many(&format!("-----BEGIN {KEY}")),
             format!("-----BEGIN {KEY}{}", many("\\")),
+            many(r#""variables":{"a":"#),
+            many(r#""query":"#),
+            format!(
+                r#"{{"query":"{{a({})}}","variables":{{"p":[{}1]}}}}"#,
+                (0..20_000)
+                    .map(|it| format!("a{it}:$p,"))
+                    .collect::<String>(),
+                many("1,"),
+            ),
         ] {
             named(&text);
             assert!(begun.elapsed().as_secs() < 90, "{}", &text[..30]);
@@ -1801,6 +1814,42 @@ mod tests {
             r#"{"password":{"value":"Password","hint":"Vb7kQ2mZ"},"token":{"value":"string"}}"#,
         ] {
             assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
+
+    /// The name of a variable of GraphQL is anybody's choice.
+    #[test]
+    fn a_variable_has_the_name_of_what_a_query_gives_it_to() {
+        for (query, variables, hidden) in [
+            (
+                "mutation L($u: String!, $p: String!) { login(user: $u, password: $p) { id } }",
+                r#"{"u":"alice","p":"Vb7kQ2"}"#,
+                &["Vb7kQ2"][..],
+            ),
+            // In an object and in a list, as a number, and in a fragment.
+            (
+                "mutation($a: String, $b: [Int!]) { f(input: {name: \"x\", newPassword: $a, \
+                 pin: [$b, 1]}) { ...G } } fragment G on M { g(token: $c) }",
+                r#"{"a":"Xy9p\"L4","b": 4711, "c":"tk81Lmz0"}"#,
+                &[r#"Xy9p\"L4"#, "4711", "tk81Lmz0"],
+            ),
+            ("mutation { f(pins: $a, password: $b) }", r#"{"b":["Vb7kQ2",{"x":"Xy9pL4"}]}"#, &["Vb7kQ2"]),
+            // Each of these says nothing, and the first is what the text of no query has.
+            (
+                "query($p: Int, $w: String = \"password: $w\") { a(page: $p) { password: b(q: $w) } }",
+                r#"{"p":"Vb7kQ2","w":"Xy9pL4","password":""}"#,
+                &[],
+            ),
+            ("password: $p", r#"{"p":"Vb7kQ2"}"#, &[]),
+        ] {
+            let query = serde_json::json!(query);
+            for text in [
+                format!(r#"{{"query":{query},"variables":{variables}}}"#),
+                format!(r#"[{{"variables" : {variables}, "operationName":"L","query" : {query}}}]"#),
+                format!("POST /graphql HTTP/1.1\nhost: example.com\n\n{{\"variables\":{variables},\"query\":{query}}}\n"),
+            ] {
+                assert_eq!(told(&text), hidden, "{text}");
+            }
         }
     }
 

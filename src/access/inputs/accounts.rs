@@ -138,6 +138,7 @@ pub(crate) fn secrets_to_hide(
     let mut secrets = inputs(&asks, captured.graphql.is_some(), fields).secrets;
     secrets.extend(codes_of_links(&asks.path));
     secrets.extend(basic_passwords(&captured.request.headers));
+    secrets.extend(of_graphql(&asks));
     let Some(own) = address(captured) else {
         return secrets;
     };
@@ -154,6 +155,29 @@ pub(crate) fn secrets_to_hide(
             // A year or the number of a page would be hidden in all of the report.
             secrets.extend(its.into_iter().filter(|it| it.value.len() >= A_CODE));
             secrets.extend(codes_of_links(&asks.path));
+        }
+    }
+    secrets
+}
+
+/// A password or a token in the variables of GraphQL, whose own names tell nothing.
+fn of_graphql(asks: &EditableRequest) -> Vec<Secret> {
+    let query = asks.path.split_once('?').map(|(_, query)| query);
+    let form = asks.has_form_body().then_some(&*asks.body);
+    let in_pairs = query.into_iter().chain(form).map(|text| {
+        let pairs: HashMap<_, _> = url::form_urlencoded::parse(text.as_bytes()).collect();
+        let of = |name: &str| pairs.get(name).map_or("", |it| &**it);
+        let (query, variables) = (Value::from(of("query")), of("variables"));
+        format!(r#"{{"query":{query},"variables":{variables}}}"#)
+    });
+    let mut secrets = Vec::new();
+    for text in in_pairs.chain([asks.body.clone()]) {
+        for (name, at) in variables(&text) {
+            let value = &text[at];
+            let is_a_word = matches!(value, "" | "true" | "false" | "null");
+            if !is_a_word && (is_of_an_account(&name) || tells(&name, value, false)) {
+                secrets.push(to_hide(value.into()));
+            }
         }
     }
     secrets
