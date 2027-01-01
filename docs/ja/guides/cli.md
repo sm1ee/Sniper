@@ -131,7 +131,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 
 `text` はボディ内のテキスト、`{"header":{"name":"Location","value":"…"}}` はヘッダー内のテキストです。何も送信しません。シーケンスがほかのリクエストの後に送ったリクエストでは、`--control` を省きます。検出結果にはその前のステップも入り、`findings retest` はそのシーケンスをもう一度実行します。Findingsでは **You** の下に並びます。エージェントが `sniper-cli` を操作している場合は、**Agent** の下に並びます。
 
-`findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。`sent` は送ったリクエストの総数です。`--dry-run` を付けると、送信する最大件数が分かります。対象は、[対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きの検出結果と、[ステップ](http-debugging.md#a-finding-that-needs-several-requests) 付きの検出結果です。ステップ付きの場合、`gone` になることはありません。検出結果のリクエストか、その前のステップに、POSTのようにデータを変える可能性があるものが含まれる場合は `--once` が必要で、1回だけ送ります。
+`findings retest` は、検出結果のリクエストをもう一度送り、結果を出力します。`result` は `still_there`、`not_reproduced`、`gone`、`control_same`、`signed_out` のどれかで、`says` に同じ内容の文が入ります。`sent` は送ったリクエストの総数です。`--dry-run` を付けると、送信する最大件数が分かります。対象は、[対照リクエスト](../../integrations/agent-panel.md#checking-a-finding) 付きの検出結果と、[ステップ](http-debugging.md#a-finding-that-needs-several-requests) 付きの検出結果です。ステップ付きの場合、`gone` になることはありません。検出結果のリクエストか、その前のステップに、POSTのようにデータを変える可能性があるものが含まれる場合は `--once` が必要で、どのリクエストも1回だけ送ります。
 
 リクエストのメニューにある検査には、コマンドもあります。それぞれが何を送るかと、結果の意味は、リンク先を参照してください。出力に `says` があれば、それが結果を文で表したものです。`finding` は、その検査が記録した検出結果です。
 

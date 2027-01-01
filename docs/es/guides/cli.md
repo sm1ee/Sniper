@@ -235,7 +235,7 @@ un hallazgo que tiene un
 con uno que tiene
 [pasos](http-debugging.md#a-finding-that-needs-several-requests), que nunca da
 `gone`. Si su petición, o un paso anterior, puede cambiar algo, como un POST,
-necesita `--once` y se envía una sola vez.
+necesita `--once`, y cada petición se envía una sola vez.
 
 Las comprobaciones del menú de una petición también tienen comandos. Los enlaces
 explican qué envía cada una y qué significan sus resultados. Si una respuesta

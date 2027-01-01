@@ -219,7 +219,7 @@ and `says` the same in words. `sent` counts all the requests that went out, and
 [control](../integrations/agent-panel.md#checking-a-finding), and for one with
 [steps](http-debugging.md#a-finding-that-needs-several-requests), which is never `gone`.
 One whose request, or a step before it, can change something, such as a POST, needs
-`--once` and is sent once.
+`--once`, and each request then goes out once.
 
 The checks in the menu of a request have commands too. The links say what each one sends
 and what its results mean. Where an answer has `says`, that is the result in words, and

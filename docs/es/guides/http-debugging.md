@@ -626,12 +626,16 @@ preguntar si mientras tanto se guarda otra vez la secuencia.
 | Not shown now (403) | No lo tiene. No se comparó con nada, así que mira la respuesta antes de darlo por corregido |
 | Signed out | El servidor respondió como a alguien sin sesión iniciada |
 
-El último resultado se queda, y **Retest** indica el motivo, si una petición
-anterior a ese paso falla o recibe otro estado que cuando añadiste el hallazgo,
-si el servidor está caído u ocupado, o si falta el texto y la secuencia ha
-perdido una de esas peticiones anteriores. No sale nada si la secuencia o el
-paso se borraron, o si el paso tiene ahora otro método u otro host. Pulsa la
-línea para abrir la secuencia.
+**Retest** también puede terminar sin respuesta. Entonces indica el motivo, y el
+último resultado se queda:
+
+- una petición anterior a ese paso falla, o recibe otro estado que cuando
+  añadiste el hallazgo;
+- el servidor está caído u ocupado;
+- falta el texto, y una petición anterior a ese paso ya no está en la secuencia.
+
+No sale nada si la secuencia o el paso se borraron, o si el paso tiene ahora otro
+método u otro host. Pulsa la línea del resultado para abrir la secuencia.
 
 **Copy report** incluye las peticiones como pasos numerados, cada uno con su
 estado y los nombres de los valores que un paso posterior toma de su respuesta.

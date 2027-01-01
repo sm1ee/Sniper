@@ -131,7 +131,7 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 
 `text`는 본문에 있는 텍스트이고, `{"header":{"name":"Location","value":"…"}}`은 헤더에 있는 텍스트입니다. 아무것도 보내지 않습니다. 시퀀스가 다른 요청에 이어서 보낸 요청이면 `--control`을 빼세요. 그러면 Finding에 그 앞의 단계가 들어가고, `findings retest`가 그 시퀀스를 다시 실행합니다. Findings에는 **You** 아래에 나오고, 에이전트가 `sniper-cli`를 조작했으면 **Agent** 아래에 나옵니다.
 
-`findings retest`는 Finding의 요청을 다시 보내고 결과를 출력합니다. `result`는 `still_there`, `not_reproduced`, `gone`, `control_same`, `signed_out` 중 하나이고, `says`는 같은 결과를 문장으로 알려 줍니다. `sent`는 나간 요청을 모두 센 수이고, 몇 개까지 나갈 수 있는지는 `--dry-run`에 나옵니다. [대조 요청(control)](../../integrations/agent-panel.md#checking-a-finding)이 있는 Finding과 [단계](http-debugging.md#a-finding-that-needs-several-requests)가 있는 Finding에 쓸 수 있습니다. 단계가 있는 Finding은 `gone`이 되지 않습니다. Finding의 요청이나 그 앞의 단계가 POST처럼 데이터를 바꿀 수 있으면 `--once`가 필요하고, 한 번만 보냅니다.
+`findings retest`는 Finding의 요청을 다시 보내고 결과를 출력합니다. `result`는 `still_there`, `not_reproduced`, `gone`, `control_same`, `signed_out` 중 하나이고, `says`는 같은 결과를 문장으로 알려 줍니다. `sent`는 나간 요청을 모두 센 수이고, 몇 개까지 나갈 수 있는지는 `--dry-run`에 나옵니다. [대조 요청(control)](../../integrations/agent-panel.md#checking-a-finding)이 있는 Finding과 [단계](http-debugging.md#a-finding-that-needs-several-requests)가 있는 Finding에 쓸 수 있습니다. 단계가 있는 Finding은 `gone`이 되지 않습니다. Finding의 요청이나 그 앞의 단계가 POST처럼 데이터를 바꿀 수 있으면 `--once`가 필요하고, 요청마다 한 번만 보냅니다.
 
 요청 메뉴에 있는 점검도 명령으로 실행할 수 있습니다. 각 점검이 무엇을 보내고 결과가 무슨 뜻인지는 링크에 있습니다. 출력에 `says`가 있으면 결과를 문장으로 쓴 것이고, `finding`은 점검이 적은 Finding입니다.
 

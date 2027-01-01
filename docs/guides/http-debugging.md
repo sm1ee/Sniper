@@ -575,11 +575,14 @@ POST, it lists them and asks first, and asks again if the sequence is saved anew
 | Not shown now (403) | It does not. Nothing was compared with it, so look at the response before you call it repaired |
 | Signed out | The server answered as for nobody |
 
-The last result stays, and **Retest** says why, where a request before that step fails or
-gets another status than when you added the finding, where the server is down or busy, or
-where the text is missing and the sequence has lost such a request.
+**Retest** can also end without an answer. It then says why, and the last result stays:
+
+- a request before that step fails, or gets another status than when you added the finding;
+- the server is down or busy;
+- the text is missing, and a request before that step is no longer in the sequence.
+
 Nothing goes out where the sequence or the step is deleted, or the step has another method
-or host by now. Press the line to open the sequence.
+or host by now. Press the line with the result to open the sequence.
 
 **Copy report** has the requests as numbered steps, each with its status and the names of
 the values that a later one takes from its answer. A value whose name in the sequence says
