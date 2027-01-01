@@ -169,6 +169,12 @@ test("what the other columns leave is the Title's, which tells one finding from 
   assert.ok(1000 - others >= 270, "nor does the title for the category");
 });
 
+// It is a flex box, which the attribute alone does not hide: "Try as another site…"
+// stood in the menu of each finding.
+test("an entry of a menu that does not fit is not shown", () => {
+  assert.match(css, /\.context-menu-item\[hidden\][^{]*\{ display: none; \}/);
+});
+
 test("the menu of an open finding has Copy report, as that of its row", () => {
   const menu = html.slice(html.indexOf('id="findingsDetailJump"'), html.indexOf('id="findingsDetailHide"'));
   assert.match(menu, /id="findingsDetailReport" type="button" role="menuitem">Copy report</);

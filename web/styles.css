@@ -10150,6 +10150,7 @@ button.utility-button.replay-tab-add {
   background: var(--line);
 }
 
+.context-menu-item[hidden] { display: none; }
 .context-menu-item {
   /* Flex, not block: the shortcut hint sits on the trailing edge and the label
      keeps the leading edge whatever the menu width turns out to be. */
