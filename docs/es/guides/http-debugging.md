@@ -605,6 +605,39 @@ conoce. Lee el resto antes de enviárselo a alguien.
 **Add finding…**, en el menú de una petición en HTTP o en Replay, sirve para
 anotar un hallazgo tuyo.
 
+<a id="a-finding-that-needs-several-requests"></a>
+### Un hallazgo que necesita varias peticiones
+
+Algunos fallos necesitan peticiones antes de la que los muestra: poner algo en
+el carrito y después cambiar su precio. Envíalas como una secuencia, haz clic
+derecho en el paso en **Results**, o en un texto seleccionado de su respuesta en
+HTTP, y elige **Add finding…**. El hallazgo tiene todas las peticiones hasta ese
+paso. **Shown by** recibe un texto de la respuesta, y empieza con lo que
+seleccionaste.
+
+Con ese texto, el hallazgo tiene **Retest**. Ejecuta la secuencia tal como está
+guardada ahora, hasta ese paso, y envía cada petición una sola vez. Si alguna
+puede cambiar algo, como un POST, las lista y pregunta antes, y vuelve a
+preguntar si mientras tanto se guarda otra vez la secuencia.
+
+| Dice | Qué significa |
+| --- | --- |
+| Still there | La respuesta del paso tiene el texto. Lo que una ejecución anterior cambió en el servidor puede mostrarlo también en una aplicación corregida, así que deshazlo antes |
+| Not shown now (403) | No lo tiene. No se comparó con nada, así que mira la respuesta antes de darlo por corregido |
+| Signed out | El servidor respondió como a alguien sin sesión iniciada |
+
+El último resultado se queda, y **Retest** indica el motivo, si una petición
+anterior a ese paso falla o recibe otro estado que cuando añadiste el hallazgo,
+si el servidor está caído u ocupado, o si falta el texto y la secuencia ha
+perdido una de esas peticiones anteriores. No sale nada si la secuencia o el
+paso se borraron, o si el paso tiene ahora otro método u otro host. Pulsa la
+línea para abrir la secuencia.
+
+**Copy report** incluye las peticiones como pasos numerados, cada uno con su
+estado y los nombres de los valores que un paso posterior toma de su respuesta.
+También se oculta un valor cuyo nombre en la secuencia dice que inicia sesión,
+como `token`.
+
 ## Confiar en la CA y qué implica
 
 Sniper lee HTTPS terminando TLS. Crea una CA raíz en el primer arranque, la
@@ -646,8 +679,10 @@ conserva su propio momento hasta que se cierra la ventana. Desde la CLI,
 ## Filtrar por Scope
 
 En la UI, la pestaña **Scope** muestra una lista de inclusión y otra de
-exclusión junto a los hosts y rutas capturados. El botón **In scope** sobre el
-historial HTTP filtra la tabla al Scope. Desde la CLI:
+exclusión junto a los hosts y rutas capturados. **Add host to Scope**, en el
+menú de una petición, añade su host a la lista de inclusión guardada, y solo
+aparece para un host que no cubre ninguna de las dos listas. El botón **In
+scope** sobre el historial HTTP filtra la tabla al Scope. Desde la CLI:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -885,7 +920,8 @@ veces como su dueño y una por cada opción marcada. Deja fuera:
 | **Unclear** | Todo lo demás: ninguna respuesta, una cortada o una vacía |
 
 Lo que difiere entre las dos respuestas del propio dueño no cuenta. Pulsa una
-celda para ver las dos respuestas con los cambios marcados.
+celda para ver las dos respuestas con los cambios marcados: `←` y `→` pasan a la
+cuenta anterior o siguiente, y `↑` y `↓`, a la fila anterior o siguiente.
 
 Una fila destaca cuando una cuenta recibe **Same**, salvo que los datos se
 entreguen también sin sesión iniciada. Es solo una pista: puede que los datos
@@ -899,6 +935,12 @@ recibe: un compañero recibe lo mismo en casi todas partes.
 Una sesión conserva sus últimas 20 comprobaciones, o menos si suman más de 5000
 endpoints. Las peticiones de esta comprobación, y las de todas las que se
 explican más abajo, están en el historial HTTP.
+
+Pulsa una línea en el resultado de una de las comprobaciones de más abajo, o de
+**Send at once**, para abrir su petición. Junto a las pestañas de Capture
+aparece entonces **Back to Check inputs**, o el nombre de la que fuera, que
+vuelve a mostrar el resultado tal como estaba, hasta que empieza otra
+comprobación o cambias de sesión.
 
 Con `sniper-cli`, o pídeselo al
 [agente](../../integrations/agent-panel.md#what-it-may-send) (en inglés):

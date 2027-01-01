@@ -221,17 +221,21 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 ```
 
 `text` es un texto del cuerpo, y `{"header":{"name":"Location","value":"…"}}`,
-uno de una cabecera. No envía nada. Findings lo lista bajo **You**, o bajo
-**Agent** si un agente controla `sniper-cli`.
+uno de una cabecera. No envía nada. Para una petición que una secuencia envió
+después de otra, omite `--control`: el hallazgo tiene los pasos anteriores, y
+`findings retest` ejecuta de nuevo esa secuencia. Findings lo lista bajo
+**You**, o bajo **Agent** si un agente controla `sniper-cli`.
 
 `findings retest` envía de nuevo las peticiones de un hallazgo e imprime el
 resultado: `result` es `still_there`, `not_reproduced`, `gone`, `control_same` o
 `signed_out`, y `says` lo expresa con palabras. `sent` cuenta todas las
 peticiones que salieron, y `--dry-run` indica cuántas pueden salir. Funciona con
 un hallazgo que tiene un
-[control](../../integrations/agent-panel.md#checking-a-finding) (en inglés). Si
-su petición puede cambiar algo, como un POST, necesita `--once` y se envía una
-sola vez.
+[control](../../integrations/agent-panel.md#checking-a-finding) (en inglés), y
+con uno que tiene
+[pasos](http-debugging.md#a-finding-that-needs-several-requests), que nunca da
+`gone`. Si su petición, o un paso anterior, puede cambiar algo, como un POST,
+necesita `--once` y se envía una sola vez.
 
 Las comprobaciones del menú de una petición también tienen comandos. Los enlaces
 explican qué envía cada una y qué significan sus resultados. Si una respuesta
