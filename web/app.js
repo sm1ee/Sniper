@@ -27599,7 +27599,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   renderSequenceRuns();
 }
 
-// A run that completed has nothing to say.
+// A run that completed has nothing to say over its own steps.
 function sequenceRunStatusLabel({ status, stopped }) {
   return status === "completed" ? "" : stopped ? "Stopped"
     : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
@@ -27643,7 +27643,7 @@ function renderSequenceRuns() {
     `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
         <td><button type="button" class="seq-select">${escapeHtml(formatTimestamp(r.started_at))}</button>${
           index < own.length ? "" : `<p class="sequence-step-values">${escapeHtml(sequenceDisplayName(r.sequence_name))}</p>`}</td>
-        <td>${sequenceRunStatusLabel(r)}</td>
+        <td>${sequenceRunStatusLabel(r) || "Completed"}</td>
       </tr>`).join("")
     || `<tr class="empty-row"><td colspan="2">No past runs</td></tr>`;
 }

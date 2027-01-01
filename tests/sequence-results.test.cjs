@@ -78,6 +78,15 @@ test("a past run comes back into Results", async () => {
   assert.match(f.html("sequencePastRunsBody"), /<td><span class="sequence-run-failed">Failed<\/span><\/td>/);
 });
 
+test("each past run says how it went, and one that failed stands out", () => {
+  const f = fixture();
+  f.state.sequencePastRuns = [{}, { status: "failed" }, { status: "failed", stopped: true }]
+    .map((it, i) => ({ ...past(`run-${i}`, "a"), ...it }));
+  f.c.renderSequenceRuns();
+  assert.deepEqual([...f.html("sequencePastRunsBody").matchAll(/<td>([^<]*|<span[^]*?<\/span>)<\/td>/g)].map((it) => it[1]),
+    ["Completed", '<span class="sequence-run-failed">Failed</span>', "Stopped"]);
+});
+
 test("a past run that arrives late does not replace what is shown now", async () => {
   for (const change of [
     (f) => { f.state.sequenceRunResult = run("new"); },
