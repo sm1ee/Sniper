@@ -3356,6 +3356,13 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
             &rule.search,
             MAX_MATCH_REPLACE_FIELD_BYTES,
         )?;
+        if rule.script.is_some() && rule.replace.len() > MAX_MATCH_REPLACE_FIELD_BYTES {
+            return Err(format!(
+                "Replace rule {}: the code cannot be longer than {} KB",
+                rule_name(at, rule),
+                MAX_MATCH_REPLACE_FIELD_BYTES / 1024
+            ));
+        }
         validate_text_field(
             "Replace rule replacement",
             &rule.replace,

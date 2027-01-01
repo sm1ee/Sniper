@@ -336,6 +336,10 @@ async fn a_rule_is_checked_when_it_is_saved() {
             "Replace rule 1: it took longer than 1 s",
         ),
         (
+            vec![script("Sign", &format!("{works}//{}", "a".repeat(262_144)))],
+            "Replace rule Sign: the code cannot be longer than 256 KB",
+        ),
+        (
             vec![with(script("", works), "used_in", json!([]))],
             "Replace rule 1 is used nowhere",
         ),
