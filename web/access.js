@@ -166,7 +166,7 @@
         const on = new Map([...(ticked.get(mine.session) || []), ...boxes().map((box) => [box.value, box.checked])]);
         els.Whom.replaceChildren(
           element("span", "", "Send as"),
-          ...counts.accounts.map((name) => box(`as:${name}`, name, on.get(`as:${name}`) || false)),
+          ...counts.accounts.map((name) => box(`as:${name}`, name, on.get(`as:${name}`) ?? true)),
           box(NOBODY, "Signed out", on.get(NOBODY) ?? true),
           ...(counts.cache_requests ? [box(CACHE, "Through a cache", on.get(CACHE) || false)] : []),
         );

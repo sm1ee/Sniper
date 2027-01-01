@@ -823,8 +823,8 @@ Requests that an earlier version captured have no name.
 **Check access** finds endpoints that give one user's data to another account, or to
 somebody signed out. Walk through a service as one user, then right-click a request in
 HTTP history and choose **Check ▸ Check access…**, for it alone or for all that is shown.
-Tick the sign-ins saved for its hosts, **Signed out**, or both. The dialog counts what
-goes out on **Check**.
+The sign-ins saved for its hosts and **Signed out** are ticked: take out who should not be
+asked. The dialog counts what goes out on **Check**.
 
 It sends GET, HEAD and GraphQL queries to hosts in Scope, for at most 2,000 endpoints: the
 newest request of each with a 2xx, twice as its owner and once for each choice. It leaves
