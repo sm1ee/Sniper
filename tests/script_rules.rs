@@ -138,7 +138,7 @@ async fn serve(
                     .header("content-encoding", "gzip")
                     .body(Body::from(gzip(b"hello"))),
                 "/raw" => answer.body(Body::from(RAW)),
-                "/api/me" => answer.body(Body::from(ME)),
+                "/login" | "/api/me" => answer.body(Body::from(ME)),
                 "/denied" => answer.status(403).body(Body::from("denied")),
                 "/events" => {
                     let first = futures_util::stream::iter([Ok::<_, Infallible>("data: 1\n\n")]);
@@ -627,6 +627,39 @@ async fn each_example_of_the_editor_runs_as_it_stands() {
             }
         }
     }
+    bench.end();
+}
+
+#[tokio::test]
+async fn the_scripts_of_the_guide_run_as_they_stand() {
+    let (bench, site) = (Bench::start().await, Site::start(None).await);
+    let guide = include_str!("../docs/guides/http-debugging.md").replace("\r\n", "\n");
+    let codes: Vec<_> = (guide.split("```js\n").skip(1))
+        .map(|rest| rest.split_once("```").unwrap().0)
+        .collect();
+    let helpers = "function onRequest(request) {
+        const secret = { mode: 'cbc', key: '0123456789abcdef', iv: '0123456789abcdef', as: 'base64' };
+        const data = aesEncrypt({ ...secret, data: 'é' });
+        request.headers['X-A'] = [sha256('a', 'base64').length, hmacSha256('k', 'a', 'bytes').length,
+            aesDecrypt({ ...secret, data: base64Decode(data), as: 'text' }) === 'é',
+            toText(base64Decode(base64Encode('é'))) === 'é', uuid().length].join();
+    }";
+    let [signs, carries] = codes[..] else {
+        panic!("{codes:?}")
+    };
+    let sign = with(script("", signs), "path_pattern", json!("/api"));
+    let help = script("", helpers);
+    bench.rules(&[sign, script("", carries), help]).await;
+    for path in ["/login", "/api/me"] {
+        let asked = bench.browser.post(format!("http://{}{path}", site.addr));
+        soon(asked.body(ME).send()).await.unwrap();
+        let notes = bench.row().await.notes.join("\n");
+        assert!(!notes.contains("failed"), "{notes}");
+    }
+    let sent = site.came().pop().unwrap();
+    assert_eq!(sent.header("x-signature").unwrap().len(), 64);
+    assert_eq!(sent.header("authorization"), Some("Bearer abc"));
+    assert_eq!(sent.header("x-a"), Some("44,32,true,true,36"));
     bench.end();
 }
 

@@ -658,6 +658,91 @@ Scope matches hosts only:
 The API takes the scoped view as `in_scope_only`, but `capture http list` has no
 such flag; filter with `--host` instead.
 
+## Changing messages with Replace rules
+
+**Capture ▸ Replace** has the rules that change messages on their way. A rule finds
+a text or a regex in one part of the request or of the response, and puts another
+in its place. **Host and path** narrows it to some addresses, and **Note and color**
+marks the rows that it changed. **Test** runs the rule as it stands in the editor,
+saved or not, on the request marked in HTTP, or else on the newest one that it is
+for, and shows what it changes. It sends nothing and adds no row.
+
+### Where a rule is used
+
+**Used in** has a tick for each of four places. A new rule has all of them.
+
+| Tick | Whose requests |
+| --- | --- |
+| **Proxy** | What browsers, apps and other clients send through the proxy |
+| **Replay** | Replay, Send at once, Sequence and the agent |
+| **Fuzzer** | The Fuzzer |
+| **Checks** | Check access and the other checks, Retest, Active Scan and Get scripts |
+
+A check judges what comes back. With **Checks** ticked, it judges a response that
+your rule changed: where a script turns a 403 into a 200, Check access says that the
+other account gets the data. So **Checks** is off when a rule becomes a script.
+Tick it for a rule without which the server takes no request, such as a signature.
+
+### A rule as a script
+
+Choose **Script** as the **Target** to write the rule in JavaScript. It has one or
+both of two functions, and **Examples** has five to start from. This one signs each
+request:
+
+```js
+const key = "my-key";
+
+function onRequest(request) {
+  request.headers["X-Timestamp"] = String(Date.now());
+  request.headers["X-Signature"] = hmacSha256(key, request.method + request.path + request.body);
+}
+```
+
+And this one takes the token of a sign-in over to the requests after it:
+
+```js
+let token = null;
+
+function onResponse(response, request) {
+  if (request.path === "/login") token = JSON.parse(response.body).access_token;
+}
+
+function onRequest(request) {
+  if (token) request.headers["Authorization"] = "Bearer " + token;
+}
+```
+
+| | What a script has |
+| --- | --- |
+| `request` | `method`, `path` with its query, `headers`, `body` as text and `bytes`, to read and to write. `scheme`, `host` and `port` only to read: no rule moves a request to another server. In `onResponse` it is the request that was sent, only to read |
+| `response` | `status`, `headers`, `body` and `bytes`, to read and to write. A compressed body is opened first |
+| `headers` | `headers["x-sign"]` whatever its case, `null` where there is none. `delete headers["x-sign"]`, `headers.add(name, value)`, `headers.all(name)`, and `for (const [name, value] of headers)` |
+| `return reply({ status, headers, body })` | In `onRequest`: Sniper answers, and sends nothing |
+| `return drop()` | In `onRequest`: nothing is sent, and the client gets a 403 from Sniper, as with **Drop** in Intercept |
+| `md5` `sha1` `sha256` `sha512` | `sha256(data)` in hex, or `sha256(data, "base64")` and `"bytes"` |
+| `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`, with the same third value |
+| `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`, with `ecb` and `gcm` too. GCM has its tag at the end of the data |
+| `base64Encode` `base64UrlEncode` `hexEncode` | And their `…Decode`, which give bytes: `toText(base64Decode(text))`. `atob` and `btoa` are there too |
+| `toBytes` `toText` `URLSearchParams` `uuid()` | As their names say |
+| `console.log` | Shown by **Test**, and in the notes of the row |
+
+Data and keys are a text or bytes (`Uint8Array`). Variables outside the functions
+keep their values from one message to the next, until you save other code or close
+the session.
+
+When a script fails, the message goes on as it was, and the row says why and in
+which line. The same is true where a script does not get to run:
+
+- A call has 1 second and 64 MB. A message that waits more than 5 seconds for the
+  calls before it goes on without the script.
+- A body can have 16 MB, and a response has to end: one without a length that is not
+  over after 10 seconds goes on without the script, as do server-sent events.
+  WebSocket and gRPC are left out.
+- A session can have 20 scripts that are on, each with up to 256 KB of code.
+- There are no files, no network, no timers and no imports.
+- In the Fuzzer, the checks and Send at once, `reply` and `drop` are an error of that
+  request, not an answer of the server.
+
 ## Replaying a request with a change
 
 In the UI, right-click a history row, choose **Send to Replay** (⌘R), edit the raw
