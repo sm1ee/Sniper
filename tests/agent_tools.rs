@@ -7184,6 +7184,18 @@ async fn a_rule_that_replaces_is_not_set_without_the_person() {
             .await;
         assert!(told.unwrap_err().contains("there is no operation"));
     }
+    // Nor can Sniper tell what one will show it, so the card says that.
+    let mut signs = rule("", "function onRequest(r) { r.path = '/a'; }", false);
+    signs["script"] = json!(true);
+    let signs = set(json!([there.clone(), signs]));
+    let (card, told) = fixture.asked(&tools, "action", signs, Answer::Skip).await;
+    told.unwrap_err();
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let warns = "A script can show the agent what is hidden from it.\n";
+    assert!(detail.starts_with(warns), "{detail}");
+    assert!(detail.contains("\n+ function onRequest(r)"), "{detail}");
     let session = fixture.state.session().await;
     let rules = &session.match_replace;
     assert!(rules.snapshot().await[0].replacement_enabled());

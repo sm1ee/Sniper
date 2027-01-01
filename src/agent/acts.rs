@@ -2546,13 +2546,18 @@ pub async fn read_act(
             )
             .on("replace")
             .risky();
-            act.detail = detail;
             // A rule can leave a piece of what is hidden from the agent, or put
             // something into the middle of it, and that reads as any other text.
             let had: Vec<_> = now.iter().map(|rule| json!(rule)).collect();
-            let replaces = next
+            let mut replacing = next
                 .iter()
-                .any(|rule| rule.replacement_enabled() && !had.contains(&json!(rule)));
+                .filter(|rule| rule.replacement_enabled() && !had.contains(&json!(rule)))
+                .peekable();
+            let replaces = replacing.peek().is_some();
+            if replacing.any(|rule| rule.script.is_some()) {
+                detail.insert_str(0, "A script can show the agent what is hidden from it.\n");
+            }
+            act.detail = detail;
             act.needs_person = replaces.then_some(
                 "In Never ask no rule may replace anything: ask the person to make the rule.",
             );
