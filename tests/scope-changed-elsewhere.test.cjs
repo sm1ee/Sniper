@@ -187,6 +187,23 @@ test("a typed host that was taken out again before Undo does not come back", asy
   assert.deepEqual([f.server.scope_patterns, f.els.targetScopeEditor.value, f.unsaved()], [["a.example.com"], "a.example.com", false]);
 });
 
+test("a host that somebody else put in Scope while the menu was open is not added, and there is no Undo", async () => {
+  const f = fixture();
+  await f.context.loadTargetSiteMap();
+  for (const line of ["api.example.com", "*.example.com"]) {
+    f.server.scope_patterns = ["a.example.com", line];
+    await f.context.addHostToScope("api.example.com");
+    assert.deepEqual(f.server.scope_patterns, ["a.example.com", line]);
+    // The page shows what was found.
+    assert.equal(f.els.targetScopeEditor.value, `a.example.com\n${line}`);
+  }
+  Object.assign(f.server, { scope_patterns: ["a.example.com"], excluded_scope_patterns: ["api.example.com"] });
+  await f.context.addHostToScope("api.example.com");
+  assert.deepEqual([f.posts.length, f.actions.length], [0, 0]);
+  assert.deepEqual(f.toasts.map(([message]) => message), ["api.example.com is in Scope already",
+    "api.example.com is in Scope already", "Not added: api.example.com is under Out of scope."]);
+});
+
 test("the first host says when requests to the others are blocked from then on", async () => {
   const f = fixture();
   Object.assign(f.server, { scope_patterns: [], block_out_of_scope: true });

@@ -24652,20 +24652,22 @@ async function reloadScopeUnderDraft(typed) {
   renderTarget();
 }
 
-// Saves what `change` makes of the saved lists. What is typed on the Scope page
-// stays there, over them, and so does the line `typed`.
+// Saves what `change` makes of the saved lists, if anything. What is typed on the
+// Scope page stays there, over them, and so does the line `typed`.
 async function changeSavedScope(change, typed) {
   const sessionId = currentSessionId();
   const read = await fetch(sessionQueryPath("/api/runtime", sessionId));
   await requireOkResponse(read, "Could not read the scope.");
-  const before = await read.json(), saved = scopeLists(before);
-  const response = await postRuntimeSettings("/api/runtime", {
-    session_id: sessionId,
-    expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
-    ...saved, ...change(saved),
-    expected_scopes: [saved],
-  });
-  await requireOkResponse(response, "Could not save the scope.");
+  const before = await read.json(), saved = scopeLists(before), next = change(saved);
+  if (next) {
+    const response = await postRuntimeSettings("/api/runtime", {
+      session_id: sessionId,
+      expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+      ...saved, ...next,
+      expected_scopes: [saved],
+    });
+    await requireOkResponse(response, "Could not save the scope.");
+  }
   if (sessionId === currentSessionId()) {
     if (scopePatternLines(els.targetScopeEditor.value).includes(typed)) state.targetScopeDirty = true;
     // A field with the caret is filled by a forced one alone.
@@ -24679,7 +24681,13 @@ async function changeSavedScope(change, typed) {
 async function addHostToScope(host) {
   const sessionId = currentSessionId();
   const typed = state.targetScopeDirty && scopePatternLines(els.targetScopeEditor.value).includes(host) ? host : undefined;
-  const before = await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: [...hosts, host] }));
+  const before = await changeSavedScope((saved) => hostForScope(host, saved) && { scope_patterns: [...saved.scope_patterns, host] });
+  // Somebody else can have put it there since the menu was opened.
+  if (!hostForScope(host, before)) {
+    const isOut = scopeLists(before).excluded_scope_patterns.some((line) => hostMatchesScopePattern(host, line));
+    showToast(isOut ? `Not added: ${host} is under Out of scope.` : `${host} is in Scope already`, "info");
+    return;
+  }
   // With none in it every host was in Scope.
   const blocks = before.block_out_of_scope && !before.scope_patterns.length;
   showActionToast(`Added ${host} to Scope${blocks ? ". Requests to other hosts are blocked now." : ""}`, "Undo", async () => {
@@ -37165,9 +37173,9 @@ function isInScopeHost(host) {
 // The host of a row as Scope keeps it, where no line of Scope covers it yet. One that
 // is out by a line would stay out, and one with a `*`, which a page can ask for,
 // would let in others.
-function hostForScope(host) {
+function hostForScope(host, runtime = state.runtime) {
   const name = normalizeHostForMatching(host);
-  const lines = Object.values(scopeLists(state.runtime)).flat();
+  const lines = Object.values(scopeLists(runtime)).flat();
   return name.includes("*") || lines.some((line) => hostMatchesScopePattern(name, line)) ? "" : name;
 }
 
