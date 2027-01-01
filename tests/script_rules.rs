@@ -117,6 +117,7 @@ async fn serve(
         async move {
             let (parts, body) = request.into_parts();
             let path = parts.uri.path_and_query().unwrap().to_string();
+            let is_head = parts.method == http::Method::HEAD;
             let headers = parts.headers.iter().map(|(name, value)| {
                 let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
                 (name.to_string(), value)
@@ -131,6 +132,7 @@ async fn serve(
             came.lock().unwrap().push(request);
             let answer = Response::builder().header("content-type", "text/plain");
             let answer = match &*path {
+                _ if is_head => answer.header("content-length", "5").body(Body::empty()),
                 "/gzip" => answer
                     .header("content-encoding", "gzip")
                     .body(Body::from(gzip(b"hello"))),
@@ -716,6 +718,33 @@ async fn a_script_that_changes_the_path_gets_the_answer_too() {
     assert!(row["response"].to_string().contains("x-seen"), "{row}");
     let answer = soon(bench.browser.get(url("/new/c")).send()).await.unwrap();
     assert!(!answer.headers().contains_key("x-seen"));
+    bench.end();
+}
+
+// The length of a body that the client never gets breaks its HTTP/2 stream.
+#[tokio::test]
+async fn a_client_that_asked_for_a_body_gets_a_whole_answer_where_a_script_asked_for_the_head() {
+    let (bench, site) = (Bench::start().await, Site::start(Some("h2")).await);
+    let url = format!("https://localhost:{}/plain", site.addr.port());
+    let head = script(
+        "",
+        "function onRequest(request) { request.method = 'HEAD'; }",
+    );
+    let mock = script(
+        "",
+        "function onRequest() { return reply({ body: 'made' }); }",
+    );
+    let see = script("", "function onResponse(response) { response.body; }");
+    for (rules, body) in [
+        (vec![head.clone()], ""),
+        (vec![head.clone(), see], ""),
+        (vec![head, mock], "made"),
+    ] {
+        bench.rules(&rules).await;
+        let answer = soon(bench.http2.get(&url).send()).await.unwrap();
+        assert_eq!(answer.text().await.unwrap(), body);
+    }
+    assert_eq!(site.came()[0].method, "HEAD");
     bench.end();
 }
 

@@ -6516,8 +6516,12 @@ async fn forward_http_request(
             came.map_or(&forwarded_request.path, |it| &it.path),
         )
         .await;
+    // A rule or an edit can have asked for the head alone. Its length is of a
+    // body that this client would wait for.
+    let lacks_its_body =
+        forwarded_request.method.eq_ignore_ascii_case("HEAD") && parts.method != http::Method::HEAD;
     if !special_host::is_special_host(&forwarded_request.host) {
-        return Box::pin(execute_streaming_http_exchange(
+        let mut response = Box::pin(execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
             &client,
@@ -6539,6 +6543,10 @@ async fn forward_http_request(
             as_written,
         ))
         .await;
+        if lacks_its_body {
+            response.headers_mut().remove(CONTENT_LENGTH);
+        }
+        return response;
     }
 
     let response_method = forwarded_request.method.clone();
@@ -10175,6 +10183,8 @@ struct AnsweredByRule {
     answer: match_replace::Answer,
     /// As the rules before the script left it.
     request: EditableRequest,
+    /// What it came with, before any rule: the answer is for that.
+    method: String,
     notes: Vec<String>,
     original: Option<OriginalRequest>,
     color: Option<String>,
@@ -10215,8 +10225,8 @@ impl AnsweredByRule {
             preview,
         );
         sent.headers.clone_from(&request.headers);
-        let wire = local_response_wire_body(reply.status, &request.method, reply.body.to_vec());
-        let response = rebuild_response(reply.headers, reply.status, reply.body, &request.method);
+        let wire = local_response_wire_body(reply.status, &self.method, reply.body.to_vec());
+        let response = rebuild_response(reply.headers, reply.status, reply.body, &self.method);
         let gave = MessageRecord::from_headers_and_body(response.headers(), &wire, preview);
         let path = normalize_request_path(&request.path);
         let original = self.original;
@@ -10301,7 +10311,7 @@ async fn apply_request_match_replace(
                 original_body.as_ref(),
                 preview_bytes,
             ),
-            method: original_method,
+            method: original_method.clone(),
             path: original_path,
         })
     };
@@ -10311,6 +10321,7 @@ async fn apply_request_match_replace(
         return Err(Box::new(AnsweredByRule {
             answer,
             request: applied_request.request,
+            method: original_method,
             notes,
             original: original_capture,
             color: applied_request.annotations.color,
