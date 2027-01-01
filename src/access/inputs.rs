@@ -5,6 +5,7 @@
 //! request itself or as a text that means nothing. In doubt nothing is written.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ops::Range,
     sync::{Arc, LazyLock},
@@ -358,14 +359,19 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         // `login_username` too.
         matches!(&*name, "u" | "user") || name.ends_with("username")
     };
+    let mut given = Given::of(&found);
+    if is_text && !is_json {
+        // A query can be all of the body, with the variables in the address.
+        gives(body, &mut given.names);
+    }
     // Each value under each name that it can have.
     let others = others.into_iter().map(|(at, name)| {
         let input = found[at].clone();
         (at, Input { name, ..input })
     });
     let others: Vec<_> = others.collect();
-    let mut all = found.iter().chain(others.iter().map(|(_, it)| it));
-    let has_user = all.any(is_a_user);
+    let all = found.iter().chain(others.iter().map(|(_, it)| it));
+    let has_user = all.flat_map(|it| given.named(it)).any(|it| is_a_user(&it));
     // What the document asks for says as much as the address.
     let whole = format!("{path}/{asks_for}");
     let accounts = Accounts {
@@ -375,16 +381,18 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         is_graphql,
         is_xml,
         fields,
+        given: &given,
     };
-    let is_named_so = |it: &Input| {
+    let is_named_so = |it: Cow<Input>| {
         let is_of_a_code =
             is_a_code_or_key(&it.name) || is_about_a_code(&whole) && can_be_a_code(&it.name);
         // As the report writes it: in JSON `key` and `code` are names of much else.
         let is_typed = matches!(it.part, Part::Query | Part::Form);
-        !accounts.held(it, accounts::DEEP).is_empty()
+        !accounts.held(&it, accounts::DEEP).is_empty()
             || it.part != Part::Path && (is_of_a_code || tells(&it.name, &it.value, is_typed))
             || is_secret(&it.name, &it.value)
     };
+    let is_named_so = |it: &Input| given.named(it).any(is_named_so);
     // `<password id="1">` and `<field id="password">`: the name that tells a secret counts.
     let says = |it: &Input| {
         (
@@ -401,7 +409,8 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // Each request to sign in is an attempt, whatever is wrong in it. A page to sign in
     // on is none. `{"method":"auth.login"}` is one at any address.
     let says_so =
-        |it: &Input| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
+        |it: Cow<Input>| operators::chooses(&it.name) && signs_in_on(&it.value.replace('.', "/"));
+    let says_so = |it: &Input| given.named(it).any(says_so);
     // `signOn`, `getAccessToken` and `verifyOtp` are all that says what `arg1` is.
     let says_it_all = || {
         let words = words(&asks_for);
@@ -461,9 +470,11 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
     // What stands in an element or in a part of a form: `encoding="UTF-8"` does not.
     let is_a_value = |it: &Input| is_json || body[..it.at.start].ends_with(['>', '\n']);
     raw.retain(|it| no_xml.is_none() && is_a_value(it) && is_new(it));
-    let (found, left_out): (Vec<_>, Vec<_>) = found.into_iter().partition(|it| {
-        !is_left_out(it) && (!signs_in || it.part != Part::Path && names_the_user(&it.name))
-    });
+    let is_the_user =
+        |it: &Input| it.part != Part::Path && given.named(it).any(|it| names_the_user(&it.name));
+    let (found, left_out): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|it| !is_left_out(it) && (!signs_in || is_the_user(it)));
     let shown = |it: Input| Input {
         name: match path_of(&it) {
             Some(path) => path.clone(),
@@ -486,6 +497,65 @@ fn inputs(request: &EditableRequest, is_graphql: bool, fields: &HashSet<String>)
         secrets,
         signs_in,
         dtd,
+    }
+}
+
+/// What the queries of GraphQL in a request give each variable to, whose own name is
+/// anybody's choice.
+#[derive(Default)]
+struct Given {
+    names: HashMap<String, Vec<String>>,
+    /// The values that a query has for its variables itself, which stand in none of ours.
+    defaults: Vec<Input>,
+}
+
+impl Given {
+    fn of(found: &[Input]) -> Self {
+        let mut given = Self::default();
+        given.read(found, accounts::DEEP);
+        given
+    }
+
+    fn read(&mut self, found: &[Input], deep: usize) {
+        for it in found {
+            if it.name.rsplit('.').next() == Some("query") {
+                gives(&it.value, &mut self.names);
+                let defaults = graphql::defaults(&it.value).into_iter();
+                self.defaults
+                    .extend(defaults.map(|(variable, value)| Input {
+                        name: format!("variables.{variable}"),
+                        part: Part::Raw,
+                        at: 0..0,
+                        value: from_str(value).unwrap_or_else(|_| value.trim_matches('"').into()),
+                    }));
+            } else if deep > 0 && it.value.contains("query") {
+                self.read(&read(&it.value, false), deep - 1);
+            }
+        }
+    }
+
+    /// A value, and the same under the name of each thing that a query gives it to:
+    /// `variables.p.raw` is `password.raw` too.
+    fn named<'a>(&'a self, it: &'a Input) -> impl Iterator<Item = Cow<'a, Input>> {
+        let (_, its) = it.name.split_once("variables.").unwrap_or_default();
+        let (variable, rest) = its.split_at(its.find('.').unwrap_or(its.len()));
+        let others = self.names.get(variable).into_iter().flatten();
+        let others = others.map(move |to| {
+            let name = format!("{to}{rest}");
+            Cow::Owned(Input { name, ..it.clone() })
+        });
+        std::iter::once(Cow::Borrowed(it)).chain(others)
+    }
+}
+
+/// Adds what a query gives each of its variables to.
+fn gives(query: &str, names: &mut HashMap<String, Vec<String>>) {
+    const MOST_NAMES: usize = 10;
+    for (variable, to) in graphql::given(query) {
+        let its = names.entry(variable.into()).or_default();
+        if its.len() < MOST_NAMES && !its.iter().any(|it| it == to) {
+            its.push(to.into());
+        }
     }
 }
 
@@ -761,7 +831,6 @@ fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
 pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
     static FIELD: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#""(query|variables)"\s*:\s*"#).expect("valid"));
-    const MOST_NAMES: usize = 10;
     let (mut names, mut values) = (HashMap::<String, Vec<String>>::new(), Vec::new());
     // A text can have thousands of them that end nowhere.
     let (mut end, mut left) = (0, 16 * graphql::LONGEST_TEXT);
@@ -778,12 +847,7 @@ pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
         let mut read = Deserializer::from_str(rest).into_iter::<Value>();
         match read.next() {
             Some(Ok(Value::String(query))) => {
-                for (variable, to) in graphql::given(&query) {
-                    let its = names.entry(variable.into()).or_default();
-                    if its.len() < MOST_NAMES && !its.iter().any(|it| it == to) {
-                        its.push(to.into());
-                    }
-                }
+                gives(&query, &mut names);
             }
             Some(Ok(_)) => values.push(from..from + read.byte_offset()),
             _ => {

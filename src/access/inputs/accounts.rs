@@ -442,6 +442,7 @@ pub(super) struct Accounts<'a> {
     pub is_xml: bool,
     /// The fields for a password in the page that the request came from.
     pub fields: &'a HashSet<String>,
+    pub given: &'a Given,
 }
 
 impl Accounts<'_> {
@@ -474,14 +475,22 @@ impl Accounts<'_> {
 
     /// Those that a value is or has in it.
     pub(super) fn held(&self, it: &Input, deep: usize) -> Vec<Input> {
-        if self.counts(it) {
+        if self.given.named(it).any(|it| self.counts(&it)) {
             return vec![it.clone()];
         }
         if deep == 0 {
             return Vec::new();
         }
-        let all = read(&it.value, self.is_graphql);
-        let all = all.iter().flat_map(|inner| self.held(inner, deep - 1));
+        let all = read(&it.value, self.is_graphql).into_iter();
+        let all = all.flat_map(|inner| {
+            let held = self.held(&inner, deep - 1);
+            // Variables of GraphQL that are a text, or stand in an address or a form.
+            let name = format!("{}.{}", it.name, inner.name);
+            match held.is_empty() && name.contains("variables.") {
+                true => self.held(&Input { name, ..inner }, 0),
+                false => held,
+            }
+        });
         // Each has the whole text once more.
         all.take(MOST_VALUES).collect()
     }
@@ -492,18 +501,20 @@ impl Accounts<'_> {
         found: &[Input],
         signs_in: bool,
     ) -> Vec<Secret> {
-        let all = found.iter().flat_map(|it| self.held(it, DEEP));
+        let all = found.iter().chain(&self.given.defaults);
+        let all = all.flat_map(|it| self.held(it, DEEP));
         let mut all: Vec<_> = all.take(MOST_VALUES).collect();
         // In a sign-in each value that is neither the user nor a choice can be one, under
         // whatever name.
         if signs_in && all.is_empty() {
+            let says = |it: Cow<Input>| {
+                let alone = own_name(&it, self.is_xml);
+                names_the_user(&it.name) || chooses(alone) || is_secret(alone, &it.value)
+            };
             let is_one = |it: &&Input| {
-                let alone = own_name(it, self.is_xml);
                 (matches!(it.part, Part::Form | Part::Json | Part::Xml(_)) || it.is_number())
                     && it.part != Part::Path
-                    && !names_the_user(&it.name)
-                    && !chooses(alone)
-                    && !is_secret(alone, &it.value)
+                    && !self.given.named(it).any(says)
                     && !matches!(&*it.value, "" | "0" | "1" | "true" | "false")
             };
             let mut ones: Vec<_> = found.iter().filter(is_one).collect();
@@ -513,17 +524,20 @@ impl Accounts<'_> {
             }
             all.extend(ones.into_iter().take(MOST_VALUES).cloned());
         }
-        let secret = |name: String, value: String, is_a_users: bool| Secret {
-            // Many call a password `secretkey`.
-            locks: is_a_users || !is_a_key(&name),
+        let is_a_users = signs_in || self.has_user;
+        // Many call a password `secretkey`.
+        let locks = |it: Cow<Input>| self.counts(&it) && !is_a_key(&it.name);
+        let all = all.into_iter().map(|it| Secret {
+            locks: is_a_users || self.given.named(&it).any(locks),
+            name: it.name,
+            value: it.value,
+        });
+        let in_headers = headers.iter().filter_map(in_a_header);
+        let in_headers = in_headers.map(|(name, value)| Secret {
+            locks: !is_a_key(&name),
             name,
             value,
-        };
-        let is_a_users = signs_in || self.has_user;
-        let all = all.into_iter();
-        let all = all.map(|it| secret(it.name, it.value, is_a_users));
-        let in_headers = headers.iter().filter_map(in_a_header);
-        let in_headers = in_headers.map(|(name, value)| secret(name, value, false));
+        });
         let mut secrets: Vec<_> = all.chain(in_headers).collect();
         let is_one = |it: &&Input| it.part != Part::Raw && self.has_digits(it);
         // Beside a user it is more likely a PIN. Else it can be the number of an order, so no

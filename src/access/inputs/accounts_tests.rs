@@ -404,6 +404,97 @@ fn of_an_account() -> Vec<Asks> {
                 )
             },
         ),
+        // `p` is what the query gives it to.
+        asks(
+            "a variable of GraphQL",
+            "POST /graphql",
+            JSON,
+            r#"{"query":"mutation($u: String!, $p: String!) { login(email: $u, password: $p) { id } }","variables":{"u":"bob@example.com","p":"good1"}}"#,
+            r#""good1""#,
+            r#""wrong""#,
+            |_| no(400),
+        ),
+        asks(
+            "a number in a field of an input of GraphQL",
+            "POST /graphql",
+            JSON,
+            r#"{"query":"mutation($n: Int, $m: String) { pay(input: {pin: $n, memo: $m}) { id } }","variables":{"n":4711,"m":"rent"}}"#,
+            ":4711",
+            ":4712",
+            |_| no(400),
+        ),
+        asks(
+            "a field of an object in a variable of GraphQL",
+            "POST /graphql",
+            JSON,
+            r#"{"query":"mutation($i: In, $p: Raw) { login(input: $i, password: $p) { id } }","variables":{"i":{"email":"bob"},"p":{"raw":"good1"}}}"#,
+            r#""good1""#,
+            r#""wrong""#,
+            |_| no(400),
+        ),
+        asks(
+            "a batch of GraphQL",
+            "POST /graphql",
+            JSON,
+            r#"[{"query":"query($n: String) { shoes(name: $n) { id } }","variables":{"n":"Ada"}},{"query":"mutation($c: String) { enter(otp: $c) { id } }","variables":{"c":"good1"}}]"#,
+            r#""good1""#,
+            r#""wrong""#,
+            |_| no(400),
+        ),
+        asks(
+            "variables of GraphQL as a text",
+            "POST /shops/42/graphql",
+            JSON,
+            r#"{"query":"mutation($p: String!) { login(password: $p) { id } }","variables":"{\"p\":\"good1\"}"}"#,
+            r#"\"good1\""#,
+            r#"\"wrong\""#,
+            |_| no(400),
+        ),
+        asks(
+            "variables of GraphQL in a form",
+            "POST /graphql",
+            FORM,
+            "query=mutation(%24p%3AString)%7Blogin(password%3A%24p)%7Bid%7D%7D&variables=%7B%22p%22%3A%22good1%22%7D&lang=en",
+            "%22good1%22",
+            "%22wrong%22",
+            |_| no(400),
+        ),
+        asks(
+            "variables of GraphQL in an address",
+            "GET /shops/42/graphql?query=query(%24p%3AString)%7Bbox(pin%3A%24p)%7Bid%7D%7D&variables=%7B%22p%22%3A%22good1%22%7D",
+            "",
+            "",
+            "%22good1%22",
+            "%22wrong%22",
+            |_| no(400),
+        ),
+        asks(
+            "a query of GraphQL in the address, and its variables in the body",
+            "POST /graphql?query=mutation(%24p%3AString)%7Blogin(password%3A%24p)%7Bid%7D%7D",
+            JSON,
+            r#"{"variables":{"p":"good1"},"lang":"en"}"#,
+            r#""good1""#,
+            r#""wrong""#,
+            |_| no(400),
+        ),
+        asks(
+            "a query of GraphQL that is all of the body",
+            "POST /shops/42/graphql?variables=%7B%22p%22%3A%22good1%22%7D",
+            "application/graphql",
+            "mutation($p: String) { login(password: $p) { id } }",
+            "%22good1%22",
+            "%22wrong%22",
+            |_| no(400),
+        ),
+        asks(
+            "a password that a query of GraphQL has for its variable",
+            "POST /graphql",
+            JSON,
+            r#"{"query":"mutation($m: String, $p: String = \"good1\") { login(email: $m, password: $p) { id } }","variables":{"m":"bob"}}"#,
+            "good1",
+            "wrong",
+            |_| no(400),
+        ),
         asks(
             "an answer to a question",
             "POST /security-question",
@@ -635,6 +726,18 @@ async fn a_request_with_a_password_or_a_code_needs_a_yes() {
             FORM,
             "username=bob&password=good1&otp=483920",
             Some("password, otp"),
+        ),
+        (
+            "GET /shops/42/graphql?query=query(%24p%3AString)%7Bbox(pin%3A%24p)%7Bid%7D%7D&variables=%7B%22p%22%3A%22good1%22%7D",
+            "",
+            "",
+            Some("variables.p"),
+        ),
+        (
+            "POST /graphql",
+            JSON,
+            r#"{"query":"mutation($m: ID, $p: String) { login(email: $m, password: $p) { id } }","variables":{"m":"bob","p":"good1"}}"#,
+            Some("variables.p"),
         ),
         ("GET /reports?q=abc&api_key=ab12cd34", "", "", None),
         ("GET /reports?q=abc", "", "", None),
@@ -1024,7 +1127,30 @@ fn what_the_person_says_yes_to() {
         (names.to_string(), found.secrets.len())
     };
     let inner = json!({ "pin": "4711" }).to_string();
+    let graphql = |names: &str, variables: Value| {
+        let query = format!("mutation($a: ID, $b: ID, $c: ID) {{ do({names}) {{ id }} }}");
+        json!({ "query": query, "variables": variables })
+    };
     for (body, its) in [
+        // A variable of GraphQL is also the user, or what the request does, where the query
+        // gives it to that.
+        (
+            graphql("user: $a, nip: $b", json!({ "a": "bob", "b": "4711" })),
+            "variables.b",
+        ),
+        (
+            graphql("name: $a, nip: $b", json!({ "a": "bob", "b": "4711" })),
+            "",
+        ),
+        (
+            graphql(
+                "action: $a, email: $b, geheim: $c",
+                json!({ "a": "login", "b": "bob", "c": "ab12" }),
+            ),
+            // The text of the query can have it too.
+            "query, variables.c",
+        ),
+        (graphql("apiKey: $a", json!({ "a": "ab12" })), ""),
         (json!({ "pin": 4711, "memo": "rent" }), "pin"),
         (json!({ "phone": "010", "code": "483920" }), "code"),
         (json!({ "deptCode": "4711", "parcel": "4711" }), ""),
