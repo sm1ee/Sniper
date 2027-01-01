@@ -24640,8 +24640,7 @@ async function saveTargetScopeBlock() {
 }
 
 // The scope saved elsewhere, with the lines that were added and removed here.
-// `typed` stays here as one that was added, whatever was saved since.
-async function reloadScopeUnderDraft(typed) {
+async function reloadScopeUnderDraft() {
   if (await loadTargetSiteMap() === false) return;
   const [began] = state.targetScopeBegan;
   const saved = scopeLists(state.runtime);
@@ -24649,7 +24648,7 @@ async function reloadScopeUnderDraft(typed) {
     const mine = scopePatternLines(editor.value);
     return formatScopePatternsText([
       ...saved[list].filter((line) => mine.includes(line) || !began[list].includes(line)),
-      ...mine.filter((line) => (line === typed || !began[list].includes(line)) && !saved[list].includes(line)),
+      ...mine.filter((line) => !began[list].includes(line) && !saved[list].includes(line)),
     ]);
   };
   state.targetScopeDraft = els.targetScopeEditor.value = merged("scope_patterns", els.targetScopeEditor);
@@ -24662,8 +24661,8 @@ async function reloadScopeUnderDraft(typed) {
 }
 
 // Saves what `change` makes of the saved lists, if anything. What is typed on the
-// Scope page stays there, over them, and so does the line `typed`.
-async function changeSavedScope(change, typed) {
+// Scope page stays there, over them.
+async function changeSavedScope(change) {
   const sessionId = currentSessionId();
   const read = await fetch(sessionQueryPath("/api/runtime", sessionId));
   await requireOkResponse(read, "Could not read the scope.");
@@ -24678,9 +24677,8 @@ async function changeSavedScope(change, typed) {
     await requireOkResponse(response, "Could not save the scope.");
   }
   if (sessionId === currentSessionId()) {
-    if (scopePatternLines(els.targetScopeEditor.value).includes(typed)) state.targetScopeDirty = true;
     // A field with the caret is filled by a forced one alone.
-    await (state.targetScopeDirty ? reloadScopeUnderDraft(typed) : loadTargetSiteMap(true));
+    await (state.targetScopeDirty ? reloadScopeUnderDraft() : loadTargetSiteMap(true));
     invalidateVisibleEntriesCache();
     scheduleRefresh();
   }
@@ -24689,7 +24687,7 @@ async function changeSavedScope(change, typed) {
 
 async function addHostToScope(host) {
   const sessionId = currentSessionId();
-  const typed = state.targetScopeDirty && scopePatternLines(els.targetScopeEditor.value).includes(host) ? host : undefined;
+  const typed = state.targetScopeDirty && scopePatternLines(els.targetScopeEditor.value).includes(host);
   const before = await changeSavedScope((saved) => hostForScope(host, saved) && { scope_patterns: [...saved.scope_patterns, host] });
   // Somebody else can have put it there since the menu was opened.
   if (!hostForScope(host, before)) {
@@ -24701,7 +24699,15 @@ async function addHostToScope(host) {
   const blocks = before.block_out_of_scope && !before.scope_patterns.length;
   showActionToast(`Added ${host} to Scope${blocks ? ". Requests to other hosts are blocked now." : ""}`, "Undo", async () => {
     if (sessionId !== currentSessionId()) throw new Error("Not undone: the host is in another session.");
-    await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: hosts.filter((it) => it !== host) }), typed);
+    const without = (lists) => ({ ...lists, scope_patterns: lists.scope_patterns.filter((it) => it !== host) });
+    // The line that was typed is not saved again. Said before anything is awaited,
+    // the window keeps it also when it shows another session meanwhile. A save goes
+    // on from the lists with the host too, as an Undo can fail.
+    if (typed && scopePatternLines(els.targetScopeEditor.value).includes(host)) {
+      state.targetScopeBegan = [without(state.targetScopeBegan[0]), ...state.targetScopeBegan];
+      state.targetScopeDirty = true;
+    }
+    await changeSavedScope(without);
   }, "toast-success", 8000);
 }
 
