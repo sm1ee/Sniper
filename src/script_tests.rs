@@ -350,6 +350,19 @@ async fn a_script_ends_at_its_limits_and_runs_on() {
     assert_eq!(why, "line 1: TypeError: the body is over 16 MB");
 }
 
+// An engine that is full has no room for an error, and throws null.
+#[tokio::test]
+async fn a_script_that_keeps_too_much_says_so_each_time() {
+    let code =
+        "const kept = []; function onRequest() { for (;;) kept.push(new Array(1000).fill({})); }";
+    let script = Script::default();
+    for _ in 0..3 {
+        let ran = script.run(code, asked(b""), None).await.unwrap();
+        let why = ran.done.unwrap_err();
+        assert!(why.contains("out of memory"), "{why}");
+    }
+}
+
 #[tokio::test]
 async fn a_script_answers_or_drops_a_request() {
     let code = "function onRequest() { return reply({ status: 201, headers: { 'X-A': ['1', '2'] }, body: 'made' }); }";

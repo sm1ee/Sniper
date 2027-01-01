@@ -344,12 +344,13 @@ fn why(error: &CaughtError) -> String {
                 format!("{}: {message}", name.as_deref().unwrap_or("Error")),
             )
         }
+        // An engine without memory can make no error to throw.
+        CaughtError::Error(rquickjs::Error::Exception) => (None, "out of memory".into()),
+        CaughtError::Value(value) if value.is_null() => (None, "out of memory".into()),
         CaughtError::Value(value) => {
             let text = value.as_string().and_then(|text| text.to_string().ok());
             (None, text.unwrap_or_else(|| "it threw no error".into()))
         }
-        // An engine without memory can make no error to throw.
-        CaughtError::Error(rquickjs::Error::Exception) => (None, "out of memory".into()),
         CaughtError::Error(error) => (None, error.to_string()),
     };
     match line.filter(|line| !line.is_empty()) {
