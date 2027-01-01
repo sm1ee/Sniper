@@ -397,6 +397,75 @@ Scope는 호스트만 비교합니다.
 
 API에서는 `in_scope_only`로 Scope 안의 행만 받습니다. `capture http list`에는 이런 플래그가 없으니 `--host`로 거르세요.
 
+## Replace 규칙으로 메시지 바꾸기
+
+**Capture ▸ Replace**에는 오가는 메시지를 바꾸는 규칙이 있습니다. 규칙은 요청이나 응답의 한 부분에서 텍스트나 정규식을 찾아 다른 텍스트로 바꿉니다. **Host and path**는 규칙을 일부 주소에만 적용하고, **Note and color**는 규칙이 바꾼 행을 표시합니다. **Test**는 저장하지 않은 내용까지 지금 편집기에 있는 그대로 규칙을 실행하고, 무엇이 바뀌는지 보여 줍니다. HTTP에서 선택한 요청에 실행하며, 선택한 요청이 없으면 규칙에 해당하는 최신 요청에 실행합니다. 아무것도 보내지 않고 행도 추가하지 않습니다.
+
+### 규칙을 적용할 곳
+
+**Used in**에는 체크박스가 네 개 있습니다. 새 규칙은 모두 체크되어 있습니다.
+
+| 체크박스 | 적용되는 요청 |
+| --- | --- |
+| **Proxy** | 브라우저, 앱, 그 밖의 클라이언트가 프록시를 거쳐 보내는 요청 |
+| **Replay** | Replay, Send at once, Sequence, 에이전트 |
+| **Fuzzer** | Fuzzer |
+| **Checks** | Check access와 그 밖의 점검, Retest, Active Scan, Get scripts |
+
+점검은 돌아온 응답으로 판정합니다. **Checks**를 체크하면 규칙이 바꾼 응답으로 판정합니다. 스크립트가 403을 200으로 바꾸면 Check access는 다른 계정이 데이터를 받는다고 알려 줍니다. 그래서 규칙을 스크립트로 바꾸면 **Checks**가 꺼집니다. 서명처럼 그 규칙이 없으면 서버가 요청을 받지 않을 때만 체크하세요.
+
+<a id="a-rule-as-a-script"></a>
+### 스크립트로 규칙 쓰기
+
+**Target**에서 **Script**를 고르면 규칙을 JavaScript로 쓸 수 있습니다. 스크립트에는 함수 두 개 중 하나나 둘 다 들어가고, **Examples**에는 바탕으로 쓸 예제가 다섯 개 있습니다. 다음 스크립트는 요청마다 서명합니다.
+
+```js
+const key = "my-key";
+
+function onRequest(request) {
+  request.headers["X-Timestamp"] = String(Date.now());
+  request.headers["X-Signature"] = hmacSha256(key, request.method + request.path + request.body);
+}
+```
+
+다음 스크립트는 로그인 응답의 토큰을 그 뒤의 요청에 넣습니다.
+
+```js
+let token = null;
+
+function onResponse(response, request) {
+  if (request.path === "/login") token = JSON.parse(response.body).access_token;
+}
+
+function onRequest(request) {
+  if (token) request.headers["Authorization"] = "Bearer " + token;
+}
+```
+
+| | 스크립트에서 쓸 수 있는 것 |
+| --- | --- |
+| `request` | `method`, 쿼리를 포함한 `path`, `headers`, 텍스트인 `body`, `bytes`를 읽고 쓸 수 있습니다. `scheme`, `host`, `port`는 읽기만 합니다. 어떤 규칙도 요청을 다른 서버로 옮기지 않습니다. `onResponse`에서는 실제로 보낸 요청이며 읽기만 합니다 |
+| `response` | `status`, `headers`, `body`, `bytes`를 읽고 쓸 수 있습니다. 압축된 본문은 먼저 풉니다 |
+| `headers` | `headers["x-sign"]`은 대소문자를 가리지 않고, 없으면 `null`입니다. `delete headers["x-sign"]`, `headers.add(name, value)`, `headers.all(name)`, `for (const [name, value] of headers)`도 쓸 수 있습니다 |
+| `return reply({ status, headers, body })` | `onRequest`에서 씁니다. Sniper가 응답하고 아무것도 보내지 않습니다 |
+| `return drop()` | `onRequest`에서 씁니다. 아무것도 보내지 않고, 클라이언트는 Intercept의 **Drop**처럼 Sniper에서 403을 받습니다 |
+| `md5` `sha1` `sha256` `sha512` | `sha256(data)`는 hex입니다. `sha256(data, "base64")`와 `"bytes"`도 됩니다 |
+| `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`이고, 세 번째 값은 위와 같습니다 |
+| `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`이고, `ecb`와 `gcm`도 됩니다. GCM의 태그는 데이터 끝에 있습니다 |
+| `base64Encode` `base64UrlEncode` `hexEncode` | 짝이 되는 `…Decode`도 있으며 바이트를 돌려줍니다. 예: `toText(base64Decode(text))`. `atob`와 `btoa`도 있습니다 |
+| `toBytes` `toText` `URLSearchParams` `uuid()` | 이름 그대로입니다 |
+| `console.log` | **Test**의 결과와 행의 Notes에 나옵니다 |
+
+데이터와 키는 텍스트나 바이트(`Uint8Array`)입니다. 함수 밖의 변수는 다음 메시지에서도 값을 유지하며, 코드를 바꿔 저장하거나 세션을 닫으면 없어집니다.
+
+스크립트가 실패하면 메시지는 원래대로 전달되고, 행에 이유와 몇 번째 줄인지가 나옵니다. 스크립트가 실행되지 못할 때도 같습니다.
+
+- 호출 한 번에 1초와 64 MB까지 쓸 수 있습니다. 앞선 호출이 끝나기를 5초 넘게 기다린 메시지는 스크립트 없이 전달됩니다.
+- 본문은 16 MB까지이고, 응답은 끝이 있어야 합니다. 길이가 적혀 있지 않고 10초 안에 끝나지 않는 응답과 server-sent events는 스크립트 없이 전달됩니다. WebSocket과 gRPC에는 적용하지 않습니다.
+- 세션 하나에 켜 둘 수 있는 스크립트는 20개이고, 코드는 하나에 256 KB까지입니다.
+- 파일, 네트워크, 타이머, import는 쓸 수 없습니다.
+- Fuzzer, 점검, Send at once에서 `reply`와 `drop`은 서버의 응답이 아니라 그 요청의 오류가 됩니다.
+
 ## 요청을 고쳐 다시 보내기
 
 UI에서는 기록의 행을 우클릭해 **Send to Replay**(⌘R)를 고르고, Replay 탭에서 원문을 고친 다음 **Send**를 누릅니다. 두 번째 전송부터는 응답 위의 **Changes**가 바로 앞 응답과 달라진 곳을 표시합니다. 메뉴에서 첫 응답과 비교하도록 바꿀 수도 있습니다. CLI도 같은 세 단계를 거칩니다.
@@ -476,7 +545,7 @@ GraphQL 서비스는 모든 요청을 경로 하나에서 처리합니다. 그�
 <a id="checking-who-else-gets-the-same"></a>
 ### 다른 계정도 같은 데이터를 받는지 확인하기
 
-**Check access**는 한 사용자의 데이터를 다른 계정이나 로그아웃한 사람에게도 주는 엔드포인트를 찾습니다. 한 사용자로 서비스를 둘러본 다음, HTTP 기록에서 요청을 우클릭하고 <strong>Check ▸ Check access…</strong>를 고릅니다. 그 요청만 확인하거나 목록에 보이는 요청을 모두 확인할 수 있습니다. 그 호스트용으로 저장한 로그인, **Signed out**, 또는 둘 다 체크하세요. **Check**를 누르기 전에 요청이 몇 개 나가는지 대화 상자에 나옵니다.
+**Check access**는 한 사용자의 데이터를 다른 계정이나 로그아웃한 사람에게도 주는 엔드포인트를 찾습니다. 한 사용자로 서비스를 둘러본 다음, HTTP 기록에서 요청을 우클릭하고 <strong>Check ▸ Check access…</strong>를 고릅니다. 그 요청만 확인하거나 목록에 보이는 요청을 모두 확인할 수 있습니다. 그 호스트용으로 저장한 로그인과 **Signed out**이 체크되어 있으니, 요청을 보내지 않을 쪽은 체크를 해제하세요. **Check**를 누르기 전에 요청이 몇 개 나가는지 대화 상자에 나옵니다.
 
 Scope 안의 호스트로 가는 GET, HEAD, GraphQL 쿼리를 보냅니다. 엔드포인트는 최대 2,000개이고, 엔드포인트마다 2xx를 받은 최신 요청을 소유자로 두 번, 고른 항목마다 한 번씩 보냅니다. 다음은 보내지 않습니다.
 
