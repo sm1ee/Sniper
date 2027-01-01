@@ -8229,7 +8229,8 @@ button.utility-button.replay-tab-add {
 /* What came of sending it again: quiet text that opens the two responses. */
 .findings-check { display: flex; flex-shrink: 0; max-width: 60%; padding: 0 4px; }
 .findings-check .view-tab { overflow: hidden; text-overflow: ellipsis; }
-.findings-check .view-tab:disabled { pointer-events: none; }
+/* Why there is no Retest is read to its end: no press and no tooltip has the rest. */
+.findings-check .view-tab:disabled { pointer-events: none; white-space: normal; overflow-wrap: anywhere; text-align: right; }
 .findings-detail-line[hidden], .findings-check[hidden], .findings-jump-btn[hidden] { display: none; }
 
 .findings-desc-text {

@@ -174,6 +174,11 @@ test("the row that was pressed looks selected while the pointer is on it still",
   assert.match(css, /\.recon-table tbody tr:not\(\.recon-selected\):hover td \{/);
 });
 
+// Nothing else says why Retest is gone, and a name can fill the line by itself.
+test("that the sequence was deleted is not cut off behind a long name", () => {
+  assert.match(css, /\.findings-check \.view-tab:disabled \{[^}]*white-space: normal;/);
+});
+
 // It is a flex box, which the attribute alone does not hide: "Try as another site…"
 // stood in the menu of each finding.
 test("an entry of a menu that does not fit is not shown", () => {
