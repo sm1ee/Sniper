@@ -37,6 +37,7 @@ mod saved_http_tab_tests;
 pub mod saved_operations;
 pub mod scanner;
 pub mod scope;
+pub mod script;
 pub mod sequence;
 pub mod service_map;
 pub mod service_map_auth;

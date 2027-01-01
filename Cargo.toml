@@ -6,6 +6,8 @@ edition = "2021"
 
 [dependencies]
 aes = "0.8"
+# aesEncrypt() and aesDecrypt() of a script rule.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 # Prefilters passive Nuclei templates by their literal words; already in
 # the tree through regex.
 aho-corasick = "1"
@@ -36,6 +38,8 @@ rand = "0.8"
 rcgen = { version = "=0.13.2", features = ["x509-parser"] }
 regex = "1.11"
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls", "native-tls", "stream", "blocking", "http2", "socks"] }
+# Runs the scripts of Replace (QuickJS-ng), without files, network or timers.
+rquickjs = { version = "0.12", default-features = false, features = ["std"] }
 rsa = { version = "0.9", features = ["sha2"] }
 rust-embed = "8.8"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
