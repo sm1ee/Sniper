@@ -393,6 +393,75 @@ Scope 只匹配主机名：
 
 本地 API 支持用 `in_scope_only` 筛选，但 `capture http list` 没有对应参数，请改用 `--host` 过滤。
 
+## 用 Replace 规则修改消息
+
+**Capture ▸ Replace** 中是在传输途中修改消息的规则。每条规则在请求或响应的某一部分中查找文本或正则表达式，并替换成其他内容。**Host and path** 让规则只用于某些地址，**Note and color** 给规则修改过的记录加上标记。**Test** 按编辑器中的当前内容运行规则，无论是否已保存，并显示它会改动什么。它使用在 HTTP 中选中的请求；没有选中时，使用适用于该规则的最新请求。它不发送任何请求，也不新增记录。
+
+### 规则用在哪里
+
+**Used in** 中有四个可勾选的位置。新规则会全部勾选。
+
+| 勾选项 | 谁的请求 |
+| --- | --- |
+| **Proxy** | 浏览器、应用和其他客户端经代理发送的请求 |
+| **Replay** | Replay、Send at once、Sequence 和 Agent |
+| **Fuzzer** | Fuzzer |
+| **Checks** | Check access 和其他各项检查、Retest、Active Scan 以及 Get scripts |
+
+检查根据返回的内容作出判断。勾选 **Checks** 后，它判断的就是被你的规则改过的响应：如果脚本把 403 改成 200，Check access 会说另一个账号能拿到数据。因此，规则改为脚本时，**Checks** 会取消勾选。如果没有这条规则服务器就不接受请求（例如规则负责签名），请为它勾选 **Checks**。
+
+<a id="a-rule-as-a-script"></a>
+### 用脚本编写规则
+
+将 **Target** 设为 **Script**，即可用 JavaScript 编写规则。脚本包含两个函数中的一个或两个，**Examples** 提供五个可作为起点的示例。下面的脚本为每个请求签名：
+
+```js
+const key = "my-key";
+
+function onRequest(request) {
+  request.headers["X-Timestamp"] = String(Date.now());
+  request.headers["X-Signature"] = hmacSha256(key, request.method + request.path + request.body);
+}
+```
+
+下面的脚本把登录得到的令牌用到之后的请求中：
+
+```js
+let token = null;
+
+function onResponse(response, request) {
+  if (request.path === "/login") token = JSON.parse(response.body).access_token;
+}
+
+function onRequest(request) {
+  if (token) request.headers["Authorization"] = "Bearer " + token;
+}
+```
+
+| | 脚本可以使用的内容 |
+| --- | --- |
+| `request` | `method`、`path`（含查询参数）、`headers`、文本形式的 `body` 和 `bytes`，可读可写。`scheme`、`host` 和 `port` 只读：任何规则都不会把请求转到另一台服务器。在 `onResponse` 中，它是已发出的请求，只读 |
+| `response` | `status`、`headers`、`body` 和 `bytes`，可读可写。压缩的正文会先解压 |
+| `headers` | `headers["x-sign"]` 不区分大小写，不存在时为 `null`。还有 `delete headers["x-sign"]`、`headers.add(name, value)`、`headers.all(name)` 和 `for (const [name, value] of headers)` |
+| `return reply({ status, headers, body })` | 用于 `onRequest`：由 Sniper 响应，不发送任何内容 |
+| `return drop()` | 用于 `onRequest`：不发送任何内容，客户端从 Sniper 得到 403，与 Intercept 中的 **Drop** 相同 |
+| `md5` `sha1` `sha256` `sha512` | `sha256(data)` 返回十六进制，也可用 `sha256(data, "base64")` 和 `"bytes"` |
+| `hmacSha1` `hmacSha256` `hmacSha512` | `hmacSha256(key, data)`，第三个参数的取值与上面相同 |
+| `aesEncrypt` `aesDecrypt` | `aesEncrypt({ mode: "cbc", key, iv, data, as: "base64" })`，也支持 `ecb` 和 `gcm`。GCM 的认证标签位于数据末尾 |
+| `base64Encode` `base64UrlEncode` `hexEncode` | 以及对应的 `…Decode`，后者返回字节：`toText(base64Decode(text))`。也可以使用 `atob` 和 `btoa` |
+| `toBytes` `toText` `URLSearchParams` `uuid()` | 作用如其名称所示 |
+| `console.log` | 输出显示在 **Test** 中，以及该记录的备注中 |
+
+数据和密钥可以是文本或字节（`Uint8Array`）。函数外的变量会在消息之间保留其值，直到你保存了不同的代码或关闭会话。
+
+脚本失败时，消息按原样继续传输，记录中会说明原因和出错的行。脚本没能运行时也是如此：
+
+- 每次调用最多 1 秒、64 MB。如果一条消息等待前面的调用超过 5 秒，就不经脚本继续传输。
+- 正文最大 16 MB，而且响应必须有结束：没有长度的响应如果 10 秒后仍未结束，就不经脚本继续传输，server-sent events 也是如此。WebSocket 和 gRPC 不经脚本处理。
+- 每个会话最多可启用 20 个脚本，每个脚本的代码最大 256 KB。
+- 不能使用文件、网络、定时器和 import。
+- 在 Fuzzer、各项检查和 Send at once 中，`reply` 和 `drop` 会成为该请求的错误，而不是服务器的响应。
+
 ## 修改并重放请求
 
 在 UI 中右键点击历史记录的一行，选择 **Send to Replay**（⌘R），在 Replay 标签页编辑原始请求，点击 **Send**。从第二次发送起，响应上方的 **Changes** 会标出与上一次响应的不同之处，也可在其菜单中改为与第一次响应比较。CLI 对应同样的三步：
@@ -472,7 +541,7 @@ GraphQL 服务的所有请求都发往同一个路径，因此 HTTP 历史会在
 <a id="checking-who-else-gets-the-same"></a>
 ### 检查还有谁能得到相同的数据
 
-**Check access** 找出会把一个用户的数据交给其他账号或未登录者的端点。先以一个用户走一遍服务，再在 HTTP 历史中右键点击请求，选择 **Check ▸ Check access…**，可以只检查这一条，也可以检查当前显示的全部请求。勾选为这些主机保存的登录、**Signed out**，或两者都选。对话框会显示点击 **Check** 后将发送多少个请求。
+**Check access** 找出会把一个用户的数据交给其他账号或未登录者的端点。先以一个用户走一遍服务，再在 HTTP 历史中右键点击请求，选择 **Check ▸ Check access…**，可以只检查这一条，也可以检查当前显示的全部请求。为这些主机保存的登录和 **Signed out** 默认已勾选，请取消勾选不应检查的身份。对话框会显示点击 **Check** 后将发送多少个请求。
 
 它向 Scope 内的主机发送 GET、HEAD 和 GraphQL 查询，最多检查 2,000 个端点：每个端点取最近一条得到 2xx 的请求，以所有者身份发送两次，再以每个所选身份各发送一次。以下内容不会发送：
 
