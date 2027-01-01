@@ -70,6 +70,10 @@ async function dialog(answer, preview = () => plan, show = open) {
     },
     openRow: (id) => it.opened.push(["row", id]),
     openFinding: (id) => it.opened.push(["finding", id]),
+    leave: (go) => {
+      it.left = (it.left || 0) + 1;
+      go();
+    },
   }, "r7");
   await settle();
   it.buttons = () => it.page.all("button").map((button) => button.textContent);
@@ -94,7 +98,7 @@ test("it counts first, sends once, and a line opens its finding", async () => {
   assert.deepEqual(it.lines(), ["GET /search: q, sort, page", result.says, "page: its answers do not agree"]);
   assert.deepEqual(it.buttons(), [result.values[0].says, "Check again", "Close"]);
   it.button(result.values[0].says).listeners.click();
-  assert.deepEqual([it.opened, it.closes], [[["finding", "f1"]], 1]);
+  assert.deepEqual([it.opened, it.closes], [[["finding", "f1"]], 0]);
 });
 
 test("after its end the same check starts again in the same window", async () => {
@@ -166,7 +170,7 @@ test("an unclear value that showed something once leads to its row", async () =>
     assert.equal(it.lines().includes("page: its answers do not agree"), values.length > 1);
     assert.equal(it.button(line).title, "Open in HTTP");
     it.button(line).listeners.click();
-    assert.deepEqual([it.opened, it.closes], [[["row", "r9"]], 1]);
+    assert.deepEqual([it.opened, it.closes], [[["row", "r9"]], 0]);
   }
 });
 
@@ -291,7 +295,8 @@ test("a name of the query that was found goes on to Check inputs with its row", 
   assert.equal(first.attributes["aria-label"], "Check inputs of the request with debug");
   first.listeners.click();
   await settle();
-  assert.equal(it.closes, 1);
+  // The names stay behind the way back until that check starts.
+  assert.deepEqual([it.closes, it.left], [0, 1]);
   assert.deepEqual(it.asked.at(-1), ["/api/access/inputs", { session_id: "s1", request: "r9", preview: true }]);
   assert.deepEqual(it.opened, []);
 });

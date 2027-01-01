@@ -56,6 +56,35 @@ function fixture(options = {}) {
   const page = (items = [a, b], extra = {}) => ({ items, total: 2, filtered_total: 2, offset: 0, has_more: false, ...extra });
   return { c: context, state, requests, refreshes, selectionSyncs, rendered, a, b, next: c, page };
 }
+// The switch of a session has emptied the list, and loadTransactionsWhereLeft says
+// what was read in the one that is shown now.
+for (const [what, id, marked, scrolls] of [
+  ["is marked again", 'fixture-b', 'fixture-b', 1], ["leaves the first one marked when it is gone", 'fixture-z', 'fixture-a', 1],
+]) {
+  test(`the connection that was read when the session was left ${what}`, async () => {
+    const f = fixture();
+    let scrolled = 0, visible = false;
+    Object.assign(f.c, { scrollSelectedWebsocketRowIntoView: () => { scrolled += 1; }, isWebsocketHistoryVisible: () => visible });
+    Object.assign(f.state, { selectedWebsocketId: null, selectedWebsocketRecord: null, websocketSessions: [], websocketPaging: f.c.createWebsocketPagingState(),
+      _websocketLeft: { id, limit: 7 } });
+    const load = async (...asked) => {
+      const loading = f.c.loadWebsockets(...asked);
+      f.requests.at(-1).resolve({ ok: true, json: async () => f.page() });
+      await loading;
+    };
+    await load(false);
+    assert.match(f.requests.at(-1).url, /limit=7\b/, 'as many as were read then');
+    assert.equal(f.state.selectedWebsocketId, marked);
+    assert.equal(f.state.selectedWebsocketRecord.id, marked);
+    // The list has no height before its tab is opened, which reads it again.
+    assert.equal(scrolled, 0);
+    visible = true;
+    await load(true);
+    assert.equal(scrolled, scrolls);
+    await load(true);
+    assert.equal(scrolled, scrolls, 'once: the list stays where it is scrolled to then');
+  });
+}
 async function pause(f, boundary, options = {}) {
   const loading = f.c.loadWebsockets(true, options), request = f.requests.at(-1), body = deferred(), entered = deferred();
   if (boundary === 'JSON') {

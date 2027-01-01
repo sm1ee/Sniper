@@ -215,7 +215,7 @@ test("the write goes out once, and what it changed opens and becomes a finding",
   assert.equal(it.as.disabled && it.look.disabled, true);
   assert.equal(Node.focused.textContent, "Close");
   it.button("Write · 404").listeners.click();
-  assert.deepEqual([it.opened, it.closes], [["r3"], 1]);
+  assert.deepEqual([it.opened, it.closes], [["r3"], 0]);
   it.button("Add finding…").listeners.click();
   assert.equal(it.found[0][0], "r3");
   assert.equal(it.found[0][1].title, "PATCH http://shop.example.com/orders/7 takes effect as user B");

@@ -21,7 +21,7 @@ use chrono::Utc;
 use rand::Rng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{from_str, Value};
+use serde_json::{from_str, Deserializer, Value};
 use uuid::Uuid;
 
 use super::{
@@ -41,6 +41,7 @@ use crate::{
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
     event_log::count_of,
+    graphql,
     model::{
         percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
         PARAMS_NOTE,
@@ -70,7 +71,8 @@ mod xml;
 use accounts::{came_again, refuses, text_without, Accounts};
 pub(super) use accounts::{can_lock, has_to_come_again, measure, secrets_in, warns};
 pub(crate) use accounts::{
-    hide, is_of_an_account, password_fields, secrets_to_hide, without, PasswordFields, Secret,
+    hide, is_of_an_account, password_fields, secrets_to_hide, to_hide, without, PasswordFields,
+    Secret, Sought,
 };
 pub(crate) use addresses::LOOK_AGAIN;
 use entities::{Came as OfEntities, Entities};
@@ -752,6 +754,55 @@ fn strings(body: &str, name: &str, value: &str, found: &mut Vec<Input>) {
             value: value.to_string(),
         });
     }
+}
+
+/// Where a text has the values of the variables of GraphQL, each with the name of what a
+/// query in the same text gives it to.
+pub(crate) fn variables(text: &str) -> Vec<(String, Range<usize>)> {
+    static FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""(query|variables)"\s*:\s*"#).expect("valid"));
+    const MOST_NAMES: usize = 10;
+    let (mut names, mut values) = (HashMap::<String, Vec<String>>::new(), Vec::new());
+    // A text can have thousands of them that end nowhere.
+    let (mut end, mut left) = (0, 16 * graphql::LONGEST_TEXT);
+    for field in FIELD.captures_iter(text) {
+        let from = field.get(0).expect("whole").end();
+        let to = text.ceil_char_boundary(from + graphql::LONGEST_TEXT);
+        let (rest, is_query) = (&text[from..to], &field[1] == "query");
+        if from < end || !rest.starts_with(if is_query { '"' } else { '{' }) {
+            continue;
+        }
+        if left == 0 {
+            break;
+        }
+        let mut read = Deserializer::from_str(rest).into_iter::<Value>();
+        match read.next() {
+            Some(Ok(Value::String(query))) => {
+                for (variable, to) in graphql::given(&query) {
+                    let its = names.entry(variable.into()).or_default();
+                    if its.len() < MOST_NAMES && !its.iter().any(|it| it == to) {
+                        its.push(to.into());
+                    }
+                }
+            }
+            Some(Ok(_)) => values.push(from..from + read.byte_offset()),
+            _ => {
+                left = left.saturating_sub(rest.len());
+                continue;
+            }
+        }
+        end = from + read.byte_offset();
+    }
+    let mut found = Vec::new();
+    for ((variable, _), value) in values.into_iter().flat_map(|at| members(&text[at])) {
+        for name in names.get(&variable).into_iter().flatten() {
+            strings(text, name, value, &mut found);
+        }
+    }
+    // A field of an input has a name of its own.
+    let own = |it: &str| it.rsplit('.').next().unwrap_or_default().to_string();
+    let found = found.into_iter();
+    found.map(|it| (own(&it.name), it.at)).collect()
 }
 
 /// What a check sends.
@@ -2372,6 +2423,7 @@ impl Run {
             path: without(&self.plan.request.request.path, &self.plan.secrets),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),

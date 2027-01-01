@@ -44,7 +44,10 @@ test("a way says what it got, and a finding lists the ways", () => {
 // As much of a page as the dialog asks for.
 class Node {
   constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
-  get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
+  get classList() {
+    const { classes } = this, [add, remove] = ["add", "delete"].map((does) => (name) => classes[does](name));
+    return { add, remove, contains: (name) => classes.has(name), toggle: (name, on) => (on ? add : remove)(name) };
+  }
   append(...nodes) { this.children.push(...nodes); }
   // What leaves the page loses the focus, also when it comes back at once.
   replaceChildren(...nodes) {
@@ -114,7 +117,7 @@ test("it counts first, sends once, and lists only what got through", async () =>
   await again;
   assert.deepEqual([it.asked[2], it.lines()[1]], [it.asked[1], found.says]);
   it.button(ways[1]).listeners.click();
-  assert.deepEqual([it.opened, it.closes], [["r12"], 1]);
+  assert.deepEqual([it.opened, it.closes], [["r12"], 0], "the window goes on hold in the app");
   it.button("Add finding…").listeners.click();
   assert.deepEqual(it.found, [["r9", finding(found, formatSize)]]);
 });
@@ -182,6 +185,158 @@ test("the menu has it for the row it is opened on", () => {
   openContextMenu(0, 0, "r3");
   openContextMenu(0, 0, "r3", { method: "GET", status: 401 });
   assert.deepEqual(hidden, [false, true, true, false]);
+});
+
+// The windows of the app, with the real dialogs in them and a page as small as they need.
+function windows(answer = () => found) {
+  const it = { asked: [], opened: [], page: [], session: "s1", signals: [], list: new Node("section"), screen: new EventTarget() };
+  const document = { createElement: (tag) => new Node(tag), body: { appendChild: (node) => it.page.push(node) } };
+  Object.defineProperty(document, "activeElement", { get: () => Node.focused || document.body });
+  Node.prototype.querySelector = function (selector) { return [...this.all("div"), ...this.all("h2")].find((node) => selector === `.${node.className}` || selector === node.tag) || null; };
+  Node.prototype.remove = function () { it.page.splice(it.page.indexOf(this), 1); };
+  Node.prototype.contains = function (node) { return this === node || this.children.some((child) => child.contains(node)); };
+  const state = { activeProxyTab: "http-history" }, els = { leftCheck: new Node("span"), leftCheckBack: new Node("button") };
+  els.leftCheck.classList.add("hidden");
+  const c = loadFunctions(["openOneUseDialog", "replayDialogHost", "leaveCheck", "backToCheck", "dropLeftCheck"], {
+    document, window: it.screen, AbortController, state, els, MOTION: { duration: 0 }, setTimeout: (run) => run(), activeConfirmDialog: null, compareLoadGeneration: 0, leftCheck: null,
+    restoreModalFocus: (to) => { Node.focused = to === document.body ? null : to; }, currentSessionId: () => it.session, generateUuid: () => "run",
+    askForFinding: (...what) => { it.found = what; },
+    openFinding: (id) => { state.activeProxyTab = "findings"; it.opened.push(id); },
+    jumpToTransaction: (id) => { state.activeProxyTab = "http-history"; it.opened.push(id); },
+    fetch: async (_path, { body, signal }) => {
+      const asked = JSON.parse(body);
+      it.asked.push(asked);
+      it.signals.push(signal);
+      return { ok: true, json: async () => (asked.preview ? plan : answer(asked)) };
+    },
+  });
+  const app = { ...c.replayDialogHost(), formatSize };
+  const window = async (show = open, id = "r7") => {
+    await show(app, id);
+    await settle();
+    const page = it.page.at(-1), [form] = page.all("form");
+    return {
+      page, body: page.querySelector(".modal-body"), button: (label) => page.all("button").find((button) => button.textContent === label),
+      run: async () => {
+        const event = { target: form, preventDefault() {} };
+        form.listeners.submit(event);
+        page.listeners.submit?.(event);
+        await settle();
+      },
+    };
+  };
+  return Object.assign(it, { c, state, els, window, shows: () => (els.leftCheck.classes.has("hidden") ? null : els.leftCheckBack.textContent) });
+}
+const way = "X-Rewrite-URL: /admin/users · 200 · 51 B";
+
+test("a result that a press on a row left is there again, as it was, and nothing goes out twice", async () => {
+  const it = windows(), dialog = await it.window();
+  await dialog.run();
+  Object.assign(dialog.body, { scrollTop: 120 });
+  assert.equal(it.shows(), null);
+  dialog.button(way).focus();
+  dialog.button(way).listeners.click();
+  assert.deepEqual([it.opened, it.shows()], [["r12"], "Back to Try ways around"]);
+  assert.equal(dialog.page.classes.has("hidden"), true);
+  // A view that is out of the page forgets where it was scrolled to.
+  dialog.body.scrollTop = 0;
+  const asked = it.asked.length;
+  it.c.backToCheck();
+  assert.deepEqual([it.page, dialog.page.classes.has("hidden"), dialog.body.scrollTop], [[dialog.page], false, 120]);
+  assert.equal(Node.focused, dialog.button(way));
+  assert.deepEqual([it.asked.length, it.shows()], [asked, null]);
+  // Its buttons do what they did.
+  await dialog.run();
+  assert.equal(it.asked.length, asked + 1);
+  assert.equal(it.asked.at(-1).preview, false);
+  dialog.button("Add finding…").listeners.click();
+  assert.equal(it.found[0], "r9");
+  dialog.button("Close").listeners.click();
+  assert.deepEqual([it.page, it.shows()], [[], null]);
+});
+
+test("the second half of a double click on the way back does not close the result", async () => {
+  const it = windows(), dialog = await it.window();
+  await dialog.run();
+  dialog.button(way).listeners.click();
+  it.c.backToCheck();
+  // The window is under the pointer by then.
+  dialog.page.listeners.click({ target: dialog.page, detail: 2 });
+  assert.deepEqual(it.page, [dialog.page]);
+  dialog.page.listeners.click({ target: dialog.page, detail: 1 });
+  assert.deepEqual(it.page, []);
+});
+
+test("the second half of a double click leaves the focus in the window that the first one opened", async () => {
+  const it = windows(), dialog = await it.window();
+  const keeps = (target, detail) => {
+    let kept = false;
+    dialog.page.listeners.mousedown?.({ target, detail, preventDefault: () => { kept = true; } });
+    return kept;
+  };
+  // A press beside it closes it, and two in a text of it mark a word.
+  assert.deepEqual([keeps(dialog.page, 2), keeps(dialog.page, 1), keeps(dialog.body, 2)], [true, false, false]);
+});
+
+test("the second half of a double click on a row stops there, and what comes after does not", async () => {
+  const it = windows(), dialog = await it.window();
+  await dialog.run();
+  dialog.button(way).listeners.click();
+  const reaches = (kind, detail) => {
+    const event = new CustomEvent(kind, { detail, cancelable: true });
+    it.screen.dispatchEvent(event);
+    return !event.cancelBubble && !event.defaultPrevented;
+  };
+  assert.deepEqual(["mousedown", "click", "dblclick"].map((kind) => reaches(kind, 2)), [false, false, false]);
+  // The next double click is one of that screen.
+  assert.deepEqual([reaches("mousedown", 1), reaches("click", 1), reaches("mousedown", 2), reaches("dblclick", 2)], [true, true, true, true]);
+});
+
+test("of two results the last one is kept, until another check starts or the session changes", async () => {
+  const it = windows(), leave = async () => {
+    const dialog = await it.window();
+    await dialog.run();
+    dialog.button(way).listeners.click();
+    return dialog;
+  };
+  const first = await leave();
+  // One that is only looked at starts nothing.
+  const looked = await it.window();
+  looked.button("Cancel").listeners.click();
+  assert.deepEqual([it.shows(), it.page], ["Back to Try ways around", [first.page]]);
+  const second = await it.window();
+  await second.run();
+  assert.deepEqual([it.shows(), it.page], [null, [second.page]]);
+  second.button(way).listeners.click();
+  assert.deepEqual(it.page, [second.page]);
+  assert.equal(it.signals.at(-1).aborted, false);
+  it.c.dropLeftCheck();
+  assert.deepEqual([it.shows(), it.page, it.signals.at(-1).aborted], [null, [], true]);
+});
+
+test("a check that a result goes on to leaves the way back until it starts", async () => {
+  const it = windows(), names = await it.window();
+  await names.run();
+  let next = null;
+  it.c.replayDialogHost().leave(() => { next = it.window(); });
+  next = await next;
+  assert.deepEqual([it.shows(), it.page], ["Back to Try ways around", [names.page, next.page]]);
+  next.button("Cancel").listeners.click();
+  assert.deepEqual([it.shows(), it.page], ["Back to Try ways around", [names.page]]);
+});
+
+test("a result that led to Findings leaves the way back there", async () => {
+  const it = windows(() => ({ ...plan, says: "Accepted.", finding: "f1" })), dialog = await it.window(checkToken.open);
+  await dialog.run();
+  dialog.button("Open in Findings").listeners.click();
+  assert.deepEqual([it.opened, it.shows()], [["f1"], "Back to Check token"]);
+  // Closed, it gives the focus to the list of Findings and not to where it was opened.
+  it.c.goOnHere = () => it.list.focus();
+  it.c.backToCheck();
+  dialog.button("Close").listeners.click();
+  assert.equal(Node.focused, it.list);
+  // One place for HTTP and Findings, where nothing moves when it comes and goes.
+  assert.match(read("../web/index.html"), /<nav class="sub-tabs" aria-label="Capture tools">(?:(?!<\/nav>)[^])*id="leftCheck"/);
 });
 
 test("the page loads the script before the app, and nothing captured becomes markup", () => {

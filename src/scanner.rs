@@ -23,7 +23,7 @@ use crate::{
         token::TOKEN,
     },
     model::{BodyEncoding, MessageRecord, TransactionRecord, INPUTS_NOTE},
-    recheck::{Checked, FindingCheck, Outcome},
+    recheck::{Checked, FindingCheck, FindingSteps, Outcome},
     recon_sources::entity_decode,
     source_maps::is_map_path,
 };
@@ -351,6 +351,10 @@ pub struct ScannerFinding {
     /// How it is looked at again. The agent gives it, and a rule has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<FindingCheck>,
+    /// The Sequence that led to it, in place of `check`, for one that needs the
+    /// requests before its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<FindingSteps>,
     /// The person has put it away. It stays in the store, so that the next scan
     /// does not list its issue again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -838,17 +842,20 @@ impl ScannerStore {
         let mut entries = self.entries.write().await;
         let mut listed = entries.iter_mut();
         let listed = listed.find(|it| it.id == finding.id && it.record_id == finding.record_id);
-        let Some(check) = listed.and_then(|it| it.check.as_mut()) else {
-            return false;
-        };
-        check.was_there |= checked.each_time || checked.result == Outcome::Gone;
-        check.last = Some(checked);
+        match listed.map(|it| (&mut it.check, &mut it.steps)) {
+            Some((_, Some(steps))) => steps.last = Some(checked),
+            Some((Some(check), _)) => {
+                check.was_there |= checked.each_time || checked.result == Outcome::Gone;
+                check.last = Some(checked);
+            }
+            _ => return false,
+        }
         self.revision.store(next_revision(), Ordering::Relaxed);
         true
     }
 
-    /// The requests that the findings with a check are sent and compared by, and
-    /// those of the findings that a person or an agent added: no rescan finds one
+    /// The requests that the findings with a check are sent and compared by, those of
+    /// the steps before one, and those of the findings that a person or an agent added: no rescan finds one
     /// of these again.
     pub async fn needed_requests(&self) -> HashSet<Uuid> {
         let entries = self.entries.read().await;
@@ -856,8 +863,10 @@ impl ScannerStore {
             |it: &&ScannerFinding| it.check.is_some() || it.rule_id.starts_with(AGENT_RULE_PREFIX);
         let requests = |it: &ScannerFinding| {
             let checked = it.check.iter().flat_map(|check| check.requests());
+            let steps = it.steps.iter().flat_map(|steps| steps.requests());
             std::iter::once(it.record_id)
                 .chain(checked)
+                .chain(steps)
                 .collect::<Vec<_>>()
         };
         entries.iter().filter(needed).flat_map(requests).collect()
@@ -2052,6 +2061,7 @@ fn make_finding(
         path: record.path.clone(),
         location: None,
         check: None,
+        steps: None,
         hidden: false,
         also_at: Vec::new(),
         digest: String::new(),
@@ -8856,6 +8866,7 @@ mod tests {
             path: "/".to_string(),
             location: None,
             check: None,
+            steps: None,
             hidden: false,
             also_at: Vec::new(),
             digest: String::new(),

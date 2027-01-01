@@ -129,9 +129,9 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
   --shows '{"status":200}' --shows '{"text":"\"owner\":\"bob\""}' --yes
 ```
 
-`text` 是正文中的一段文本，`{"header":{"name":"Location","value":"…"}}` 是响应头中的一段文本。该命令不发送任何请求。Findings 把它列在 **You** 下；如果由 Agent 驱动 `sniper-cli`，则列在 **Agent** 下。
+`text` 是正文中的一段文本，`{"header":{"name":"Location","value":"…"}}` 是响应头中的一段文本。该命令不发送任何请求。如果请求是由序列在其他请求之后发送的，请不要传 `--control`：发现项会包含它之前的步骤，`findings retest` 会重新运行该序列。Findings 把它列在 **You** 下；如果由 Agent 驱动 `sniper-cli`，则列在 **Agent** 下。
 
-`findings retest` 再次发送发现项中的请求，并输出结果：`result` 为 `still_there`、`not_reproduced`、`gone`、`control_same` 或 `signed_out`，`says` 用文字说明同一结果。`sent` 是实际发出的全部请求数，`--dry-run` 说明最多会发送多少个。它适用于带有[对照请求](../../integrations/agent-panel.md#checking-a-finding)的发现项。如果请求可能修改数据（如 POST），需要传入 `--once`，并且只发送一次。
+`findings retest` 再次发送发现项中的请求，并输出结果：`result` 为 `still_there`、`not_reproduced`、`gone`、`control_same` 或 `signed_out`，`says` 用文字说明同一结果。`sent` 是实际发出的全部请求数，`--dry-run` 说明最多会发送多少个。它适用于带有[对照请求](../../integrations/agent-panel.md#checking-a-finding)的发现项，也适用于带有[步骤](http-debugging.md#a-finding-that-needs-several-requests)的发现项，后者的结果不会是 `gone`。如果请求或它之前的某个步骤可能修改数据（如 POST），需要传入 `--once`，并且每个请求只发送一次。
 
 请求菜单中的各项检查也有对应的命令。以下链接说明每项检查发送什么，以及结果的含义。如果返回内容中有 `says`，它就是文字形式的结果；`finding` 是检查写入的发现项：
 

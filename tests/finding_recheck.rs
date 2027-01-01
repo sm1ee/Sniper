@@ -444,7 +444,8 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
     let told = fixture.add(&token, half).await.unwrap_err();
     assert_eq!(
         told,
-        "Give a control request and what shows the bug, or neither."
+        "No Sequence has sent this request behind another one, so say with a control request \
+         what shows the bug, or neither."
     );
     let listed = fixture.state.session().await.scanner.list(None).await;
     assert!(listed.iter().all(|finding| finding.category != "agent"));

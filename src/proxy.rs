@@ -862,6 +862,32 @@ pub async fn try_send_replay_request_for_session(
     .await
 }
 
+fn check_replay_scope(
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &EditableRequest,
+    dialled: Option<&(String, u16)>,
+) -> std::result::Result<(), crate::upstream_proxy::OutsideScope> {
+    let own_host = crate::scope::host_without_port(&request.host);
+    let (connects_to, asked) = match dialled {
+        Some((host, _)) => (&**host, Some(own_host)),
+        None => (own_host, None),
+    };
+    check_scope(proxy, connects_to, asked, request)
+}
+
+/// Whether Replay would let a request go where it asks to, for a run that must not
+/// break off halfway for that.
+pub(crate) async fn check_replay_hosts(
+    session: &SessionContext,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<()> {
+    let request = build_replay_exchange_request(request, target)?;
+    let dialled = replay_dial_target(&request, target)?;
+    let proxy = session.runtime.upstream_proxy().await;
+    Ok(check_replay_scope(&proxy, &request, dialled.as_ref())?)
+}
+
 /// The same for one of several that go out at the same moment: `at_once` is
 /// its place among them.
 #[allow(clippy::too_many_arguments)]
@@ -932,17 +958,12 @@ pub(crate) async fn send_replay_at_once(
     // is looked up as the client is built.
     let dialled =
         replay_dial_target(&request, target.as_ref()).map_err(ReplaySendError::without_record)?;
-    let own_host = crate::scope::host_without_port(&request.host);
-    let (connects_to, asked) = match &dialled {
-        Some((host, _)) => (&**host, Some(own_host)),
-        None => (own_host, None),
-    };
     // History and the Service Map show where it went. The name in the request
     // may be another one, and is in its `Host` header.
     let sent_to = dialled
         .as_ref()
         .map(|(host, port)| server_authority(&request.scheme, host, *port));
-    check_scope(&upstream_proxy, connects_to, asked, &request)
+    check_replay_scope(&upstream_proxy, &request, dialled.as_ref())
         .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
         .map_err(ReplaySendError::without_record)?

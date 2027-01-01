@@ -127,14 +127,14 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 
 ## 스크린샷
 
-모두 Sniper v0.5.4에서 합성 `example.com` 트래픽으로 찍은 화면입니다.
+모두 Sniper v0.5.5에서 합성 `example.com` 트래픽으로 찍은 화면입니다.
 
 ### Session
 
 세션의 크기, 요청 수, Findings, Scope, 고정 탭, 규칙, 스캔을 한 페이지에서 보여 주고, 옆 탭에는 모든 세션의 표가 있습니다. 세션 목록 위의 톱니바퀴로 엽니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-session.jpg" width="800" alt="세션 목록 옆의 Session 화면: 열린 세션의 요청 수, Findings, 마지막 캡처, 크기, Scope, 요청이 많은 호스트, 표시한 요청, 수동 스캔, 심각도별 Findings. 목록에는 고정한 세션, 그룹 두 개, Default가 있고 세션마다 수신 포트가 보입니다" />
+  <img src="../assets/sniper-v0.5.5-session.jpg" width="800" alt="세션 목록 옆의 Session 화면: 열린 세션의 요청 수, Findings, 마지막 캡처, 크기, Scope, 요청이 많은 호스트, 표시한 요청, 수동 스캔, 심각도별 Findings. 목록에는 고정한 세션, 그룹 두 개, Default가 있고 세션마다 수신 포트가 보입니다" />
 </p>
 
 ### Replay
@@ -142,7 +142,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 캡처한 요청을 고쳐 다시 보내고 응답을 옆에서 읽습니다. **Changes**는 이전 응답과 달라진 곳을 표시합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-replay.jpg" width="800" alt="Orders 그룹의 탭 두 개와 에이전트가 연 탭이 있는 Replay: 왼쪽에는 쿠폰을 바꾼 POST /v1/cart 요청, 오른쪽에는 달라진 값 두 개가 표시된 201 JSON 응답" />
+  <img src="../assets/sniper-v0.5.5-replay.jpg" width="800" alt="Orders 그룹의 탭 두 개와 에이전트가 연 탭이 있는 Replay: 왼쪽에는 쿠폰을 바꾼 POST /v1/cart 요청, 오른쪽에는 달라진 값 두 개가 표시된 201 JSON 응답" />
 </p>
 
 ### Scan ▸ Active scan
@@ -150,7 +150,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 지정한 대상에 Nuclei 템플릿을 실행합니다. 일치한 항목은 근거가 된 요청·응답과 함께 열립니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-scan.jpg" width="800" alt="Scan의 Active scan: 템플릿 여덟 개로 admin.example.com을 수동 스캔해 네 개가 일치한 결과와, 일치한 /actuator/env 요청과 응답" />
+  <img src="../assets/sniper-v0.5.5-scan.jpg" width="800" alt="Scan의 Active scan: 템플릿 여덟 개로 admin.example.com을 수동 스캔해 네 개가 일치한 결과와, 일치한 /actuator/env 요청과 응답" />
 </p>
 
 ### Scan ▸ Access
@@ -158,7 +158,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 다른 계정과 로그아웃 상태로 요청을 보내 누가 같은 데이터를 받는지 확인합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-access.jpg" width="800" alt="Scan의 Access: Alice의 엔드포인트 아홉 개를 Bob과 로그아웃 상태로 확인한 결과. Bob이 Alice의 주문과 그 청구서에서 같은 데이터를 받으며, 두 응답이 나란히 열려 있습니다" />
+  <img src="../assets/sniper-v0.5.5-access.jpg" width="800" alt="Scan의 Access: Alice의 엔드포인트 아홉 개를 Bob과 로그아웃 상태로 확인한 결과. Bob이 Alice의 주문과 그 청구서에서 같은 데이터를 받으며, 두 응답이 나란히 열려 있습니다" />
 </p>
 
 ### Intercept
@@ -166,7 +166,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 나가는 요청을 멈춰 고친 뒤 보내거나 버립니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-intercept.jpg" width="800" alt="요청 세 개를 잡아 둔 Intercept: 헤더와 JSON 본문을 고칠 수 있게 열린 POST /v1/cart와 Drop·Forward 버튼" />
+  <img src="../assets/sniper-v0.5.5-intercept.jpg" width="800" alt="요청 세 개를 잡아 둔 Intercept: 헤더와 JSON 본문을 고칠 수 있게 열린 POST /v1/cart와 Drop·Forward 버튼" />
 </p>
 
 ### Fuzzer
@@ -175,7 +175,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 [Fuzzer 빠른 시작 (한국어)](../guides/fuzzer-assisted-workflow.ko.md)에서 붙여 넣기, 위치 표시, 전송 전 미리보기를 안내합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-fuzzer.jpg" width="800" alt="주문 번호를 표시한 Fuzzer와 Odd로 정렬한 결과: 다른 것보다 긴 응답이 맨 위에, 다음에 404가 있고, 주문마다 고객 이름이 열로 나옵니다" />
+  <img src="../assets/sniper-v0.5.5-fuzzer.jpg" width="800" alt="주문 번호를 표시한 Fuzzer와 Odd로 정렬한 결과: 다른 것보다 긴 응답이 맨 위에, 다음에 404가 있고, 주문마다 고객 이름이 열로 나옵니다" />
 </p>
 
 ### Findings
@@ -183,7 +183,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 패시브 점검과 템플릿 일치 결과를 근거를 강조해 보여 줍니다. 에이전트가 찾은 항목은 다시 보낼 수 있습니다. **Retest**가 아직 남아 있는지 알려 줍니다([방법](../integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-findings.jpg" width="800" alt="심각한 것부터 나오는 Findings: 세 곳에서 나온 같은 문제는 ×3이 붙은 한 행이고, 에이전트가 찾은 항목이 “Reproduced 3 of 3”과 함께 열려 응답에서 일치한 부분이 강조되어 있습니다" />
+  <img src="../assets/sniper-v0.5.5-findings.jpg" width="800" alt="심각한 것부터 나오는 Findings: 세 곳에서 나온 같은 문제는 ×3이 붙은 한 행이고, 에이전트가 찾은 항목이 “Reproduced 3 of 3”과 함께 열려 응답에서 일치한 부분이 강조되어 있습니다" />
 </p>
 
 ### Map ▸ Flow
@@ -191,7 +191,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 한 오리진의 요청을 페이지 로드별로 시간순으로 보여 줍니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-flow.jpg" width="800" alt="Map의 Flow: 클라이언트, www.example.com, api.example.com, auth.example.org, static.example.net 레인에 페이지 로드별 요청과 리다이렉트를 시간순으로 그린 화면" />
+  <img src="../assets/sniper-v0.5.5-flow.jpg" width="800" alt="Map의 Flow: 클라이언트, www.example.com, api.example.com, auth.example.org, static.example.net 레인에 페이지 로드별 요청과 리다이렉트를 시간순으로 그린 화면" />
 </p>
 
 ### Tools
@@ -199,7 +199,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 JWT를 붙여 넣으면 JWT 도구가 열립니다. 디코드한 헤더와 클레임, 입력한 키로 서명한 토큰, `alg: none` 변형이 나옵니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-tools.jpg" width="800" alt="JWT를 붙여 넣은 Tools: 디코드한 헤더와 클레임, 아래에 넣은 키로 서명한 토큰, alg none 변형" />
+  <img src="../assets/sniper-v0.5.5-tools.jpg" width="800" alt="JWT를 붙여 넣은 Tools: 디코드한 헤더와 클레임, 아래에 넣은 키로 서명한 토큰, alg none 변형" />
 </p>
 
 ## CLI와 AI 에이전트

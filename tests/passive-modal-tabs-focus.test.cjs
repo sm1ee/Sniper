@@ -375,6 +375,20 @@ test("a strip too narrow for its tabs scrolls to the one that opens", () => {
   assert.equal(f.strip.scrollLeft, 35);
 });
 
+// The way back to a result stands over the end of the strip, and lay on the tab
+// of Findings when a result had led there.
+test("the open tab is not under the way back to a result", () => {
+  const f = indicatorFixture(), back = { id: "leftCheck", offsetWidth: 0 };
+  f.strip.children = [back];
+  Object.assign(f.strip, { clientWidth: 400, scrollLeft: 0, active: { offsetLeft: 290, offsetTop: 1, offsetWidth: 90, offsetHeight: 28 } });
+  f.context.wireTabIndicator(f.strip);
+  assert.equal(f.strip.scrollLeft, 0);
+  back.offsetWidth = 120;
+  f.resizeObservers[0].callback();
+  const { offsetLeft, offsetWidth } = f.strip.active;
+  assert.ok(offsetLeft + offsetWidth - f.strip.scrollLeft <= f.strip.clientWidth - back.offsetWidth);
+});
+
 for (const reason of ["hidden strip", "no active tab"]) {
   test(`tab indicator hides for ${reason} and is placed again when usable`, () => {
     const f = indicatorFixture(); f.context.wireTabIndicator(f.strip);

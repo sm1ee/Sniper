@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    access::inputs::{self, Secret},
+    access::inputs::{self, Secret, Sought},
     agent::hidden::{from_its_key, Unseen, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
     model::{BodyEncoding, HeaderRecord, MessageRecord, TransactionRecord},
@@ -100,13 +100,59 @@ async fn markdown(
         blanked(&text, head, titles, &unseen)
     };
     // A password that its page or its place tells, and no name.
-    let secrets = match &record {
-        Some(it) => {
-            let fields = inputs::password_fields(session, it).await;
-            inputs::secrets_to_hide(it, &fields)
-        }
+    let secrets_of = async |row: &TransactionRecord| {
+        let fields = inputs::password_fields(session, row).await;
+        inputs::secrets_to_hide(row, &fields)
+    };
+    let mut secrets = match &record {
+        Some(it) => secrets_of(it).await,
         None => Vec::new(),
     };
+    // What one step signs in with or is given, the next one sends, and can send where no
+    // name tells what it is. So what is hidden in one of them is hidden in all.
+    let mut before = Vec::new();
+    if let (Some(steps), Some(last)) = (&finding.steps, &record) {
+        for step in &steps.before {
+            before.push((step, session.store.get(step.record_id).await));
+        }
+        let rows = before.iter().filter_map(|(_, row)| row.as_ref());
+        let mut rows: Vec<_> = rows.chain([last]).cloned().collect();
+        for row in &mut rows {
+            secrets.extend(secrets_of(row).await);
+            as_the_site_answered(row);
+            titles.extend(scanner::scan_for_report(row).into_iter().map(|it| it.title));
+            read_body(&mut row.request);
+            row.response.as_mut().map(read_body);
+        }
+        titles.sort();
+        titles.dedup();
+        // The report has the names of the values that a step takes, and one of these can
+        // tell what no name in a request does.
+        let run = session.sequence.newest_run_with(last.id).await;
+        let results = run.iter().flat_map(|(run, at)| &run.step_results[..*at]);
+        let taken: Vec<_> = results.flat_map(|it| &it.extracted).collect();
+        for (name, value) in &taken {
+            let named = serde_json::json!({ *name: value }).to_string();
+            if inputs::is_of_an_account(name) || hide(named, 0, &titles).await.contains('\0') {
+                secrets.push(inputs::to_hide(value.to_string()));
+            }
+        }
+        for row in &rows {
+            for is_request in [true, false] {
+                let Some((text, start)) = message(row, is_request) else {
+                    continue;
+                };
+                let shown = hide(text.clone(), start, &titles).await;
+                let named = scanner::named(&text[start..]);
+                let named = named.into_iter().map(|it| text[start..][it].to_string());
+                let hidden = zeroed(&text, &shown).into_iter().chain(named);
+                // A short one can be another number, but for what the next step sends.
+                let is_sent = |it: &String| taken.iter().any(|(_, value)| *value == it);
+                let hidden = hidden.filter(|it| it.len() >= A_VALUE || is_sent(it));
+                secrets.extend(hidden.map(inputs::to_hide));
+            }
+        }
+    }
     let title: Vec<_> = finding.title_now().split_whitespace().collect();
     let mut title = hide(title.join(" "), 0, &titles).await;
     let (says, note) = finding.detail_now();
@@ -126,9 +172,30 @@ async fn markdown(
     }
 
     let (mut steps, mut rest) = (String::new(), String::new());
+    // The number of the step that the answer is.
+    let mut next = before.len() + 2;
     // What is hidden in the request and in its answer.
     let mut hidden: Vec<String> = secrets.iter().map(|it| it.value.clone()).collect();
     let check = finding.check.as_ref();
+    // A request as it goes out, with what is hidden in it.
+    let request_of = async |row: &TransactionRecord, titles: &[String]| {
+        let (mut text, start) = message(row, true).unwrap_or_default();
+        keep_around(&mut text, start, start);
+        let request = hide(text.clone(), start, titles).await;
+        let hidden = zeroed(&text, &request);
+        let host = host_without_default_port(&row.host, &row.scheme);
+        let to = format!("Send this request to `{}://{host}`", row.scheme);
+        (to, fenced(&request), hidden)
+    };
+    // Whose a request is: by the name of its sign-in, or of nobody.
+    let whose = async |name: Option<&String>, headers: &[HeaderRecord], sent: &str| {
+        let is_open = || !may_sign_in(headers) && !sent.contains('\0') && !sent.contains(HIDDEN);
+        match name {
+            Some(name) => format!(" as {}", without_tags(&hide(name.clone(), 0, &[]).await)),
+            None if is_open() => " signed out".to_string(),
+            None => String::new(),
+        }
+    };
     let mut control = None;
     if let Some(check) = check.filter(|_| record.is_some()) {
         control = session.store.get(check.control_id).await.zip(Some(check));
@@ -147,30 +214,37 @@ async fn markdown(
             !read_body(&mut record.request) & !response.is_some_and(read_body) & !is_changed;
 
         inputs::hide(&mut record, &secrets);
-        let (mut text, start) = message(&record, true).unwrap_or_default();
-        keep_around(&mut text, start, start);
-        let request = hide(text.clone(), start, &titles).await;
-        hidden.extend(zeroed(&text, &request));
-        let host = host_without_default_port(&record.host, &record.scheme);
-        // Whose a request is: by the name of its sign-in, or of nobody.
-        let whose = async |name: Option<&String>, headers: &[HeaderRecord], sent: &str| {
-            let is_open =
-                || !may_sign_in(headers) && !sent.contains('\0') && !sent.contains(HIDDEN);
-            match name {
-                Some(name) => format!(" as {}", without_tags(&hide(name.clone(), 0, &[]).await)),
-                None if is_open() => " signed out".to_string(),
-                None => String::new(),
-            }
-        };
-        let who = match &control {
-            Some((_, it)) => whose(it.sign_in.as_ref(), &record.request.headers, &path).await,
+        let (to, request, its) = request_of(&record, &titles).await;
+        hidden.extend(its);
+        let sign_in = control.as_ref().map(|(_, it)| &it.sign_in);
+        let sign_in = sign_in.or(finding.steps.as_ref().map(|it| &it.sign_in));
+        let who = match sign_in {
+            Some(name) => whose(name.as_ref(), &record.request.headers, &path).await,
             None => String::new(),
         };
-        steps = format!(
-            "\n## Steps to reproduce\n\n1. Send this request to `{}://{host}`{who}:\n\n{}",
-            record.scheme,
-            fenced(&request),
-        );
+        steps = "\n## Steps to reproduce\n".to_string();
+        for (at, (step, row)) in before.into_iter().enumerate() {
+            let number = at + 1;
+            let Some(mut row) = row else {
+                steps += &format!("\n{number}. The request of this step is no longer in HTTP.\n");
+                continue;
+            };
+            as_the_site_answered(&mut row);
+            read_body(&mut row.request);
+            inputs::hide(&mut row, &secrets);
+            let (to, request, its) = request_of(&row, &titles).await;
+            hidden.extend(its);
+            let sent = hide(row.path.clone(), 0, &titles).await;
+            let who = whose(step.sign_in.as_ref(), &row.request.headers, &sent).await;
+            let status = row.status.map_or("no answer".into(), |it| it.to_string());
+            let mut got = format!("It gets {status}.");
+            if !step.takes.is_empty() {
+                let names: Vec<_> = step.takes.iter().map(|it| code(it)).collect();
+                got += &format!(" Take {} from the answer.", names.join(", "));
+            }
+            steps += &format!("\n{number}. {to}{who}:\n\n{request}\n{got}\n");
+        }
+        steps += &format!("\n{}. {to}{who}:\n\n{request}", next - 1);
         if let Some((mut text, start)) = message(&record, false) {
             // Where the rule itself saw it.
             let mut same = also.iter().filter(|it| {
@@ -231,7 +305,8 @@ async fn markdown(
             } else {
                 beside(&shown, start, at)
             };
-            rest += &format!("\n2. The response{shows}:\n\n{}", fenced(&shown));
+            rest += &format!("\n{next}. The response{shows}:\n\n{}", fenced(&shown));
+            next += 1;
         }
         if let Some((mut control, check)) = control {
             as_the_site_answered(&mut control);
@@ -241,33 +316,28 @@ async fn markdown(
             titles.extend(also.into_iter().map(|it| it.title));
             let sent = format!("{} {}", control.method, control.path);
             let sent = inputs::without(&sent, &secrets);
-            let shown = hide(sent.clone(), 0, &titles).await;
+            let mut shown = hide(sent.clone(), 0, &titles).await;
             hidden.extend(secrets.into_iter().map(|it| it.value));
             hidden.extend(zeroed(&sent, &shown));
-            let shown = long_first(hidden.clone())
-                .iter()
-                .fold(shown, |shown, value| shown.replace(value, "\0"));
+            blot([&mut shown], hidden.clone());
             let headers = &control.request.headers;
             let who = whose(check.control_sign_in.as_ref(), headers, &shown).await;
             let answered = control.response.and(control.status);
             let answered = answered.map_or("no answer".into(), |it| it.to_string());
             rest += &format!(
-                "\n{}. What is normal: {}{who} gets {answered}.\n",
-                if rest.is_empty() { 2 } else { 3 },
+                "\n{next}. What is normal: {}{who} gets {answered}.\n",
                 code(&cut_line(&shown, 0)),
             );
         }
     }
-    if let Some(last) = check.and_then(|check| check.last.as_ref()) {
+    let checked = check.map(|it| &it.last);
+    let checked = checked.or(finding.steps.as_ref().map(|it| &it.last));
+    if let Some(last) = checked.and_then(Option::as_ref) {
         let at = last.at.format("%Y-%m-%d %H:%M");
         rest += &section("Retest", &format!("{}, {at} UTC.", last.says));
     }
     // Who writes a finding names the token that they have read.
-    for value in long_first(hidden) {
-        title = title.replace(&value, "\0");
-        detail = detail.replace(&value, "\0");
-        note = note.replace(&value, "\0");
-    }
+    blot([&mut title, &mut detail, &mut note], hidden);
     let [mut summary, mut impact, mut fix] = parts(&detail);
     // Somebody wrote it as an agent writes a detail, or not.
     for (part, more) in [&mut summary, &mut impact, &mut fix]
@@ -409,9 +479,7 @@ pub(crate) fn clean(
     }
     if let Some(note) = &mut record.user_note {
         *note = blanked(note, 0, &titles, &unseen.within(note));
-        for value in long_first(hidden) {
-            *note = note.replace(&value, "\0");
-        }
+        blot([note], hidden);
         *note = marked(note);
     }
     why
@@ -430,12 +498,20 @@ fn is_media_without(message: &MessageRecord, unseen: &Unseen) -> bool {
     }
 }
 
-/// What a report takes out of the words of a finding too. A longer value comes
-/// first, or the end of it stays.
-fn long_first(mut hidden: Vec<String>) -> Vec<String> {
+/// Takes out of the words of a finding too what its messages hide. A longer value
+/// comes first, or the end of it stays.
+fn blot<const N: usize>(texts: [&mut String; N], mut hidden: Vec<String>) {
     hidden.retain(|it| it.len() >= A_VALUE);
-    hidden.sort_unstable_by_key(|it| std::cmp::Reverse(it.len()));
-    hidden
+    hidden.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    hidden.dedup();
+    let hidden: Vec<_> = hidden.iter().map(|it| Sought::new(it)).collect();
+    for text in texts {
+        for value in &hidden {
+            for at in value.places(text).into_iter().rev() {
+                text.replace_range(at, "\0");
+            }
+        }
+    }
 }
 
 /// Says where something is hidden.
@@ -756,6 +832,7 @@ mod tests {
             path: record.path.clone(),
             location: None,
             check: None,
+            steps: None,
             also_at: Vec::new(),
             digest: String::new(),
             edit: None,
@@ -836,6 +913,7 @@ Check the owner."
                     sign_in: None,
                     attack_id: Uuid::new_v4(),
                     control_id: None,
+                    before: Vec::new(),
                 }),
             });
         })
@@ -1296,6 +1374,79 @@ Check the owner.
                 assert!(report.contains(shown), "{path}, {shown}: {report}");
             }
             assert_eq!(report.contains(LEFT_OUT), is_left_out, "{path}: {report}");
+        }
+    }
+
+    /// An agent copies it from an address or from a page.
+    #[tokio::test]
+    async fn the_words_of_a_finding_hide_a_value_however_it_is_written() {
+        let (state, session) = fixture().await;
+        let request = message(
+            &[
+                ("host", "shop.example.com"),
+                ("cookie", "session=Xq7+Lm2/Vt9=Rk4Wz8N"),
+            ],
+            b"",
+        );
+        let id = found(&session, (request, None), |it| {
+            it.detail = "It is Xq7%2bLm2%2fVt9%3dRk4Wz8N in the address, Xq7&#43;Lm2/Vt9=Rk4Wz8N \
+                in the page and Xq7+Lm2\\/Vt9=Rk4Wz8N in JSON."
+                .into()
+        })
+        .await;
+        let (_, report) = report_of(&state, &[id]).await;
+        let says = "It is [hidden] in the address, [hidden] in the page and [hidden] in JSON.";
+        assert!(report.contains(says), "{report}");
+    }
+
+    /// `p` tells nothing, and a server can say again what it got.
+    #[tokio::test]
+    async fn a_report_hides_the_password_in_a_variable_of_graphql() {
+        let password = "Gr33n+Kettle";
+        let query = "mutation($u: String!, $p: String!) { login(user: $u, password: $p) { id } }";
+        let json =
+            serde_json::json!({ "query": query, "variables": { "u": "alice", "p": password } });
+        let pairs = [
+            ("query", query),
+            ("variables", &json["variables"].to_string()),
+        ];
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        let by_form = "application/x-www-form-urlencoded";
+        let as_a_text =
+            serde_json::json!({ "query": query, "variables": json["variables"].to_string() });
+        for (path, kind, body) in [
+            ("/graphql".to_string(), "application/json", json.to_string()),
+            (
+                "/graphql".to_string(),
+                "application/json",
+                as_a_text.to_string(),
+            ),
+            ("/graphql".to_string(), by_form, form.clone()),
+            (
+                format!("/graphql?{form}"),
+                "application/json",
+                String::new(),
+            ),
+        ] {
+            let (state, session) = fixture().await;
+            let sent = message(
+                &[("host", "shop.example.com"), ("content-type", kind)],
+                body.as_bytes(),
+            );
+            let says = format!("No user alice with {password}");
+            let answer = message(&[("content-type", "text/plain")], says.as_bytes());
+            let id = found(&session, (sent, Some(answer)), |it| {
+                it.path = path.clone();
+                it.detail = format!("It says {password} again.");
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            assert!(!report.contains("Kettle"), "{path} {kind}: {report}");
+            for shown in ["No user alice with [hidden]", "It says [hidden] again."] {
+                assert!(report.contains(shown), "{path} {kind}: {report}");
+            }
         }
     }
 

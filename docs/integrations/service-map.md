@@ -355,8 +355,8 @@ A map is kept up to 64 MB, and one press ends at 256 MB. A map is a row of HTTP 
 **Sources** shows its files: the Service Map and **Not called** read none.
 
 An answer in HTTP that has the GraphQL schema gives a row for each query and mutation
-that no request asked for yet, under whatever name. **Ask for the schema**, in the menu
-of a GraphQL request in HTTP, opens the question for it in Replay. A query opens with an
+that no request asked for yet, under whatever name. **Check ▸ Ask for the schema**, in the
+menu of a GraphQL request in HTTP, opens the question for it in Replay. A query opens with an
 example for each argument that it needs, a mutation with null, or with
 `@include(if: $run)` where it needs none: neither changes anything until you fill it in.
 Both ask for the plain fields, two levels deep. Subscriptions are left out.

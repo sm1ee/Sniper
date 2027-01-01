@@ -371,6 +371,17 @@ impl SequenceStore {
         self.runs.read().await.iter().find(|r| r.id == id).cloned()
     }
 
+    /// The newest run that sent this request behind another one, and the place of its
+    /// step there.
+    pub(crate) async fn newest_run_with(&self, record: Uuid) -> Option<(SequenceRunRecord, usize)> {
+        let runs = self.runs.read().await;
+        runs.iter().find_map(|run| {
+            let mut steps = run.step_results.iter();
+            let at = steps.position(|it| it.transaction_id == Some(record))?;
+            (at > 0).then(|| (run.clone(), at))
+        })
+    }
+
     pub async fn snapshot_definitions(&self) -> Vec<SequenceDefinition> {
         self.definitions.read().await.clone()
     }
@@ -984,15 +995,27 @@ pub fn unset_variable_warnings(definition: &SequenceDefinition) -> Vec<String> {
 fn unset_variable(
     request: &EditableRequest,
     definition: &SequenceDefinition,
-    variables: &HashMap<String, String>,
+    is_set: impl Fn(&str) -> bool,
 ) -> Option<String> {
     variables_used(request).into_iter().find(|name| {
-        !variables.contains_key(name)
+        !is_set(name)
             && definition
                 .steps
                 .iter()
                 .flat_map(|step| &step.extractions)
                 .any(|rule| rule.variable_name.trim() == name)
+    })
+}
+
+/// The variable that a step would lack in a run, whatever is answered.
+pub(crate) fn unset_in(definition: &SequenceDefinition, at: usize) -> Option<String> {
+    let before = definition.steps[..at].iter();
+    let set: HashSet<_> = before
+        .flat_map(|step| &step.extractions)
+        .map(|rule| rule.variable_name.trim())
+        .collect();
+    unset_variable(&definition.steps[at].request, definition, |name| {
+        set.contains(name)
     })
 }
 
@@ -1053,8 +1076,10 @@ pub async fn run_sequence(
         {
             Some("The run ended here: the program or window that started it went away.".to_string())
         } else {
-            unset_variable(&step.request, &definition, &variables)
-                .map(|name| format!("Not sent: no earlier step sets {{{{{name}}}}}."))
+            unset_variable(&step.request, &definition, |name| {
+                variables.contains_key(name)
+            })
+            .map(|name| format!("Not sent: no earlier step sets {{{{{name}}}}}."))
         };
         if let Some(reason) = stopped {
             step_results.push(StepResult {

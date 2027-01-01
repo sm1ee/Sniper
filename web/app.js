@@ -1109,7 +1109,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
-  interceptTab tcpTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  interceptTab tcpTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear leftCheck leftCheckBack leftCheckDrop historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -1189,7 +1189,7 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton tryOtherSiteButton checkTokenButton guessParametersButton askSchemaButton addToScopeButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsConnectMenuButton wsStatusBar wsStatusIndicator wsStatusText wsMessageCM
   wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
@@ -2112,6 +2112,11 @@ function bindEvents() {
     if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
     setHistorySince("");
   });
+  els.leftCheckBack?.addEventListener("click", backToCheck);
+  els.leftCheckDrop?.addEventListener("click", () => {
+    dropLeftCheck();
+    goOnHere(els.leftCheck);
+  });
   els.closeFilterModalButton.addEventListener("click", closeFilterModal);
   els.filterModal.addEventListener("click", (event) => {
     if (event.target === els.filterModal) {
@@ -2545,6 +2550,8 @@ function bindEvents() {
       if (target.file) target.place = null;
       paneCtx.querySelector?.("#paneCopyFile")?.classList.toggle("hidden", !target.file);
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
+      const adds = target.isStep || (target.place && els.responseViewCM?.contains?.(event.target));
+      paneCtx.querySelector?.("#paneAddFinding")?.classList.toggle("hidden", !adds);
       // A value of one result, for a column of all of them.
       paneCtx.querySelector?.("#paneShowValue")?.classList.toggle("hidden", !(target.place?.selected.trim()
         && menuEdit.key === "fuzzerDetailRes" && _fuzzerDetailViewModes.response !== "hex"));
@@ -2640,7 +2647,7 @@ function bindEvents() {
         if (rows !== sequenceSteps) row.click();
         paneMenuOpen(e, {
           ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody,
-          findings: rows === els.findingsBody && findingsOfRow(row.dataset.findingId),
+          findings: rows === els.findingsBody && findingsOfRow(row.dataset.findingId), isStep: rows === sequenceSteps,
         });
       });
     }
@@ -2668,6 +2675,7 @@ function bindEvents() {
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
       else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
       else if (action === "edit-finding") editFinding(target.findings[0]);
+      else if (action === "add-finding") addFindingTo(target.id, target.place);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "report-finding") copyFindingsReport(target);
       else if (action === "copy-file") copyTextToClipboard(target.file.text).then(() => showToast("File copied.", "success"), handleClipboardActionError);
@@ -3940,7 +3948,10 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   syncHttpCapturePill();
   const previousActiveSessionId = currentSessionId();
   state.activeSession = state.settings.active_session;
-  if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
+  if (previousActiveSessionId !== currentSessionId()) {
+    resetFindingsUiState();
+    dropLeftCheck();
+  }
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
   if (typeof accessController !== "undefined") accessController?.syncSession();
@@ -4283,7 +4294,10 @@ async function loadSessions({ preserveWorkspaceOwner = false, isCurrent = () => 
   state.sessions = sessions;
   state.activeSession = nextActiveSession;
   state.viewedSessionId = nextActiveSession?.id || null;
-  if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
+  if (previousActiveSessionId !== currentSessionId()) {
+    resetFindingsUiState();
+    dropLeftCheck();
+  }
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
   if (typeof accessController !== "undefined") accessController?.syncSession();
@@ -6575,8 +6589,8 @@ function keepUnsavedEdits() {
   }
 }
 
-// The request and the finding that were read in each session, and which rows of
-// HTTP were in view, for when the session is back on screen.
+// The request, the finding and the connection that were read in each session, and
+// which rows of HTTP were in view, for when the session is back on screen.
 const sessionPlaces = new Map();
 
 function keepPlace() {
@@ -6588,12 +6602,14 @@ function keepPlace() {
     state._historyScrollAnchor = null;
   }
   if (selectedFindingId) place.finding = selectedFindingId;
+  if (state.selectedWebsocketId) place.websocket = { id: state.selectedWebsocketId, limit: state.websocketPaging.limit };
   sessionPlaces.set(currentSessionId(), place);
 }
 
 function loadTransactionsWhereLeft() {
-  const { request, anchor, held, finding } = sessionPlaces.get(currentSessionId()) || {};
+  const { request, anchor, held, finding, websocket } = sessionPlaces.get(currentSessionId()) || {};
   state._findingLeft = finding;
+  state._websocketLeft = websocket;
   if (!request) return loadTransactions(false);
   state.selectedId = request;
   state._historyScrollAnchor = anchor;
@@ -8542,6 +8558,11 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
   const queryState = createWebsocketQueryState();
   const querySignature = websocketQuerySignature(queryState);
   const append = Boolean(options.append);
+  const left = append ? null : state._websocketLeft;
+  if (left && !state.selectedWebsocketId) {
+    state.selectedWebsocketId = left.id;
+    preserveSelection = true;
+  }
   const previousQuerySignature = state.websocketPaging?.querySignature || "";
   const queryChanged = !append
     && Boolean(previousQuerySignature)
@@ -8551,7 +8572,7 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
     : 0;
   const requestedLimit = append
     ? WEBSOCKET_PAGE_SIZE
-    : normalizeWebsocketLoadLimit(options.limit ?? (queryChanged ? WEBSOCKET_PAGE_SIZE : state.websocketPaging?.limit));
+    : normalizeWebsocketLoadLimit(options.limit ?? left?.limit ?? (queryChanged ? WEBSOCKET_PAGE_SIZE : state.websocketPaging?.limit));
   const requestedAfterId = append && websocketCursorPagingEnabled(queryState)
     ? (options.afterId || websocketAppendAfterId())
     : null;
@@ -8661,6 +8682,11 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
     state.websocketListError = "";
     state.websocketHistoryDirty = false;
     await syncVisibleWebsocketSelection(preserveSelection);
+    // Out of view the list has no height to scroll in.
+    if (left && left === state._websocketLeft && isWebsocketHistoryVisible()) {
+      state._websocketLeft = null;
+      scrollSelectedWebsocketRowIntoView();
+    }
   } catch (error) {
     if (
       generation === _websocketLoadGeneration
@@ -13532,19 +13558,70 @@ function openOneUseDialog(backdrop, apply, onClose) {
   const returnFocus = document.activeElement;
   document.body.appendChild(backdrop);
   let closed = false;
+  // It goes out of view like the other windows.
+  const hide = () => {
+    backdrop.classList.add("hidden");
+    if (activeConfirmDialog !== dialog) return;
+    activeConfirmDialog = null;
+    restoreModalFocus(dialog.returnFocus);
+  };
   const close = () => {
     if (closed) return;
     closed = true;
     onClose?.();
-    // It goes out of view like the other windows, and then for good.
-    backdrop.classList.add("hidden");
+    hide();
     setTimeout(() => backdrop.remove(), MOTION.duration);
-    if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
-    restoreModalFocus(returnFocus);
   };
-  activeConfirmDialog = { modal: backdrop, close, apply };
-  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  const dialog = activeConfirmDialog = { modal: backdrop, close, hide, apply, returnFocus };
+  // The second half of a double click on what opened it is no press beside it, and
+  // takes no focus from it.
+  backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop && e.detail > 1) e.preventDefault(); });
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop && !(e.detail > 1)) close(); });
   return close;
+}
+
+// The window with the result of a check that a press in it led away from. It stays in
+// the page, out of view and as it was. Only the last one does.
+let leftCheck = null;
+
+function dropLeftCheck() {
+  if (!leftCheck) return;
+  leftCheck.dialog.close();
+  leftCheck = null;
+  els.leftCheck.classList.add("hidden");
+}
+
+// `go` leads to a request or a finding, and the way back stands beside the tabs there.
+function leaveCheck(go) {
+  const dialog = activeConfirmDialog, body = dialog.modal.querySelector(".modal-body");
+  const left = { dialog, body, top: body.scrollTop, focus: document.activeElement };
+  dropLeftCheck();
+  dialog.hide();
+  go();
+  leftCheck = left;
+  els.leftCheckBack.textContent = `Back to ${dialog.modal.querySelector("h2").textContent}`;
+  els.leftCheck.classList.remove("hidden");
+  // The second half of a double click falls on what came in view there, and is for none of it.
+  const over = new AbortController(), until = { capture: true, signal: over.signal };
+  for (const kind of ["mousedown", "click", "dblclick"]) window.addEventListener(kind, (event) => {
+    if (!(event.detail > 1)) return over.abort();
+    event.preventDefault();
+    event.stopPropagation();
+  }, until);
+}
+
+function backToCheck() {
+  const { dialog, body, top, focus } = leftCheck;
+  leftCheck = null;
+  els.leftCheck.classList.add("hidden");
+  // Closed, it gives the focus to this screen: where it was opened can be out of view.
+  goOnHere(els.leftCheck);
+  dialog.returnFocus = document.activeElement;
+  compareLoadGeneration += 1;
+  activeConfirmDialog = dialog;
+  dialog.modal.classList.remove("hidden");
+  body.scrollTop = top;
+  (dialog.modal.contains(focus) ? focus : dialog.modal).focus({ preventScroll: true });
 }
 
 // A picture to measure, and to draw smaller or as another kind. One of more
@@ -14597,7 +14674,8 @@ async function editFinding(id) {
     const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(id)}`, sessionId));
     await requireOkResponse(response, "Could not read the finding.");
     const finding = await response.json();
-    if (sessionId === currentSessionId()) askForFinding(finding.record_id, finding, finding);
+    // The steps before it, and what shows it, are not edited.
+    if (sessionId === currentSessionId()) askForFinding(finding.record_id, { ...finding, steps: null }, finding);
   } catch (error) {
     handleFindingActionError(error);
   }
@@ -14608,8 +14686,46 @@ function isAddedFinding(finding) {
   return String(finding.rule_id || "").startsWith("agent:") && ["agent", "you"].includes(finding.category);
 }
 
+// Add finding… for a row of HTTP. One that a Sequence sent behind another request
+// has all of them, and asks what shows it. `place` is where a menu was opened.
+async function addFindingTo(recordId, place = null) {
+  const sessionId = currentSessionId(), marked = markedInAnswer(recordId, place);
+  let steps = null;
+  try {
+    const response = await fetch(sessionQueryPath(`/api/findings/steps?record_id=${encodeURIComponent(recordId)}`, sessionId));
+    await requireOkResponse(response, "Could not read the steps before it.");
+    steps = await response.json();
+  } catch (error) {
+    return handleFindingActionError(error);
+  }
+  if (sessionId === currentSessionId()) askForFinding(recordId, { steps, marked });
+  return undefined;
+}
+
+// What is marked in the answer that HTTP shows, as Shows in src/recheck.rs takes
+// it, or null. The pane lays JSON out anew, and the server reads the body as it came.
+function markedInAnswer(recordId, place) {
+  const record = state.selectedRecord, { view } = getCMView("response") || {};
+  if (!view || record?.id !== recordId) return null;
+  const { main } = view.state.selection, text = view.state.doc.toString();
+  const marked = (place ? place.selected : text.slice(main.from, main.to)).trim();
+  if (!marked) return null;
+  if ((place ? place.from : main.from) < text.search(/\n\n/)) {
+    const header = record.response?.headers.find(({ name, value }) => `${name}: ${value}` === marked);
+    return header ? { text: marked, shows: { header: { name: header.name, value: header.value } } } : null;
+  }
+  const body = readableMessage(record.response)?.body_preview || "";
+  const compact = marked.replace(/("(?:\\.|[^"\\])*")|\s+/g, "$1");
+  const found = [marked, compact].find((it) => body.includes(it));
+  return found ? { text: found, shows: { text: found } } : null;
+}
+
+function requestsOf(count, sequence) {
+  return `${count} requests of ${sequence}`;
+}
+
 // Asks for a finding of the person's own, about one request, or for the changes
-// of `edited`. `filled` has what its fields begin with.
+// of `edited`. `filled` has what its fields begin with, and the steps before it.
 function askForFinding(recordId, filled = {}, edited = null) {
   const sessionId = currentSessionId();
   // The words of a rule stay, with a note beside them.
@@ -14623,10 +14739,12 @@ function askForFinding(recordId, filled = {}, edited = null) {
       <header class="modal-header"><h2>${name}</h2></header>
       <div class="modal-body">
         <p class="recon-help at-once-what"></p>
+        ${filled.steps ? `<p class="recon-help">${escapeHtml(requestsOf(filled.steps.requests, filled.steps.sequence))}</p>` : ""}
         <label class="settings-field${ofRule ? " hidden" : ""}"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
         <label class="settings-field"><span>Severity</span><select name="severity">
           ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
         </select></label>
+        ${filled.steps ? `<label class="settings-field"><span>Shown by</span><textarea name="shown" rows="2" spellcheck="false" placeholder="Text of the response, for Retest"></textarea></label>` : ""}
         <label class="settings-field"><span>Note</span><textarea name="note" rows="4"></textarea></label>
       </div>
       <footer class="modal-footer">
@@ -14636,7 +14754,7 @@ function askForFinding(recordId, filled = {}, edited = null) {
     </form>
   `;
   const form = backdrop.querySelector("form");
-  const { title, severity, note } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
+  const { title, severity, note, shown } = form.elements, add = form.querySelector('[type="submit"]'), item = getHistoryItem(recordId);
   // A row that HTTP has not read has no name here.
   backdrop.querySelector(".at-once-what").textContent = ofRule ? edited.title + (alike > 1 ? `. 1 of ${alike}: ${edited.path}` : "") : item ? `${item.method} ${item.path.split("?")[0]}` : "";
   const ready = () => { add.disabled = !title.value.trim(); };
@@ -14644,6 +14762,7 @@ function askForFinding(recordId, filled = {}, edited = null) {
   if (filled.title) title.value = filled.title;
   if (filled.severity) severity.value = filled.severity;
   if (written) note.value = written;
+  if (shown && filled.marked) shown.value = filled.marked.text;
   const before = { title: title.value.trim(), severity: severity.value, note: note.value.trim() };
   const save = async () => {
     if (!title.value.trim()) return title.focus();
@@ -14656,11 +14775,14 @@ function askForFinding(recordId, filled = {}, edited = null) {
           if (Object.keys(changes).length) await saveFindingEdit(edited.id, changes, sessionId);
           return close();
         }
+        const shows = shown?.value === filled.marked?.text ? filled.marked?.shows : { text: shown?.value };
         const response = await fetch("/api/findings", {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             session_id: sessionId, record_id: recordId, title: title.value.trim(), severity: severity.value, detail: note.value.trim(),
+            // It is what the detail marks and the report shows, too.
+            ...(shown?.value.trim() && { shows: [shows], evidence: shown.value }),
           }),
         });
         await requireOkResponse(response, "Could not add the finding.");
@@ -15017,26 +15139,30 @@ function showFindingText(finding, record, compared = null) {
 }
 
 // What came of sending a finding again, in the server's words. Only a finding
-// that was written with a control has it, and only that one has Retest.
+// that was written with a control, or for a step of a Sequence, has it, and only one
+// that says what shows it has Retest.
 // `compared` has the records of the control and of the attack while their
 // responses are on screen.
 function showFindingCheck(finding, record, compared = null) {
-  const check = finding?.check;
+  const steps = finding?.steps, check = steps || finding?.check;
   state._findingCheck = check ? { finding, record, compared } : null;
   state._findingShown = finding ? { finding, record } : null;
   if (!els.findingsDetailCheck) return;
   els.findingsDetailCheck.hidden = !check;
   // Not by `:has(…:empty)`: once a detail was closed, WebKit does not compute that again.
   els.findingsDetailCheck.parentElement.hidden = !check && !finding?.detail && !finding?.also_at?.length && !findingNote(finding);
-  els.findingsDetailRetest.hidden = !check;
+  const canCheck = Boolean(steps ? steps.shows?.length : check);
+  els.findingsDetailRetest.hidden = !canCheck;
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;
-  line.textContent = last
-    ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)].filter(Boolean).join(" · ")
-    : "Not checked";
+  line.textContent = [
+    ...(last ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)] : [canCheck && "Not checked"]),
+    steps && requestsOf(steps.before.length + 1, steps.sequence),
+  ].filter(Boolean).join(" · ");
   // Retest sends the control too, and only the request of the finding is on screen.
-  line.title = compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
-  line.setAttribute("aria-pressed", String(Boolean(compared)));
+  line.title = steps ? "Open the sequence" : compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
+  if (steps) line.removeAttribute("aria-pressed");
+  else line.setAttribute("aria-pressed", String(Boolean(compared)));
   showFindingSending();
   const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
   [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
@@ -15052,6 +15178,7 @@ async function compareFindingCheck() {
   const shown = state._findingCheck;
   if (!shown) return;
   const { finding, record } = shown;
+  if (finding.steps) return openAgentScreen("sequence", finding.steps.sequence_id);
   if (shown.compared) {
     showFindingDetail(finding, record);
     return;
@@ -15098,6 +15225,8 @@ function retestFinding() {
   const { finding, record } = state._findingCheck || {};
   if (!record) return undefined;
   const sessionId = currentSessionId();
+  // The server knows the steps as they are now, and says what to ask.
+  if (finding.steps) return sendFindingAgain(finding, sessionId);
   // What the server sends three times, by the same list.
   if (["GET", "HEAD", "OPTIONS", "TRACE"].includes(record.method)) return sendFindingAgain(finding, sessionId);
   showConfirmDialog(
@@ -15110,19 +15239,36 @@ function retestFinding() {
 
 // The requests go out whatever the person looks at meanwhile. So a second press
 // waits for the answer, and a refusal, which is kept nowhere, is always said.
-async function sendFindingAgain({ id, title }, sessionId, once = "") {
+async function sendFindingAgain(finding, sessionId, once = "") {
+  const { id, title } = finding;
   const sending = state._findingsSending ||= new Set();
   if (sending.has(id)) return;
   sending.add(id);
   const isOpen = () => state._findingCheck?.finding.id === id;
+  let listed = "";
   try {
     const path = `/api/findings/${encodeURIComponent(id)}/retest${once}`;
     const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" })
       .finally(() => sending.delete(id));
+    listed = response.headers.get("x-sniper-steps");
     await requireOkResponse(response, "Could not send the request again.");
     const last = await response.json();
-    if (isOpen()) takeFindingCheck({ ...state._findingCheck.finding.check, last });
+    if (isOpen()) takeFindingCheck(last);
   } catch (error) {
+    // How `Plan::refuses` in src/recheck.rs ends.
+    const [says, ...asks] = error.message.split("Confirm that it goes out once more.");
+    if (finding.steps && asks.length && isOpen()) {
+      showFindingSending();
+      // WebKit took the focus when it went off, and the window gives it back to what had it.
+      goOnHere(els.findingsDetailRetest);
+      showConfirmDialog(
+        `${says}\nEach goes out once.`,
+        // Saved anew meanwhile, they are listed and asked for again.
+        () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(finding, sessionId, `?once=true&steps=${listed}`)),
+        { title: "Retest", confirmLabel: "Send", confirmClass: "primary-action" },
+      );
+      return;
+    }
     const isOnScreen = isOpen() && state.activeTool === "proxy" && state.activeProxyTab === "findings";
     if (sessionId === currentSessionId()) {
       handleFindingActionError(isOnScreen ? error : new Error(`${title}: ${error.message}`));
@@ -15139,10 +15285,10 @@ function showFindingSending() {
   for (const name of ["is-working", "is-working-shown"]) button.classList.toggle(name, isSending);
 }
 
-function takeFindingCheck(check) {
-  const { finding, record, compared } = state._findingCheck;
+function takeFindingCheck(last) {
+  const { finding, record, compared } = state._findingCheck, kind = finding.steps ? "steps" : "check";
   // The two responses on screen are of the send before.
-  (compared ? showFindingDetail : showFindingCheck)({ ...finding, check }, record);
+  (compared ? showFindingDetail : showFindingCheck)({ ...finding, [kind]: { ...finding[kind], last } }, record);
 }
 
 // The agent, sniper-cli and another window check and edit a finding too, also the
@@ -15157,7 +15303,8 @@ async function refreshOpenFinding() {
   if (state._findingShown !== shown) return;
   // Found anew, it is about another request.
   if (newer.record_id !== finding.record_id) return loadFindingDetail(finding.id);
-  const isChecked = newer.check?.last?.at !== finding.check?.last?.at, compared = state._findingCheck?.compared;
+  const checkedAt = (it) => (it.steps || it.check)?.last?.at;
+  const isChecked = checkedAt(newer) !== checkedAt(finding), compared = state._findingCheck?.compared;
   const said = (it) => JSON.stringify([it.title, it.severity, it.detail, it.note, it.original]);
   // The two responses on screen are of the send before.
   if (isChecked && compared) showFindingDetail(newer, record);
@@ -16783,7 +16930,7 @@ function bindFindingsEvents() {
   bindFindingsColumnResizers();
   onClickWithProgress(els.findingsDetailRetest, retestFinding);
   els.findingsDetailOtherSite?.addEventListener("click", () => {
-    SniperOtherSite.open({ ...replayDialogHost(), openFinding }, els.findingsDetailJump.dataset.recordId);
+    SniperOtherSite.open(replayDialogHost(), els.findingsDetailJump.dataset.recordId);
   });
   els.findingsDetailEdit?.addEventListener("click", () => editFinding(selectedFindingId));
   els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
@@ -17785,6 +17932,8 @@ function moveFrameSelection(offset) {
 // a word is looked for in one response after the other without the mouse.
 function keepsArrows(event) {
   const { target } = event;
+  // What the agent said scrolls by them.
+  if (target?.closest?.("#agentLog")) return true;
   if (target?.type !== "search" && target?.id !== "findingsFilterSearch") return isEditableTarget(target);
   // In a composition they choose among its words.
   return Boolean(event.isComposing) || event.keyCode === 229;
@@ -21376,7 +21525,7 @@ function accessHost() {
       setActiveTool("access");
       renderToolPanels();
     },
-    menu: (event, id, answered) => openContextMenu(event.clientX, event.clientY, id, answered),
+    menu: (event, id, answered, host) => openContextMenu(event.clientX, event.clientY, id, answered, host),
     jump: (id) => jumpToTransaction(id),
     row: getHistoryItem,
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
@@ -24487,7 +24636,8 @@ async function saveTargetScopeBlock() {
 }
 
 // The scope saved elsewhere, with the lines that were added and removed here.
-async function reloadScopeUnderDraft() {
+// `typed` stays here as one that was added, whatever was saved since.
+async function reloadScopeUnderDraft(typed) {
   if (await loadTargetSiteMap() === false) return;
   const [began] = state.targetScopeBegan;
   const saved = scopeLists(state.runtime);
@@ -24495,7 +24645,7 @@ async function reloadScopeUnderDraft() {
     const mine = scopePatternLines(editor.value);
     return formatScopePatternsText([
       ...saved[list].filter((line) => mine.includes(line) || !began[list].includes(line)),
-      ...mine.filter((line) => !began[list].includes(line) && !saved[list].includes(line)),
+      ...mine.filter((line) => (line === typed || !began[list].includes(line)) && !saved[list].includes(line)),
     ]);
   };
   state.targetScopeDraft = els.targetScopeEditor.value = merged("scope_patterns", els.targetScopeEditor);
@@ -24505,6 +24655,50 @@ async function reloadScopeUnderDraft() {
     || state.targetScopeExcludeDraft !== formatScopePatternsText(saved.excluded_scope_patterns);
   state.targetScopeBegan = [saved];
   renderTarget();
+}
+
+// Saves what `change` makes of the saved lists, if anything. What is typed on the
+// Scope page stays there, over them, and so does the line `typed`.
+async function changeSavedScope(change, typed) {
+  const sessionId = currentSessionId();
+  const read = await fetch(sessionQueryPath("/api/runtime", sessionId));
+  await requireOkResponse(read, "Could not read the scope.");
+  const before = await read.json(), saved = scopeLists(before), next = change(saved);
+  if (next) {
+    const response = await postRuntimeSettings("/api/runtime", {
+      session_id: sessionId,
+      expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+      ...saved, ...next,
+      expected_scopes: [saved],
+    });
+    await requireOkResponse(response, "Could not save the scope.");
+  }
+  if (sessionId === currentSessionId()) {
+    if (scopePatternLines(els.targetScopeEditor.value).includes(typed)) state.targetScopeDirty = true;
+    // A field with the caret is filled by a forced one alone.
+    await (state.targetScopeDirty ? reloadScopeUnderDraft(typed) : loadTargetSiteMap(true));
+    invalidateVisibleEntriesCache();
+    scheduleRefresh();
+  }
+  return before;
+}
+
+async function addHostToScope(host) {
+  const sessionId = currentSessionId();
+  const typed = state.targetScopeDirty && scopePatternLines(els.targetScopeEditor.value).includes(host) ? host : undefined;
+  const before = await changeSavedScope((saved) => hostForScope(host, saved) && { scope_patterns: [...saved.scope_patterns, host] });
+  // Somebody else can have put it there since the menu was opened.
+  if (!hostForScope(host, before)) {
+    const isOut = scopeLists(before).excluded_scope_patterns.some((line) => hostMatchesScopePattern(host, line));
+    showToast(isOut ? `Not added: ${host} is under Out of scope.` : `${host} is in Scope already`, "info");
+    return;
+  }
+  // With none in it every host was in Scope.
+  const blocks = before.block_out_of_scope && !before.scope_patterns.length;
+  showActionToast(`Added ${host} to Scope${blocks ? ". Requests to other hosts are blocked now." : ""}`, "Undo", async () => {
+    if (sessionId !== currentSessionId()) throw new Error("Not undone: the host is in another session.");
+    await changeSavedScope(({ scope_patterns: hosts }) => ({ scope_patterns: hosts.filter((it) => it !== host) }), typed);
+  }, "toast-success", 8000);
 }
 
 async function saveTargetScope(options = {}) {
@@ -29650,7 +29844,7 @@ function showReplaySendMenu(event) {
   showChoiceMenu(els.replaySendMenuButton, [{ rows: [
     { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
     ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
-    ...(SniperCheckToken.fits(sent) ? [{ label: "Check token…", pick: () => SniperCheckToken.open({ ...replayDialogHost(), openFinding }, sent.id) }] : []),
+    ...(SniperCheckToken.fits(sent) ? [{ label: "Check token…", pick: () => SniperCheckToken.open(replayDialogHost(), sent.id) }] : []),
   ] }]);
 }
 
@@ -29679,8 +29873,14 @@ function replayDialogHost() {
     request: (path, options) => fetch(path, options),
     sessionId: currentSessionId,
     newId: generateUuid,
-    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
-    openRow: jumpToTransaction,
+    openDialog(backdrop, onClose) {
+      // A check that starts takes the place of the result that was left.
+      backdrop.addEventListener("submit", dropLeftCheck);
+      return openOneUseDialog(backdrop, undefined, onClose);
+    },
+    openRow: (id) => leaveCheck(() => jumpToTransaction(id)),
+    openFinding: (id) => leaveCheck(() => openFinding(id)),
+    leave: (go) => leaveCheck(go),
     askForFinding,
   };
 }
@@ -31863,7 +32063,9 @@ function wireTabIndicator(strip) {
     // where the person scrolls it.
     if (active === shown) return;
     shown = active;
-    const left = active.offsetLeft, right = left + active.offsetWidth;
+    // The way back to a result stands over the end, with the space around it.
+    const back = [...strip.children].find((it) => it.id === "leftCheck")?.offsetWidth;
+    const left = active.offsetLeft, right = left + active.offsetWidth + (back ? back + 12 : 0);
     if (left < strip.scrollLeft) strip.scrollLeft = left;
     else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
   };
@@ -33611,13 +33813,14 @@ function applyServiceMapDetailWidth() {
 }
 
 // ↑/↓ for a list table's selection, read as Findings reads them: free unless
-// a modal is open, a field or editor has focus, or a modifier is held.
-function tableArrowStep(event) {
-  if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return 0;
+// a modal is open, a field or editor has focus, or a modifier is held. Another
+// two keys are read in the same way.
+function tableArrowStep(event, [back, on] = ["ArrowUp", "ArrowDown"]) {
+  if (event.key !== back && event.key !== on) return 0;
   if (event.defaultPrevented || getActiveModalAction()) return 0;
   if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return 0;
   if (keepsArrows(event)) return 0;
-  return event.key === "ArrowDown" ? 1 : -1;
+  return event.key === on ? 1 : -1;
 }
 
 function startDragResize(handle, { axisClass = null, cursor = null, onMove, onFinish } = {}) {
@@ -36972,6 +37175,15 @@ function isInScopeHost(host) {
   return (!include.length || include.some(matches)) && !exclude.some(matches);
 }
 
+// The host of a row as Scope keeps it, where no line of Scope covers it yet. One that
+// is out by a line would stay out, and one with a `*`, which a page can ask for,
+// would let in others.
+function hostForScope(host, runtime = state.runtime) {
+  const name = normalizeHostForMatching(host);
+  const lines = Object.values(scopeLists(runtime)).flat();
+  return name.includes("*") || lines.some((line) => hostMatchesScopePattern(name, line)) ? "" : name;
+}
+
 // `*.example.com` is the domain and anything under it; any other `*` stands for
 // any run of characters; anything else is one exact host.
 function hostMatchesScopePattern(hostname, pattern) {
@@ -39372,7 +39584,7 @@ let contextMenuSessionId = null;
 let contextMenuRecordTarget = null;
 
 // `answered` is the method and the status of a row that HTTP may not have read.
-function openContextMenu(x, y, transactionId, answered = getHistoryItem(transactionId)) {
+function openContextMenu(x, y, transactionId, answered = getHistoryItem(transactionId), host = answered?.host) {
   contextMenuTargetId = transactionId;
   contextMenuSessionId = currentSessionId();
   contextMenuRecordTarget = createTransactionRecordMenuTarget(transactionId, contextMenuSessionId);
@@ -39386,6 +39598,10 @@ function openContextMenu(x, y, transactionId, answered = getHistoryItem(transact
   els.checkTokenButton?.classList.toggle("hidden", !SniperCheckToken.fits(item ?? answered));
   els.guessParametersButton?.classList.toggle("hidden", !SniperInputs.guesses(answered));
   els.askSchemaButton?.classList.toggle("hidden", !(item ?? answered)?.operation);
+  if (els.addToScopeButton) {
+    els.addToScopeButton.dataset.host = hostForScope(host);
+    els.addToScopeButton.classList.toggle("hidden", !els.addToScopeButton.dataset.host);
+  }
 
   menu.querySelectorAll(".color-dot").forEach((dot) => {
     dot.classList.toggle("active", dot.dataset.color === currentColor);
@@ -40413,12 +40629,12 @@ function onHeldEnter(event) {
 }
 document.addEventListener("keydown", onHeldEnter, true);
 
-// ↑/↓ walk the menu that is open; the list behind it took them before. The
-// menus a button opens have keys of their own.
+// ↑/↓ walk the menu that is open; the list behind it took them before, and ←/→
+// too. The menus a button opens have keys of their own.
 let menuCameFrom = null;
 function onOpenMenuKeydown(event) {
-  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
-  if (!step || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const step = { ArrowDown: 1, ArrowUp: -1, ArrowLeft: 0, ArrowRight: 0 }[event.key];
+  if (step === undefined || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
   // A field of the menu keeps them. One behind it, or an editor, does not.
   if (isSelectableTextTarget(event.target) && event.target.closest(".context-menu")) return;
   const drawn = (element) => element.getClientRects().length > 0;
@@ -40426,6 +40642,7 @@ function onOpenMenuKeydown(event) {
   if (!menu) return;
   event.preventDefault();
   event.stopPropagation();
+  if (!step) return;
   const items = Array.from(menu.querySelectorAll(".context-menu-item:not(:disabled)")).filter(drawn);
   const at = items.indexOf(document.activeElement);
   if (at < 0) menuCameFrom = document.activeElement;
@@ -40614,15 +40831,17 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
     } else if (action === "try-around") {
       SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
     } else if (action === "try-other-site") {
-      SniperOtherSite.open({ ...replayDialogHost(), openFinding }, targetId);
+      SniperOtherSite.open(replayDialogHost(), targetId);
     } else if (action === "check-token") {
-      SniperCheckToken.open({ ...replayDialogHost(), openFinding }, targetId);
+      SniperCheckToken.open(replayDialogHost(), targetId);
     } else if (action === "check-inputs") {
-      SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
+      SniperInputs.open(replayDialogHost(), targetId);
     } else if (action === "guess-parameters") {
-      SniperInputs.guess({ ...replayDialogHost(), openFinding }, targetId);
+      SniperInputs.guess(replayDialogHost(), targetId);
     } else if (action === "add-finding") {
-      askForFinding(targetId);
+      addFindingTo(targetId);
+    } else if (action === "add-to-scope") {
+      addHostToScope(item.dataset.host).catch((error) => showToast(error.message, "error"));
     } else if (action === "save-sign-in") {
       const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
       globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);
@@ -40726,7 +40945,7 @@ function showWebsocketConnectionMenu(event, id) {
     }],
     ["Show in HTTP", withRow(jumpToTransaction)],
     ...(SniperOtherSite.fits({ method: "GET", status: connection.status }) ? [
-      ["Try as another site…", withRow((row) => SniperOtherSite.open({ ...replayDialogHost(), openFinding }, row))],
+      ["Try as another site…", withRow((row) => SniperOtherSite.open(replayDialogHost(), row))],
     ] : []),
     ["Copy URL", () => copyMenuTargetUrl(target)],
   ]);

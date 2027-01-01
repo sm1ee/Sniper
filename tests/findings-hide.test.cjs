@@ -309,6 +309,51 @@ test("Add finding… sends what was written, once, and stays open when it was re
   assert.deepEqual([f.told, f.closed], [["Finding added"], 1]);
 });
 
+// What a pane shows of a body is JSON that was laid out anew.
+test("Add finding… for a step of a Sequence takes what is marked in its answer", async () => {
+  const response = { headers: [{ name: "X-Owner", value: "bob" }], body_preview: '{"id":7,"owner":"bob the 1st"}' };
+  const text = 'HTTP/1.1 200\nX-Owner: bob\n\n{\n  "id": 7,\n  "owner": "bob the 1st"\n}';
+  const has = { sequence: "Checkout", requests: 3 };
+  for (const [marked, steps, typed, shows] of [
+    ['"id": 7,\n  "owner": "bob the 1st"', has, null, [{ text: '"id":7,"owner":"bob the 1st"' }]],
+    ["X-Owner: bob", has, null, [{ header: { name: "X-Owner", value: "bob" } }]],
+    ["X-Owner: bob", has, "bob the", [{ text: "bob the" }]],
+    ["", has, null, undefined],
+    ['"id": 7', null, null, undefined],
+  ]) {
+    const control = (value = "") => ({ value, focus() {}, addEventListener() {} });
+    const elements = { title: control(), severity: control("high"), note: control(), ...(steps && { shown: control() }) };
+    const button = { classList: { add() {}, remove() {} } }, form = { elements, querySelector: () => button, addEventListener() {} };
+    const backdrop = { querySelector: (what) => ({ form, ".at-once-what": {} })[what] || { addEventListener() {} } };
+    const f = { sent: [] }, from = text.indexOf(marked), main = { from, to: from + marked.length };
+    const doc = { toString: () => text };
+    const c = loadFunctions([
+      "addFindingTo", "markedInAnswer", "requestsOf", "askForFinding", "withButtonProgress", "requireOkResponse", "sessionQueryPath", "severityLabel", "escapeHtml",
+    ], {
+      BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, SEVERITY_ORDER: { high: 1, medium: 2 },
+      state: { selectedRecord: { id: "record", response } }, readableMessage: (it) => it,
+      getCMView: () => ({ view: { state: { doc, selection: { main } } } }), handleFindingActionError: (error) => { throw error; },
+      document: { createElement: () => backdrop }, currentSessionId: () => "session-a", getHistoryItem: () => null, showToast() {},
+      openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => {}; },
+      async fetch(url, options) {
+        if (options) f.sent.push(JSON.parse(options.body));
+        else f.asked = url;
+        return { ok: true, json: async () => steps };
+      },
+    });
+    await c.addFindingTo("record");
+    assert.equal(f.asked, "/api/findings/steps?record_id=record&session_id=session-a");
+    assert.equal(/Shown by/.test(backdrop.innerHTML), Boolean(steps));
+    assert.equal(/3 requests of Checkout/.test(backdrop.innerHTML), Boolean(steps));
+    elements.title.value = "Any order";
+    if (typed) elements.shown.value = typed;
+    button.disabled = false;
+    await f.apply();
+    assert.deepEqual(f.sent[0].shows, shows);
+    assert.equal(f.sent[0].evidence, shows && elements.shown.value);
+  }
+});
+
 test("Edit… sends what was changed alone, and reads the list again", async () => {
   const saved = { id: "a", record_id: "r-a", rule_id: "", category: "header", severity: "medium", title: "Missing header", detail: "The rule says this.", note: "Ask Bob." };
   const own = { ...saved, id: "b", rule_id: "agent:you", category: "you", title: "A guess", detail: "At first sight.", note: undefined };
@@ -349,6 +394,9 @@ test("Edit… sends what was changed alone, and reads the list again", async () 
   assert.deepEqual(f.sent[0][1], { session_id: "session-a", id: "b", title: "Any order can be read", note: "" });
   f = await open(saved, () => {});
   assert.deepEqual([f.sent.length, f.closed], [0, 1]);
+  // What shows one that needs the requests before it cannot be changed here.
+  f = await open({ ...own, steps: { sequence: "Checkout", before: [{}, {}], shows: [{ text: "bob" }] } }, () => {});
+  assert.doesNotMatch(f.markup, /Shown by|requests of/);
   // Its row stands for three, and this is one of them.
   f = await open({ ...saved, path: "/a" }, () => {}, { _findingsGroups: new Map([["a", { findings: [{}, {}, {}] }]]) });
   assert.equal(f.shown[3], "Missing header. 1 of 3: /a");

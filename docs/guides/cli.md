@@ -207,15 +207,19 @@ sniper-cli findings add --record 14 --title 'Any order can be read' --severity h
 ```
 
 `text` is a text of the body, and `{"header":{"name":"Location","value":"…"}}` one of a
-header. It sends nothing. Findings lists it under **You**, or under **Agent** where an
+header. It sends nothing. For a request that a sequence sent behind another one leave
+`--control` out: the finding has the steps before it, and `findings retest` runs that
+sequence again. Findings lists it under **You**, or under **Agent** where an
 agent drives `sniper-cli`.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,
 and `says` the same in words. `sent` counts all the requests that went out, and
 `--dry-run` says how many can. It works for a finding with a
-[control](../integrations/agent-panel.md#checking-a-finding). One whose request can
-change something, such as a POST, needs `--once` and is sent once.
+[control](../integrations/agent-panel.md#checking-a-finding), and for one with
+[steps](http-debugging.md#a-finding-that-needs-several-requests), which is never `gone`.
+One whose request, or a step before it, can change something, such as a POST, needs
+`--once`, and each request then goes out once.
 
 The checks in the menu of a request have commands too. The links say what each one sends
 and what its results mean. Where an answer has `says`, that is the result in words, and

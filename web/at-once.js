@@ -185,18 +185,12 @@
       says.classList.toggle("recon-warning", warns);
       answers.replaceChildren(...kinds.map((kind) => {
         const [first] = kind.transaction_ids;
-        const node = button("secondary-action", answerLabel(kind), () => {
-          close();
-          app.openRow(first);
-        });
+        const node = button("secondary-action", answerLabel(kind), () => app.openRow(first));
         node.disabled = !first;
         node.title = kind.error || "Open one in HTTP";
         return node;
       }), ...looks.map((row, index) => {
-        const node = button("secondary-action", `Look ${index + 1} · ${row.status ?? "no answer"}`, () => {
-          close();
-          app.openRow(row.request);
-        });
+        const node = button("secondary-action", `Look ${index + 1} · ${row.status ?? "no answer"}`, () => app.openRow(row.request));
         node.disabled = !row.request;
         node.title = row.why || "Open in HTTP";
         return node;

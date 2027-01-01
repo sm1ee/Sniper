@@ -186,6 +186,10 @@
             <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge" id="findingsBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="oast">OAST <span class="findings-badge hidden" id="oastBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="proxy-settings">Settings <small class="match-replace-unsaved">Unsaved</small></button>
+            <span class="agent-chip hidden" id="leftCheck">
+              <button id="leftCheckBack" type="button"></button>
+              <button id="leftCheckDrop" type="button" aria-label="Drop this result" title="Drop this result">×</button>
+            </span>
           </nav>
 
           <section class="filter-bar" id="filterBar">
@@ -2513,9 +2517,10 @@
           <button class="context-menu-item hidden" id="guessParametersButton" data-action="guess-parameters" type="button">Guess parameters…</button>
           <button class="context-menu-item hidden" id="tryAroundButton" data-action="try-around" type="button">Try ways around…</button>
           <button class="context-menu-item hidden" id="tryOtherSiteButton" data-action="try-other-site" type="button">Try as another site…</button>
+          <button class="context-menu-item hidden" id="askSchemaButton" data-action="ask-schema" type="button">Ask for the schema</button>
         </div>
-        <button class="context-menu-item hidden" id="askSchemaButton" data-action="ask-schema" type="button">Ask for the schema</button>
         <button class="context-menu-item" data-action="add-finding" type="button">Add finding…</button>
+        <button class="context-menu-item hidden" id="addToScopeButton" data-action="add-to-scope" type="button">Add host to Scope</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2613,6 +2618,12 @@
         <div class="context-menu-section">
           <button class="context-menu-item hidden" id="paneShowValue" data-pane-action="show-in-results">Show in results</button>
           <button class="context-menu-item" data-pane-action="replace-in-response">Replace in this response…</button>
+        </div>
+      </div>
+      <div class="hidden" id="paneAddFinding">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-pane-action="add-finding">Add finding…</button>
         </div>
       </div>
       <div class="hidden" id="paneFindingItems">

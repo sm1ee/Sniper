@@ -4776,6 +4776,39 @@ async fn a_finding_with_a_control_is_checked_as_it_is_written() {
     assert_eq!(fixture.last_step().screen.as_deref(), Some("findings"));
 }
 
+// The bug needs the request before it, so the agent has no control to give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_of_a_step_is_checked_by_the_sequence_of_the_agent() {
+    let fixture = Fixture::start().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+    fixture.capture("/orders/1001").await;
+    fixture.capture("/orders/1002").await;
+    let save = json!({ "name": "Checkout", "steps": [{ "request": 1 }, { "request": 2 }] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let id = &saved.split("id is ").nth(1).unwrap()[..36];
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    tools.call("action", run).await.unwrap();
+    let rows = fixture.state.session().await.store.snapshot(None).await;
+    let row = rows.iter().max_by_key(|row| row.sequence).unwrap();
+    let before = fixture.seen.lock().unwrap().len();
+    let finding = json!({
+        "request": row.sequence, "title": "The order of another user", "severity": "high",
+        "detail": "No owner check.", "shows": [{ "text": "order 1002" }],
+    });
+    let told = tools.call("finding_add", finding).await.unwrap();
+    assert_eq!(told, "It is in Findings now. Reproduced 1 of 1.");
+    assert_eq!(fixture.seen.lock().unwrap().len(), before + 2);
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let line = list.lines().find(|line| line.contains("of another user"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    let read = tools.call("findings_read", json!({ "id": id })).await;
+    let read = read.unwrap();
+    let needs = "It needs 2 requests of the sequence “Checkout”, one after the other.";
+    let says = format!("{needs}\nReproduced 1 of 1. action findings.retest with id ");
+    assert!(read.contains(&says), "{read}");
+}
+
 /// findings_read gives eight letters of an id, and the operations asked for all
 /// of it, which no tool gave for most findings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

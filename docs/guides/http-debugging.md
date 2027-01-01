@@ -557,6 +557,37 @@ rule knows it. Read the rest before you send it to somebody.
 **Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
 your own.
 
+### A finding that needs several requests
+
+Some bugs need requests before the one that shows them: put a thing in the cart, then
+change its price. Send them as a sequence, then right-click the step in **Results**, or a
+marked text of its response in HTTP, and choose **Add finding…**. The finding has all the
+requests up to that step. **Shown by** takes a text of the response, and starts with what
+you marked.
+
+With that text the finding has **Retest**. It runs the sequence as it is saved now, up to
+that step, and sends each request once. Where one of them can change something, such as a
+POST, it lists them and asks first, and asks again if the sequence is saved anew meanwhile.
+
+| It says | It means |
+| --- | --- |
+| Still there | The response of the step has the text. What an earlier run changed on the server can show it in a repaired app too, so undo that first |
+| Not shown now (403) | It does not. Nothing was compared with it, so look at the response before you call it repaired |
+| Signed out | The server answered as for nobody |
+
+**Retest** can also end without an answer. It then says why, and the last result stays:
+
+- a request before that step fails, or gets another status than when you added the finding;
+- the server is down or busy;
+- the text is missing, and a request before that step is no longer in the sequence.
+
+Nothing goes out where the sequence or the step is deleted, or the step has another method
+or host by now. Press the line with the result to open the sequence.
+
+**Copy report** has the requests as numbered steps, each with its status and the names of
+the values that a later one takes from its answer. A value whose name in the sequence says
+that it signs in, such as `token`, is hidden too.
+
 ## Trusting the CA, and what that means
 
 Sniper reads HTTPS by terminating TLS. It creates one root CA on first run,
@@ -595,8 +626,9 @@ as `2026-12-30T21:40:00+09:00`.
 ## Filtering by scope
 
 In the UI, the **Scope** tab shows an include list and an exclude list beside the
-captured hosts and paths. The **In scope** pill above the HTTP history filters
-the table to scope. From the CLI:
+captured hosts and paths. **Add host to Scope**, in the menu of a request, adds its host to
+the saved include list, and is there only for a host that neither list covers. The
+**In scope** pill above the HTTP history filters the table to scope. From the CLI:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -812,7 +844,8 @@ out:
 | **Unclear** | Anything else: no answer, one cut off, or one with nothing in it |
 
 What differs between the owner's own two answers does not count. Press a cell to see both
-responses with the changes marked.
+responses with the changes marked: `←` and `→` go on to the next account, `↑` and `↓` to
+the next row.
 
 A row stands out when an account gets **Same**, unless somebody signed out is given the
 data too. It is a lead: the data may be meant for every user. Where signed out gets
@@ -824,6 +857,10 @@ colleague gets the same nearly everywhere.
 
 A session keeps its last 20 checks, or fewer with over 5,000 endpoints in all. The
 requests of this check and of those below are in HTTP history.
+
+A press on a line in the result of a check below, or of **Send at once**, opens its request.
+**Back to Check inputs**, or whichever it was, then stands beside the tabs of Capture and
+shows the result again as it was, until another check starts or you switch sessions.
 
 With `sniper-cli`, or ask the [agent](../integrations/agent-panel.md#what-it-may-send):
 

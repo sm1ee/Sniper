@@ -127,14 +127,14 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 
 ## 界面截图
 
-以下截图均采自 Sniper v0.5.4，使用合成的 `example.com` 流量。
+以下截图均采自 Sniper v0.5.5，使用合成的 `example.com` 流量。
 
 ### Session
 
 单页汇总会话的体积、请求数、发现项、Scope、置顶标签、规则与扫描任务，旁边标签页列出所有会话总览。点击会话列表上方的齿轮图标即可打开。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-session.jpg" width="800" alt="会话列表旁的 Session 页面：当前打开会话的请求数、Findings、最后捕获时间与体积、Scope、最活跃主机、已标记的请求、手动扫描以及按严重级别分类的 Findings。列表包含一个置顶会话、两个分组和 Default，并标出各会话监听的端口" />
+  <img src="../assets/sniper-v0.5.5-session.jpg" width="800" alt="会话列表旁的 Session 页面：当前打开会话的请求数、Findings、最后捕获时间与体积、Scope、最活跃主机、已标记的请求、手动扫描以及按严重级别分类的 Findings。列表包含一个置顶会话、两个分组和 Default，并标出各会话监听的端口" />
 </p>
 
 ### Replay
@@ -142,7 +142,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 编辑已捕获的请求、再次发送，并在右侧对照查看响应。**Changes** 标出与上一次响应的不同之处。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-replay.jpg" width="800" alt="Replay 中 Orders 分组的两个标签页和 Agent 打开的一个标签页：左侧为换了优惠券的 POST /v1/cart 请求，右侧为 201 JSON 响应，标出变化的两个值" />
+  <img src="../assets/sniper-v0.5.5-replay.jpg" width="800" alt="Replay 中 Orders 分组的两个标签页和 Agent 打开的一个标签页：左侧为换了优惠券的 POST /v1/cart 请求，右侧为 201 JSON 响应，标出变化的两个值" />
 </p>
 
 ### Scan ▸ Active scan
@@ -150,7 +150,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 对指定目标运行 Nuclei 模板；命中项会连同验证该结果的完整请求与响应一并展开。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-scan.jpg" width="800" alt="Scan ▸ Active scan：用八个模板对 admin.example.com 的手动扫描已完成并命中 4 项，展示命中的 /actuator/env 请求与响应" />
+  <img src="../assets/sniper-v0.5.5-scan.jpg" width="800" alt="Scan ▸ Active scan：用八个模板对 admin.example.com 的手动扫描已完成并命中 4 项，展示命中的 /actuator/env 请求与响应" />
 </p>
 
 ### Scan ▸ Access
@@ -158,7 +158,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 以其他账号和未登录状态发送请求，查看谁得到相同的数据。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-access.jpg" width="800" alt="Scan ▸ Access：以 Bob 和未登录状态检查 Alice 的九个端点。Bob 在 Alice 的一个订单及其发票上得到相同的数据，两个响应并排打开" />
+  <img src="../assets/sniper-v0.5.5-access.jpg" width="800" alt="Scan ▸ Access：以 Bob 和未登录状态检查 Alice 的九个端点。Bob 在 Alice 的一个订单及其发票上得到相同的数据，两个响应并排打开" />
 </p>
 
 ### Intercept
@@ -166,7 +166,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 在请求发出前将其拦下，编辑后选择放行或丢弃。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-intercept.jpg" width="800" alt="Intercept 拦下三条请求：POST /v1/cart 已打开，请求头与 JSON 正文可编辑，配有 Drop 和 Forward 按钮" />
+  <img src="../assets/sniper-v0.5.5-intercept.jpg" width="800" alt="Intercept 拦下三条请求：POST /v1/cart 已打开，请求头与 JSON 正文可编辑，配有 Drop 和 Forward 按钮" />
 </p>
 
 ### Fuzzer
@@ -175,7 +175,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 [Fuzzer 快速上手（한국어）](../guides/fuzzer-assisted-workflow.ko.md) 演示了粘贴请求、标记参数位置以及发送前预览的流程。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-fuzzer.jpg" width="800" alt="Fuzzer 中标记了订单号，结果按 Odd 排序：比其他更长的响应在最前，其后是 404，并用一列显示每个订单的客户" />
+  <img src="../assets/sniper-v0.5.5-fuzzer.jpg" width="800" alt="Fuzzer 中标记了订单号，结果按 Odd 排序：比其他更长的响应在最前，其后是 404，并用一列显示每个订单的客户" />
 </p>
 
 ### Findings
@@ -183,7 +183,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 汇总被动检测与模板扫描的命中结果，并高亮对应的证据片段。Agent 的发现可以再次发送：**Retest** 会说明问题是否仍然存在（[方法](../integrations/agent-panel.md#checking-a-finding)）。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-findings.jpg" width="800" alt="从最严重开始排列的 Findings：在三处发现的同一问题合并为标有 ×3 的一行，并打开 Agent 的一条发现，显示“Reproduced 3 of 3”，响应中高亮了匹配内容" />
+  <img src="../assets/sniper-v0.5.5-findings.jpg" width="800" alt="从最严重开始排列的 Findings：在三处发现的同一问题合并为标有 ×3 的一行，并打开 Agent 的一条发现，显示“Reproduced 3 of 3”，响应中高亮了匹配内容" />
 </p>
 
 ### Map ▸ Flow
@@ -191,7 +191,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 按页面加载批次、依时间顺序展示单个源站的请求流向。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-flow.jpg" width="800" alt="Map ▸ Flow：客户端、www.example.com、api.example.com、auth.example.org 和 static.example.net 分为泳道，按时间顺序绘制每次页面加载的请求与重定向" />
+  <img src="../assets/sniper-v0.5.5-flow.jpg" width="800" alt="Map ▸ Flow：客户端、www.example.com、api.example.com、auth.example.org 和 static.example.net 分为泳道，按时间顺序绘制每次页面加载的请求与重定向" />
 </p>
 
 ### Tools
@@ -199,7 +199,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 粘贴 JWT 即打开 JWT 工具：解码后的 header 与 claims、用你输入的密钥签名的令牌，以及现成的 <code>alg: none</code> 变体。
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.4-tools.jpg" width="800" alt="粘贴 JWT 后的 Tools 界面：解码后的 header 和 claims、用下方输入的密钥签名的令牌，以及 alg none 变体" />
+  <img src="../assets/sniper-v0.5.5-tools.jpg" width="800" alt="粘贴 JWT 后的 Tools 界面：解码后的 header 和 claims、用下方输入的密钥签名的令牌，以及 alg none 变体" />
 </p>
 
 ## CLI 与 AI Agent

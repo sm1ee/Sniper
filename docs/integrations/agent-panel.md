@@ -169,8 +169,12 @@ Only a request whose method changes nothing, such as GET, is sent like this. The
 agent cannot send any other again. **Retest** can, once, without the control, after
 it has asked you.
 
+Where the bug needs requests before it, the agent sends them as a sequence and names what
+shows the bug without a control. The card then lists each request, and all of them go out
+once: see [A finding that needs several requests](../guides/http-debugging.md#a-finding-that-needs-several-requests).
+
 A finding of a rule has no such line and no **Retest**, and neither has one that the
-agent wrote without a control. The requests of a checked finding stay in HTTP
+agent wrote without either. The requests of a checked finding stay in HTTP
 when its limit takes older ones. **Clear history** takes them too.
 
 ## Using a browser

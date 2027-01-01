@@ -81,18 +81,13 @@
       const found = kind.lines(result, app);
       say(result.says);
       ways.replaceChildren(...found.map(([line, request]) => {
-        const node = button(kind.sentences ? "secondary-action is-sentence" : "secondary-action", line, () => {
-          close();
-          app.openRow(request);
-        });
+        const node = button(kind.sentences ? "secondary-action is-sentence" : "secondary-action", line, () => app.openRow(request));
         node.title = "Open in HTTP";
         return node;
       }));
       ways.hidden = !found.length;
-      footer.append(...kind.next(result, app).map(([label, run]) => button("primary-action", label, () => {
-        close();
-        run();
-      })));
+      // What it leads to takes this window off the screen.
+      footer.append(...kind.next(result, app).map(([label, run]) => button("primary-action", label, run)));
     }
 
     // What goes out is said before it does, also when the person chooses once more.

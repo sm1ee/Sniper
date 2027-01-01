@@ -1242,3 +1242,168 @@ fn the_captured_answer_again() {
         );
     }
 }
+
+// A page says a value again in its own way, and an address inside of another one in two.
+#[test]
+fn a_value_is_hidden_in_each_way_that_it_is_written() {
+    let hidden = |text: &str, value: &str| text_without(text, &[to_hide(value.into())]);
+    let value = "Gr+een/Ket=tle&7";
+    for written in [
+        value,
+        r"Gr+een\/Ket=tle&7",
+        r"Gr\u002Been\u002fKet=tle\u00267",
+        "Gr%2Been%2FKet%3Dtle%267",
+        "Gr%2been%2fKet%3dtle%267",
+        // As `encodeURI` and `encodeURIComponent` of it again write it.
+        "Gr+een/Ket=tle%267",
+        "Gr%252Been%252FKet%253Dtle%25267",
+        "Gr+een/Ket=tle&amp;7",
+        "Gr&#43;een&#x2F;Ket&#061;tle&#x26;7",
+    ] {
+        for (before, after) in [
+            ("\"you\":\"", "\""),
+            ("value='", "'>"),
+            (
+                "https://example.com/in?next=%2Freset%3Ftoken%3D",
+                "%26a%3D1",
+            ),
+            ("https://example.com/in?u=%252Freset%252F", "%252F"),
+        ] {
+            let text = format!("{before}{written}{after}");
+            let shown = format!("{before}{HIDDEN}{after}");
+            assert_eq!(hidden(&text, value), shown, "{text}");
+            // One step has it as the one before wrote it.
+            assert_eq!(
+                hidden(&format!("is {value}."), written),
+                format!("is {HIDDEN}.")
+            );
+        }
+    }
+    for (value, text) in [
+        ("correct horse 7", "q=correct+horse+7&q=correct%20horse%207"),
+        (
+            "gr\u{fc}n\"ss!",
+            r#"gr%C3%BCn%22ss! gr\u00fcn\"ss! gr&#252;n&quot;ss!"#,
+        ),
+        ("100%sure&", "100%25sure%26 100%sure&amp; 100%sure&"),
+    ] {
+        let shown = hidden(text, value);
+        let is_shown = ["ss!", "horse", "sure", "amp;"].map(|it| shown.contains(it));
+        assert_eq!(is_shown, [false; 4], "{shown}");
+    }
+    // The longer one goes first, or its end stays.
+    let both = ["Gr+een", value].map(|it| to_hide(it.into()));
+    assert_eq!(
+        text_without("is Gr%2Been/Ket=tle&amp;7", &both),
+        format!("is {HIDDEN}")
+    );
+
+    // A short one is looked for as it is, and a part of a word is none.
+    let page = "<a href=\"/a?b=1&amp;c=2&amp;d=%2Fe%2Ff%20g\">a &amp; b + c</a>";
+    for value in ["/", "&", " ", "=", "//", " & ", "%2F", "a", "1&"] {
+        let shown = hidden(page, value);
+        let count = |it: &str| shown.matches(it).count();
+        assert_eq!((count("&amp;"), count("%2F")), (3, 2), "{value}: {shown}");
+    }
+    assert_eq!(hidden("ab%2Bcdef ab+cde", "ab+cd"), "ab%2Bcdef ab+cde");
+    assert_eq!(hidden(page, "%2Fa"), page);
+}
+
+#[test]
+fn a_code_in_a_path_is_hidden_however_it_is_written() {
+    let code = "Zk3vQ9pL+7Rt2/mN8sYbZk3v==";
+    let in_a_path = "Zk3vQ9pL%2B7Rt2%2FmN8sYbZk3v%3D%3D";
+    let sent = |path: &str, referer: &str| {
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.into(),
+            value: value.into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", JSON.parse().unwrap());
+        let asks = MessageRecord::from_headers_and_body(&headers, b"{}", 1 << 16);
+        let mut record = TransactionRecord::http(
+            Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            path.into(),
+            None,
+            1,
+            asks,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        record.request.headers.push(header("referer", referer));
+        let secrets = secrets_to_hide(&record, &HashSet::new());
+        hide(&mut record, &secrets);
+        format!("{} {:?}", record.path, record.request.headers)
+    };
+    let page = |path: &str| format!("https://shop.example.com{path}");
+    for (path, referer) in [
+        (format!("/reset/{in_a_path}"), String::new()),
+        (
+            format!("/reset/{in_a_path}/"),
+            page(&format!("/reset/{in_a_path}")),
+        ),
+        ("/app.js".into(), page(&format!("/reset/{in_a_path}?a=1"))),
+        (
+            format!("/reset?code={in_a_path}"),
+            page(&format!("/in?next=%2Freset%2F{code}")),
+        ),
+        (
+            "/reset/Zk3vQ9pL+7Rt25mN8sYbZk3v==/edit".into(),
+            String::new(),
+        ),
+    ] {
+        let shown = sent(&path, &referer);
+        assert!(!shown.contains("Zk3v"), "{path} {referer}: {shown}");
+        assert!(shown.contains("/reset"), "{path} {referer}: {shown}");
+    }
+}
+
+// A page has JSON with JSON in it, a script has `\x2b`, and a feed writes its entities twice.
+#[test]
+fn a_value_is_hidden_where_it_is_written_twice() {
+    let hidden = |text: &str, value: &str| text_without(text, &[to_hide(value.into())]);
+    let value = "Gr+een/Ket=\"tle\\7&";
+    let in_json = |it: &str| serde_json::to_string(it).unwrap();
+    let in_html = |it: &str| it.replace('&', "&amp;").replace('"', "&quot;");
+    let in_address =
+        |it: &str| url::form_urlencoded::byte_serialize(it.as_bytes()).collect::<String>();
+    let once = in_json(value);
+    for text in [
+        in_json(&once),
+        in_json(&once.replace('/', "\\/")),
+        in_json(&in_json(&once)).replace('/', "\\/"),
+        in_json(&once.replace('+', "\\u002b").replace('&', "\\u0026")),
+        in_html(&once),
+        in_html(&in_html(value)),
+        in_json(&in_html(value)).replace('&', "\\u0026"),
+        format!("u={}", in_address(&once)),
+        format!("u={}", in_address(&in_address(&once))),
+        r"u\x3dGr\x2Been\x2fKet\x3D\x22tle\x5c7\x26".into(),
+        r#"'Gr+een\/Ket=\"tle\\7&'"#.into(),
+    ] {
+        let shown = hidden(&text, value);
+        assert!(shown.contains(HIDDEN), "{text}: {shown}");
+        assert!(
+            !shown.contains("een") && !shown.contains("tle"),
+            "{text}: {shown}"
+        );
+    }
+}
+
+// A test account has `admin`, and a list of users has it in each row. A form can have
+// thousands of fields, and a password has a letter of each.
+#[test]
+fn a_value_that_a_large_answer_has_all_over_takes_no_minutes() {
+    let begun = std::time::Instant::now();
+    let shown = text_without(&"7 ".repeat(1 << 20), &[to_hide("7".into())]);
+    assert_eq!(shown.len(), (HIDDEN.len() + 1) << 20);
+    let fields = "b=b1&".repeat(200_000);
+    let shown = without(&format!("/?{fields}c=a!b"), &[to_hide("a!b".into())]);
+    assert_eq!(shown, format!("/?{fields}c={HIDDEN}"));
+    assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+}

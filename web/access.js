@@ -112,6 +112,8 @@
     let asked = null;
     // Who was asked last, by session: mostly the next request is for the same.
     const ticked = new Map();
+    // The check that was read last and the cell marked in it, by session.
+    const places = new Map();
 
     async function call(path, body) {
       const response = await app.request(path, body && {
@@ -378,8 +380,10 @@
       const has = column && answerAt(row, column)?.request;
       selected = { request, column: has ? column : columnOf(row, columns) };
       drawRows();
-      els.Rows.querySelector(".recon-selected")?.scrollIntoView({ block: "nearest" });
+      // First, as the answers take half of the list when they open.
       compare();
+      // By the row, which is wider than the list, it would go back to its left edge.
+      els.Rows.querySelector(".access-open")?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
 
     // The request of the answer that is marked.
@@ -408,7 +412,8 @@
         const now = JSON.stringify(list);
         const same = now === seen && !open?.running && (!asked || asked === open?.id);
         const begun = !asked && list[0]?.running && checks && !checks.some((check) => check.id === list[0].id);
-        const id = begun ? list[0].id : asked || open?.id;
+        const place = !open && places.get(its);
+        const id = begun ? list[0].id : asked || open?.id || place?.id;
         const wanted = !same && (list.find((check) => check.id === id) || list[0]);
         const next = wanted && await call(`/api/access/checks/${wanted.id}?${query}`);
         if (mine !== loads || its !== session) return;
@@ -418,10 +423,12 @@
           // endpoint has nothing to stand out from: its answers are what was asked.
           all = next ? next.endpoints === 1 || (!next.accounts.length && !next.through_cache) : null;
           sort = { key: "", direction: "asc" };
+          if (place && next?.id === place.id) ({ all, sort, selected } = place);
         }
         if (!same) {
           [checks, seen, open] = [list, now, next || null];
           draw();
+          if (place && selected) select(selected.request, selected.column);
           compare();
         }
       } catch (error) {
@@ -451,7 +458,8 @@
       const column = event.target.closest("[data-column]")?.dataset.column;
       select(line.dataset.request, column);
       const row = open.rows.find((it) => it.request === line.dataset.request), answer = column && answerAt(row, column);
-      return answer?.request ? [answer.request, { method: row.method, status: answer.status }] : [row.request];
+      const [id, answered] = answer?.request ? [answer.request, { method: row.method, status: answer.status }] : [row.request];
+      return [id, answered, row.host];
     }
     els.Rows.addEventListener("click", (event) => {
       const at = pressed(event);
@@ -481,9 +489,16 @@
     els.Detail.querySelector("[data-detail-close]").addEventListener("click", closeDetail);
     document.addEventListener("keydown", (event) => {
       if (!visible) return;
-      const step = app.arrowStep(event);
-      if (!step) return;
+      const step = app.arrowStep(event), aside = app.arrowStep(event, ["ArrowLeft", "ArrowRight"]);
+      if (!step && !aside) return;
       const rows = rowsShown(), now = rows.findIndex((row) => row.request === selected?.request);
+      if (aside) {
+        const answered = now < 0 ? [] : columns.filter((column) => answerAt(rows[now], column)?.request);
+        const column = answered[answered.indexOf(selected?.column) + aside];
+        if (!column) return;
+        event.preventDefault();
+        return void select(selected.request, column);
+      }
       const next = rows[now < 0 ? (step > 0 ? 0 : rows.length - 1) : now + step];
       if (!next) return;
       event.preventDefault();
@@ -492,6 +507,7 @@
 
     function syncSession() {
       if (session === app.sessionId()) return;
+      if (open) places.set(session, { id: open.id, all, sort, selected });
       session = app.sessionId();
       if (asked) close();
       ++loads;

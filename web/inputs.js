@@ -101,28 +101,18 @@
         const line = came === "unclear" ? `${name}: ${how}` : how;
         // One that is unclear has a row where it showed something once.
         if (!finding && !request) return element("p", "recon-help at-once-what", line);
-        const node = button("secondary-action", line, () => {
-          close();
-          if (finding) app.openFinding(finding);
-          else app.openRow(request);
-        });
+        const node = button("secondary-action", line, () => (finding ? app.openFinding(finding) : app.openRow(request)));
         node.title = finding ? "Open in Findings" : "Open in HTTP";
         // A name that was found is one more value to check, and its row has it.
         if (kind !== NAMES || place !== "query" || came === "unclear" || !request) return node;
-        const next = button("secondary-action is-sentence", "Check inputs", () => {
-          close();
-          open(app, request);
-        }), both = element("div", "at-once-answers");
+        const next = button("secondary-action is-sentence", "Check inputs", () => app.leave(() => open(app, request))), both = element("div", "at-once-answers");
         next.setAttribute("aria-label", `Check inputs of the request with ${name}`);
         both.append(node, next);
         return both;
       }));
       values.hidden = !told.length;
       if (result.finding) {
-        footer.append(button("primary-action", "Open in Findings", () => {
-          close();
-          app.openFinding(result.finding);
-        }));
+        footer.append(button("primary-action", "Open in Findings", () => app.openFinding(result.finding)));
       }
     }
 

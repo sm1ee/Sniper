@@ -17,6 +17,7 @@ function element() {
       toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
     },
     setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
     addEventListener(name, run) { this.listeners[name] = run; },
   };
 }
@@ -25,8 +26,8 @@ const answered = (id, method = "GET") => ({
   id, method, host: "shop.example.com", path: `/orders/${id}`, status: 200, response: { headers: [], body_preview: `order ${id}` },
 });
 
-function fixture({ check, method } = {}) {
-  const finding = { id: "finding", record_id: "attack", title: "The order of another user", ...(check && { check }) };
+function fixture({ check, steps, method } = {}) {
+  const finding = { id: "finding", record_id: "attack", title: "The order of another user", ...(check && { check }), ...(steps && { steps }) };
   const record = answered("attack", method);
   const pane = () => {
     const title = element(), input = element(), label = element();
@@ -49,7 +50,7 @@ function fixture({ check, method } = {}) {
   // What the server says to a call, by the start of its path.
   f.answers = { "/api/transactions/": (url) => answered(url.split("/")[3].split("?")[0]) };
   const c = loadFunctions([
-    "showFindingCheck", "showFindingText", "renderFindingDescription", "severityLabel", "findingCategoryName", "escapeHtml", "findingNote", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshOpenFinding", "takeFindingCheck", "showFindingSending",
+    "showFindingCheck", "showFindingText", "renderFindingDescription", "severityLabel", "findingCategoryName", "escapeHtml", "findingNote", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshOpenFinding", "takeFindingCheck", "showFindingSending", "requestsOf",
     "runFindingAction", "setFindingDetailActionsEnabled", "withButtonProgress", "requireOkResponse", "readApiErrorMessage",
     "formatStructuredApiErrorMessage", "handleFindingActionError", "updateFindingsCodePaneCM",
   ], {
@@ -67,8 +68,8 @@ function fixture({ check, method } = {}) {
       const answer = Object.entries(f.answers).find(([start]) => url.startsWith(start))[1];
       const said = await (typeof answer === "function" ? answer(url) : answer);
       return said.refused
-        ? { ok: false, status: said.status || 409, headers: new Map([["content-type", "text/plain"]]), text: async () => said.refused }
-        : { ok: true, json: async () => said };
+        ? { ok: false, status: said.status || 409, headers: new Map([["content-type", "text/plain"], ["x-sniper-steps", said.listed]]), text: async () => said.refused }
+        : { ok: true, headers: new Map(), json: async () => said };
     },
     async compareResponses(before, after) { f.asked = [before.id, after.id]; return { changes: ["one"], note: f.note }; },
     updateCodePaneCM(key, _container, text, { owner }) { f.texts[key] = text; f.owner = owner; return { lineCount: 8, matchCount: 0 }; },
@@ -76,9 +77,11 @@ function fixture({ check, method } = {}) {
     buildSearchMeta: (lines) => `${lines} lines`,
     buildFindingsRawMessage: (it, side) => `${side} of ${it.id}`,
     FINDING_CATEGORY_NAMES: new Map(), loadFindingDetail(id) { f.read = id; },
+    openAgentScreen(name, id) { f.opened = [name, id]; },
     markFindingChanges(changes, it) { f.marked = [changes, it.id]; },
     showFindingDetail(it, its) { f.shown.push(it); c.setFindingDetailActionsEnabled(true); c.showFindingCheck(it, its); },
-    showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options }; },
+    goOnHere(from) { f.goesOn = from; },
+    showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options, from: f.goesOn }; },
     showToast(message) { f.failed.push(message); },
   });
   c.showFindingCheck(finding, record);
@@ -125,6 +128,57 @@ test("the line says what came of it, as whom, and when", () => {
     assert.equal(f.line.button.textContent, says);
     assert.equal(f.line.button.attributes["aria-pressed"], "false");
   }
+});
+
+const steps = (more) => ({
+  sequence_id: "sequence", sequence: "Checkout", step_id: "pay", shows: [{ text: "bob" }],
+  before: [{ step_id: "visit", record_id: "a" }, { step_id: "cart", record_id: "b" }], ...more,
+});
+
+test("a finding with steps names its sequence, and a press opens it", async () => {
+  for (const [more, says, hasRetest] of [
+    [{}, "Not checked · 3 requests of Checkout", true],
+    [{ last: { ...reproduced, says: "Still there" } }, "Still there · Dec 24, 07:12 · 3 requests of Checkout", true],
+    // Nobody said what shows it.
+    [{ shows: undefined }, "3 requests of Checkout", false],
+  ]) {
+    const f = fixture({ steps: steps(more) });
+    assert.deepEqual([f.line.hidden, f.line.parentElement.hidden, f.els.findingsDetailRetest.hidden], [false, false, !hasRetest]);
+    assert.deepEqual([f.line.button.textContent, f.line.button.title], [says, "Open the sequence"]);
+    assert.equal(f.line.button.attributes["aria-pressed"], undefined);
+    await f.c.compareFindingCheck();
+    assert.deepEqual([f.opened, f.sent], [["sequence", "sequence"], []]);
+  }
+});
+
+test("Retest of steps asks first where one of them can change something", async () => {
+  const f = fixture({ steps: steps() });
+  const asks = "POST can change something each time it is sent:\n1. POST https://shop.example.com/visit\n2. GET https://shop.example.com/pay\n";
+  const lists = (asks, listed) => ({ refused: `${asks}Confirm that it goes out once more.`, listed, status: 422 });
+  f.answers["/api/findings/finding/retest"] = lists(asks, "a1");
+  await f.press();
+  assert.deepEqual(f.sent, ["POST /api/findings/finding/retest?session_id=session-a"]);
+  assert.deepEqual([f.dialog.message, f.failed], [`${asks}\nEach goes out once.`, []]);
+  assert.equal(f.els.findingsDetailRetest.disabled, false);
+  // WebKit took the focus from it while it was off, and the window gives back what it finds.
+  assert.equal(f.dialog.from, f.els.findingsDetailRetest);
+
+  // Somebody saved the sequence while the person read that.
+  const now = asks.replace("GET", "DELETE");
+  f.answers["/api/findings/finding/retest"] = lists(now, "b2");
+  await f.dialog.confirm();
+  assert.equal(f.sent[1], "POST /api/findings/finding/retest?once=true&steps=a1&session_id=session-a");
+  assert.deepEqual([f.dialog.message, f.failed], [`${now}\nEach goes out once.`, []]);
+
+  f.answers["/api/findings/finding/retest"] = { ...reproduced, says: "Not shown now (403)" };
+  await f.dialog.confirm();
+  assert.equal(f.sent[2], "POST /api/findings/finding/retest?once=true&steps=b2&session_id=session-a");
+  assert.equal(f.line.button.textContent, "Not shown now (403) · Dec 24, 07:12 · 3 requests of Checkout");
+
+  // Any other refusal is said as it is.
+  f.answers["/api/findings/finding/retest"] = { refused: "The sequence “Checkout” of this finding is gone." };
+  await f.press();
+  assert.deepEqual(f.failed, ["The sequence “Checkout” of this finding is gone."]);
 });
 
 test("the line names the control, which Retest sends too", () => {

@@ -29,6 +29,18 @@ test("the arrow keys walk the items of an open menu, round its ends", () => {
   assert.deepEqual(fixture(["Copy", "Send"])("ArrowUp"), ["Send", true]);
 });
 
+// In Access they went to the next answer behind the menu, which stayed about the one before.
+test("Left and Right do nothing behind an open menu", () => {
+  for (const key of ["ArrowLeft", "ArrowRight"]) {
+    const press = fixture(["Copy", "Send"]);
+    assert.deepEqual(press(key), [undefined, true]);
+    press("ArrowDown");
+    assert.deepEqual(press(key), ["Copy", true]);
+    assert.deepEqual(press(key, { target: inField }), ["Copy", false]);
+    assert.deepEqual(fixture(["Copy"], false)(key), [undefined, false]);
+  }
+});
+
 test("they stay with the list, a field and a chord otherwise", () => {
   assert.deepEqual(fixture(["Copy"], false)("ArrowDown"), [undefined, false]);
   assert.deepEqual(fixture(["Copy"])("ArrowDown", { target: inField }), [undefined, false]);

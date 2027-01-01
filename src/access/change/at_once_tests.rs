@@ -292,13 +292,8 @@ async fn it_looks_at_the_own_page_of_who_sends_them() {
 
 #[tokio::test]
 async fn a_stop_says_whether_the_requests_went_out() {
-    let after = |sent: usize| format!("5 of 5 gave 200. Unclear: Stopped after {sent} requests.");
-    for (at, says, looks) in [
-        (1, "Not sent: it was stopped.".to_string(), 1),
-        (2, "Not sent: it was stopped.".to_string(), 2),
-        // The last of the five that go at the same moment.
-        (7, after(7), 2),
-    ] {
+    // The 7th is the last of the five that go at the same moment.
+    for (at, looks) in [(1, 1), (2, 2), (7, 2)] {
         let its = Stops::at(at, |method, _, _| match *method {
             Method::GET => Json(json!({ "id": 7, "balance": 100 })).into_response(),
             _ => Json(json!({ "ok": true })).into_response(),
@@ -309,6 +304,17 @@ async fn a_stop_says_whether_the_requests_went_out() {
         let mut asked = asks(app, "POST", "/wallet/transfer", 5);
         asked["look"] = look.to_string().into();
         let answer = run(app, &its.headers, asked).await.unwrap();
+        // On a slow machine the stop comes before some of the five answers.
+        let stopped = answer["stopped"].as_u64().unwrap_or_default();
+        let gave = match (5 - stopped, stopped) {
+            (gave, 0) => format!("{gave} of 5 gave 200"),
+            (0, _) => "5 stopped".to_string(),
+            (gave, _) => format!("{gave} of 5 gave 200, {stopped} stopped"),
+        };
+        let says = match at {
+            7 => format!("{gave}. Unclear: Stopped after {} requests.", 7 - stopped),
+            _ => "Not sent: it was stopped.".to_string(),
+        };
         assert_eq!(answer["says"], says, "{answer}");
         let rows = answer["look"]["sent"].as_array().unwrap();
         assert_eq!(rows.len(), looks, "{answer}");

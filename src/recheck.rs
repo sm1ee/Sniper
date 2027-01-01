@@ -3,16 +3,19 @@
 //! answers by the condition the finding was written with. The model never
 //! judges.
 
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Weak,
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+    },
 };
 
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -21,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     access::{
+        self,
         cache::{out_of_a_cache, shows_a_cache},
         change::is_an_error,
         inputs::{site_led_to, LOOK_AGAIN},
@@ -34,20 +38,31 @@ use crate::{
     },
     api::{
         agent_token, begin_session_proxy_operation, guard_session_write_operation,
-        resolve_session_for_optional_id, validate_runnable_editable_request, version_to_send_again,
+        resolve_read_session_for_optional_id, resolve_session_for_optional_id,
+        validate_runnable_editable_request, version_to_send_again,
     },
     model::{EditableRequest, TransactionRecord, AGENT_NOTE, REPLAY_NOTE},
     proxy::{self, SentFrom},
     scanner::{ScannerFinding, INPUTS, MAX_SCANNER_FIELD_BYTES},
+    sequence,
     session::SessionContext,
     sign_ins,
     state::AppState,
 };
 
+mod steps;
+
+use steps::Steps;
+pub use steps::{FindingSteps, StepBefore};
+
 /// How often one check sends the attack.
 const TIMES: usize = 3;
 /// How many conditions a finding can have.
 const MOST: usize = 3;
+const NO_ROW: &str = "A request of this finding is no longer in HTTP.";
+// The same for each value, or an agent could try whether it knows a hidden one.
+const NOT_SHOWN: &str = "The response of the request does not show this. A value that signs in, \
+                         such as a token, counts as not there.";
 
 /// What shows the bug in a response.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,6 +133,9 @@ pub struct Checked {
     /// None where the attack went out alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_id: Option<Uuid>,
+    /// The steps that went out before it, for a finding that needs them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +157,7 @@ impl Checked {
         control_id: Option<Uuid>,
         sign_in: Option<String>,
     ) -> Self {
-        let (result, says) = outcome(false, true, (1, 1), None, false, false);
+        let (result, says) = outcome(false, Some(true), (1, 1), None, false, false);
         Self {
             at: Utc::now(),
             result,
@@ -150,8 +168,35 @@ impl Checked {
             sign_in,
             attack_id,
             control_id,
+            before: Vec::new(),
         }
     }
+}
+
+/// Whether these say anything of a response.
+fn can_show(shows: &[Shows]) -> Result<(), String> {
+    let says_something = |it: &Shows| match it {
+        Shows::Status(_) => true,
+        Shows::Text(text) => !text.is_empty() && text.len() <= MAX_SCANNER_FIELD_BYTES,
+        Shows::Header { name, value } => {
+            !name.is_empty() && [name, value].iter().all(|it| it.len() <= 1024)
+        }
+    };
+    match (1..=MOST).contains(&shows.len()) && shows.iter().all(says_something) {
+        true => Ok(()),
+        false => Err("Say in one to three ways what shows the bug.".into()),
+    }
+}
+
+/// The saved sign-in that a request came with.
+fn carried(state: &AppState, record: &TransactionRecord) -> Option<String> {
+    let place = sign_ins::place_of(record).ok()?;
+    state.sign_ins.carried(&record.request.headers, &place)
+}
+
+/// Whether a request changes nothing, however often it is sent.
+fn is_safe(method: &str) -> bool {
+    Method::from_bytes(method.as_bytes()).is_ok_and(|method| method.is_safe())
 }
 
 impl FindingCheck {
@@ -168,18 +213,16 @@ impl FindingCheck {
         let (control_id, shows) = match (control_id, shows) {
             (None, None) => return Ok(None),
             (Some(control_id), Some(shows)) => (control_id, shows),
+            (None, Some(_)) => {
+                return Err(
+                    "No Sequence has sent this request behind another one, so say with a control \
+                     request what shows the bug, or neither."
+                        .into(),
+                )
+            }
             _ => return Err("Give a control request and what shows the bug, or neither.".into()),
         };
-        let says_something = |it: &Shows| match it {
-            Shows::Status(_) => true,
-            Shows::Text(text) => !text.is_empty() && text.len() <= MAX_SCANNER_FIELD_BYTES,
-            Shows::Header { name, value } => {
-                !name.is_empty() && [name, value].iter().all(|it| it.len() <= 1024)
-            }
-        };
-        if !(1..=MOST).contains(&shows.len()) || !shows.iter().all(says_something) {
-            return Err("Say in one to three ways what shows the bug.".into());
-        }
+        can_show(&shows)?;
         let control = session.store.get(control_id).await;
         let control = control.ok_or("HTTP does not have the control request.")?;
         // It goes out by the button of the person, so it must not lead to a
@@ -195,12 +238,7 @@ impl FindingCheck {
             can_go.map_err(|why| format!("#{} cannot be sent again: {why}", record.sequence))?;
         }
         if !holds(state, session, &shows, attack).await {
-            // The same for each value, or an agent could try whether it knows a hidden one.
-            return Err(
-                "The response of the request does not show this. A value that signs in, such as \
-                 a token, counts as not there."
-                    .into(),
-            );
+            return Err(NOT_SHOWN.into());
         }
         if holds(state, session, &shows, &control).await {
             return Err("The control request gives the same.".into());
@@ -216,33 +254,16 @@ impl FindingCheck {
         control: &TransactionRecord,
         shows: Vec<Shows>,
     ) -> Self {
-        let carried = |record: &TransactionRecord| {
-            let place = sign_ins::place_of(record).ok()?;
-            state.sign_ins.carried(&record.request.headers, &place)
-        };
         Self {
             control_id: control.id,
             control: acts::line(&control.editable_request(), None),
             signed_id: None,
             shows,
             leads_to: None,
-            sign_in: carried(attack),
-            control_sign_in: carried(control),
+            sign_in: carried(state, attack),
+            control_sign_in: carried(state, control),
             was_there: false,
             last: None,
-        }
-    }
-
-    /// Whether a response shows the bug.
-    async fn is_shown_by(
-        &self,
-        state: &AppState,
-        session: &SessionContext,
-        record: &TransactionRecord,
-    ) -> bool {
-        match &self.leads_to {
-            Some(_) => site_led_to(record) == self.leads_to,
-            None => holds(state, session, &self.shows, record).await,
         }
     }
 
@@ -315,6 +336,16 @@ pub(crate) struct Going {
 }
 
 impl Going {
+    fn as_it_was(record: &TransactionRecord) -> Self {
+        Self {
+            request: record.editable_request(),
+            source: record.id,
+            http_version: version_to_send_again(record.http_version.as_deref()),
+            asks_password: asks_password(record),
+            sign_in: None,
+        }
+    }
+
     async fn of(
         state: &AppState,
         session: &SessionContext,
@@ -323,7 +354,7 @@ impl Going {
         of_its_token: bool,
     ) -> Result<Self, String> {
         let record = session.store.get(id).await;
-        let record = record.ok_or("A request of this finding is no longer in HTTP.")?;
+        let record = record.ok_or(NO_ROW)?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
         let sign_ins = &state.sign_ins;
@@ -369,6 +400,8 @@ pub(crate) struct Plan {
     /// The cookie that a browser does not send with the attack, as HTTP says now.
     /// It goes out without it.
     held: Option<String>,
+    /// The Sequence that goes out in place of the attack, for a finding that has one.
+    pub(crate) steps: Option<Steps>,
 }
 
 impl Plan {
@@ -379,6 +412,21 @@ impl Plan {
     ) -> Result<Self, String> {
         let finding = session.scanner.get(finding).await;
         let finding = finding.ok_or("There is no such finding.")?;
+        if let Some(steps) = &finding.steps {
+            let was = session.store.get(finding.record_id).await.ok_or(NO_ROW)?;
+            return Ok(Self {
+                steps: Some(Steps::of(session, steps, &was).await?),
+                // By this one an answer is read. What goes out is the step.
+                attack: Going::as_it_was(&was),
+                held: None,
+                signed: None,
+                times: 1,
+                control: None,
+                was: Some(was),
+                control_was: None,
+                finding,
+            });
+        }
         let check = finding.check.as_ref();
         // Such as a call of the server, which no answer shows.
         let why = match finding.category == INPUTS {
@@ -404,8 +452,7 @@ impl Plan {
             true => other_site::without_held(session, &mut attack.request).await,
             false => None,
         };
-        let method = Method::from_bytes(attack.request.method.as_bytes());
-        let (times, control) = match method.is_ok_and(|method| method.is_safe()) {
+        let (times, control) = match is_safe(&attack.request.method) {
             true => {
                 let control = going(check.control_id, check.control_sign_in.as_ref());
                 (TIMES, Some(control.await?))
@@ -418,13 +465,10 @@ impl Plan {
                 Some(going(id, check.sign_in.as_ref()).await?)
             }
             // With the same token, and no newer one: the attack has no newer one.
-            Some(id) => session.store.get(id).await.map(|was| Going {
-                request: was.editable_request(),
-                source: was.id,
-                http_version: version_to_send_again(was.http_version.as_deref()),
-                asks_password: asks_password(&was),
-                sign_in: None,
-            }),
+            Some(id) => {
+                let was = session.store.get(id).await;
+                was.map(|was| Going::as_it_was(&was))
+            }
             None => None,
         };
         Ok(Self {
@@ -436,7 +480,30 @@ impl Plan {
             was,
             control_was,
             finding,
+            steps: None,
         })
+    }
+
+    /// All of it has to be in an answer that shows the bug.
+    fn shows(&self) -> &[Shows] {
+        let (check, steps) = (&self.finding.check, &self.finding.steps);
+        let steps = steps.as_ref().map(|it| &it.shows);
+        let shows = steps.or(check.as_ref().map(|it| &it.shows));
+        shows.map_or(&[], |it| it)
+    }
+
+    /// Whether a response shows the bug.
+    async fn is_shown_by(
+        &self,
+        state: &AppState,
+        session: &SessionContext,
+        record: &TransactionRecord,
+    ) -> bool {
+        let leads_to = self.finding.check.as_ref().map(|it| &it.leads_to);
+        match leads_to {
+            Some(leads_to @ Some(_)) => site_led_to(record) == *leads_to,
+            _ => holds(state, session, self.shows(), record).await,
+        }
     }
 
     /// Whether its answers are read as Try as another site reads them, between two
@@ -448,6 +515,9 @@ impl Plan {
     /// The requests that go out, and whose sign-ins they get: the values can be
     /// newer by the time they do.
     pub(crate) fn reads(&self) -> serde_json::Value {
+        if let Some(steps) = &self.steps {
+            return serde_json::json!(steps.definition);
+        }
         let going = [
             Some(&self.attack),
             self.control.as_ref(),
@@ -459,13 +529,21 @@ impl Plan {
     /// Why it does not go out: the agent sends no request again that can change
     /// something, and the person once, when they have confirmed it.
     pub(crate) fn refuses(&self, by_agent: bool) -> Option<String> {
-        let method = &self.attack.request.method;
-        let rest = match by_agent {
-            true => ", so only the person sends it again.",
-            false => ". Confirm that it goes out once more.",
+        let one = self
+            .control
+            .is_none()
+            .then_some(&*self.attack.request.method);
+        let method = self.steps.as_ref().map_or(one, Steps::changes)?;
+        let rest = match (by_agent, &self.steps) {
+            (true, _) => ", so only the person sends it again.".to_string(),
+            (false, None) => ". Confirm that it goes out once more.".to_string(),
+            (false, Some(steps)) => {
+                format!(":\n{}Confirm that it goes out once more.", steps.lines())
+            }
         };
-        let changes = self.control.is_none();
-        changes.then(|| format!("{method} can change something each time it is sent{rest}"))
+        Some(format!(
+            "{method} can change something each time it is sent{rest}"
+        ))
     }
 
     /// Nobody has to sign in again for a request that was signed in as nobody.
@@ -491,8 +569,10 @@ impl Plan {
     /// Whether an answer can have what shows the bug and be another one: a status
     /// alone is that of many.
     fn is_by_chance(&self, answer: &TransactionRecord) -> bool {
-        let shows = self.finding.check.iter().flat_map(|it| &it.shows);
-        let mut shows = shows.filter(|it| !matches!(it, Shows::Status(_)));
+        let mut shows = self
+            .shows()
+            .iter()
+            .filter(|it| !matches!(it, Shows::Status(_)));
         shows.next().is_none() && !self.is_other_site() && !self.is_as(self.was.as_ref(), answer)
     }
 
@@ -533,24 +613,61 @@ fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
         && !is_an_error(was, now)
 }
 
+/// An answer that broke off has no say in what is not in it.
+fn came_whole(shows: &[Shows], is_shown: bool, record: &TransactionRecord) -> Result<(), String> {
+    let reads_body = shows.iter().any(|it| matches!(it, Shows::Text(_)));
+    match !is_shown && reads_body && is_cut(record) {
+        true => Err("The response did not come whole, which says nothing of the finding.".into()),
+        false => Ok(()),
+    }
+}
+
+/// Whether the app was asked at all, for an answer without the bug: a cache gives one
+/// the page of another for a while.
+fn not_out_of_a_cache(
+    was: Option<&TransactionRecord>,
+    now: &[&TransactionRecord],
+) -> Result<(), String> {
+    let is_a_copy = |it: &TransactionRecord| {
+        let answer = it.response.as_ref();
+        answer.is_some_and(|it| shows_a_cache(it).1)
+    };
+    let can_be_one = |it: &TransactionRecord| {
+        it.response
+            .as_ref()
+            .is_some_and(|it| out_of_a_cache(it).is_some())
+    };
+    let which = match () {
+        _ if was.is_some_and(is_a_copy) => "The captured answer came",
+        _ if now.iter().all(|it| is_a_copy(it)) => "Each answer came",
+        _ if now.iter().all(|it| can_be_one(it)) => "Each answer can come",
+        _ => return Ok(()),
+    };
+    Err(format!(
+        "{which} out of a cache, so one without the bug says nothing of the finding."
+    ))
+}
+
 /// `answer` is what the last one to the attack was: 403 can be the repair, and a
-/// token of the request that has run out.
+/// token of the request that has run out. `can_be_gone` is None for what goes out
+/// once with no control, where another answer is all that can be said.
 fn outcome(
     first: bool,
-    can_be_gone: bool,
+    can_be_gone: Option<bool>,
     (reproduced, sent): (usize, usize),
     answer: Option<String>,
     control: bool,
     signed_out: bool,
 ) -> (Outcome, String) {
     let count = format!("{reproduced} of {sent}");
+    let answer = answer.map_or(String::new(), |answer| format!(" ({answer})"));
     match (reproduced, first) {
         (0, _) if signed_out => (Outcome::SignedOut, "Signed out".into()),
-        (0, _) if !can_be_gone => (Outcome::NotReproduced, format!("Reproduced {count}")),
-        (0, _) => {
-            let answer = answer.map_or(String::new(), |answer| format!(" ({answer})"));
-            (Outcome::Gone, format!("Gone{answer}"))
-        }
+        (0, _) => match can_be_gone {
+            None => (Outcome::NotReproduced, format!("Not shown now{answer}")),
+            Some(false) => (Outcome::NotReproduced, format!("Reproduced {count}")),
+            Some(true) => (Outcome::Gone, format!("Gone{answer}")),
+        },
         _ if control => (Outcome::ControlSame, "The control gives the same".into()),
         (_, true) => (Outcome::StillThere, format!("Reproduced {count}")),
         _ if reproduced < sent => (Outcome::StillThere, format!("Still there, {count}")),
@@ -603,12 +720,8 @@ async fn check(
                 sent.await
             };
             let record = sent.map_err(|error| error.to_string())?;
-            let shows = known.is_shown_by(&state, &session, &record).await;
-            let reads_body = known.shows.iter().any(|it| matches!(it, Shows::Text(_)));
-            if !shows && reads_body && is_cut(&record) {
-                let why = "The response did not come whole, which says nothing of the finding.";
-                return Err(why.to_string());
-            }
+            let shows = plan.is_shown_by(&state, &session, &record).await;
+            came_whole(&known.shows, shows, &record)?;
             Ok((record, shows))
         }
     };
@@ -697,33 +810,15 @@ async fn check(
     let (result, mut says) = outcome(
         first,
         // Before any check, the captured response has shown it.
-        known.was_there || known.last.is_none() && !first,
+        Some(known.was_there || known.last.is_none() && !first),
         (reproduced, plan.times),
         answer,
         control.as_ref().is_some_and(|(_, shows)| *shows),
         signed_out,
     );
-    // It gives one the page of another for a while, and the app was not asked then.
-    let is_a_copy = |it: &TransactionRecord| {
-        let answer = it.response.as_ref();
-        answer.is_some_and(|it| shows_a_cache(it).1)
-    };
-    let can_be_one = |it: &TransactionRecord| {
-        it.response
-            .as_ref()
-            .is_some_and(|it| out_of_a_cache(it).is_some())
-    };
-    let mut now = answers.iter().map(|(it, _)| &**it);
-    let which = match result {
-        Outcome::Gone if plan.was.as_ref().is_some_and(is_a_copy) => "The captured answer came",
-        Outcome::Gone if now.clone().all(is_a_copy) => "Each answer came",
-        Outcome::Gone if now.all(can_be_one) => "Each answer can come",
-        _ => "",
-    };
-    if !which.is_empty() {
-        return Err(format!(
-            "{which} out of a cache, so one without the bug says nothing of the finding."
-        ));
+    if result == Outcome::Gone {
+        let now: Vec<_> = answers.iter().map(|(it, _)| &**it).collect();
+        not_out_of_a_cache(plan.was.as_ref(), &now)?;
     }
     let place = plan.was.as_ref().map(sign_ins::place_of);
     let went_as = (result, &plan.attack.sign_in, place);
@@ -752,11 +847,14 @@ async fn check(
         sign_in: plan.attack.sign_in.clone(),
         attack_id,
         control_id: control.map(|(record, _)| record.id),
+        before: Vec::new(),
     })
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/findings/:id/retest", post(retest))
+    Router::new()
+        .route("/api/findings/:id/retest", post(retest))
+        .route("/api/findings/steps", get(steps::of_a_row))
 }
 
 #[derive(Deserialize)]
@@ -767,7 +865,14 @@ struct Retest {
     /// out once more.
     #[serde(default)]
     once: bool,
+    /// The steps that the window has shown them, by `STEPS_HEADER`. `sniper-cli` leaves
+    /// it out, and has those that are saved now.
+    #[serde(default)]
+    steps: Option<String>,
 }
+
+/// Which steps a refusal lists. They can be saved anew while the person reads it.
+const STEPS_HEADER: &str = "x-sniper-steps";
 
 async fn retest(
     State(state): State<Arc<AppState>>,
@@ -807,9 +912,8 @@ async fn retested(
     let plan = Plan::of(state, &session, id).await.map_err(not_sent)?;
     is_as_allowed(allowed, || plan.reads()).map_err(not_sent)?;
     // What is hidden since then would make each bug look repaired.
-    let known = plan.finding.check.as_ref().expect("a plan has a check");
     let is_shown = match &plan.was {
-        Some(captured) => known.is_shown_by(state, &session, captured).await,
+        Some(captured) => plan.is_shown_by(state, &session, captured).await,
         None => false,
     };
     if !is_shown {
@@ -817,19 +921,36 @@ async fn retested(
                    Nothing was sent.";
         return Err(not_sent(why.to_string()));
     }
-    let confirmed = agent.is_none() && query.once;
+    let mut listed = DefaultHasher::new();
+    plan.reads().to_string().hash(&mut listed);
+    let listed = format!("{:x}", listed.finish());
+    let are_the_same = query.steps.is_none_or(|it| it == listed);
+    let confirmed = agent.is_none() && query.once && are_the_same;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
-        return Err(not_sent(why));
+        let refused = not_sent(why);
+        // An agent could try by it what is hidden from it in them.
+        return Err(match agent {
+            None => ([(STEPS_HEADER, listed)], refused).into_response(),
+            Some(_) => refused,
+        });
     }
     // It outlives its caller, as a run of a sequence does: a request that the
     // server has got would otherwise be written down nowhere, and be sent again.
     let waits = Arc::new(());
     let caller = Arc::downgrade(&waits);
+    let going = access::Going::begin(state, headers)?;
     let state = state.clone();
     let checked = tokio::spawn(async move {
         let agent = agent.as_ref().map(|(token, name)| (&**token, *name));
-        let checked = check(&state, &session, &plan, agent, &caller);
-        let checked = checked.await.map_err(refuse)?;
+        let checked = match &plan.steps {
+            Some(its) => {
+                let (token, waits) = (agent.map(|(token, _)| token), caller);
+                let caller = sequence::Caller { waits, going };
+                steps::check(&state, &session, &plan, its, token, caller).await
+            }
+            None => check(&state, &session, &plan, agent, &caller).await,
+        };
+        let checked = checked.map_err(refuse)?;
         // A move of the proxy holds the session until its work has ended.
         drop(session_owner);
         let _operation_guard = guard_session_write_operation(&state, &session, false).await?;

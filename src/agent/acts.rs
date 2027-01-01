@@ -837,7 +837,7 @@ pub(crate) fn line(request: &EditableRequest, target: Option<&RequestTargetOverr
 
 /// An attack and a sequence read the address of a request from its `Host`, if
 /// that names a server.
-fn as_run(request: &EditableRequest) -> EditableRequest {
+pub(crate) fn as_run(request: &EditableRequest) -> EditableRequest {
     let mut request = request.clone();
     let mut headers = request.headers.iter();
     let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"));
@@ -922,7 +922,7 @@ async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Res
     Ok(act)
 }
 
-fn step_line(at: usize, step: &SequenceStep) -> String {
+pub(crate) fn step_line(at: usize, step: &SequenceStep) -> String {
     let request = as_run(&step.request);
     format!("{}. {}", at + 1, line(&request, step.target.as_ref()))
 }
@@ -1055,6 +1055,19 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
     if let Some(why) = plan.refuses(true) {
         return Err(why);
     }
+    let title = short(plan.finding.title_now(), 80);
+    let asks = |count: usize| {
+        let requests = if count == 1 { "request" } else { "requests" };
+        format!("Send {count} {requests} to check “{title}”?")
+    };
+    if let Some(steps) = &plan.steps {
+        let mut act = sequence(state, session, &steps.definition).await?;
+        act.title = asks(steps.definition.steps.len());
+        act.button = "Send";
+        act.done = format!("Checked the finding “{title}”");
+        act.record_id = Some(plan.finding.record_id);
+        return Ok(act.on("findings"));
+    }
     // Often the two are one request, and only who sends it is different.
     let whom = |it: &Going| match &it.sign_in {
         Some(name) => format!(", as {name}"),
@@ -1083,10 +1096,8 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
         }
         sends.extend(Destination::all(request, None));
     }
-    let title = short(plan.finding.title_now(), 80);
-    let count: usize = all().map(|(_, times, _)| times).sum();
     let mut act = Act::asks(
-        format!("Send {count} requests to check “{title}”?"),
+        asks(all().map(|(_, times, _)| times).sum()),
         "Send",
         format!("Checked the finding “{title}”"),
     )
