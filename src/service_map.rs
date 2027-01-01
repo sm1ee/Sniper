@@ -899,6 +899,12 @@ pub(crate) fn project_record_for_catalog(
     let (base, path) = request_target(record)?;
     let origin = base.origin().ascii_serialization();
     let host = base.host_str()?.trim_matches(['[', ']']).to_string();
+    // What a script of a Replace rule replied is no word of the site.
+    let replied = |note: &String| note.starts_with(crate::model::REPLIED_NOTE);
+    let (status, response) = match record.notes.iter().any(replied) {
+        true => (None, None),
+        false => (record.status, record.response.as_ref()),
+    };
     let mut row = ServiceMapRow {
         scope_host: record.host.clone(),
         evidence_id: id,
@@ -911,10 +917,8 @@ pub(crate) fn project_record_for_catalog(
         scheme: base.scheme().into(),
         port: base.port_or_known_default()?,
         path,
-        status: record.status,
-        content_type: record
-            .response
-            .as_ref()
+        status,
+        content_type: response
             .and_then(|m| m.content_type.as_deref())
             .and_then(mime),
         is_websocket: false,
@@ -954,13 +958,7 @@ pub(crate) fn project_record_for_catalog(
             &raw_path[..end]
         ));
     }
-    if record
-        .response
-        .as_ref()
-        .and_then(|m| m.content_type.as_ref())
-        .is_some()
-        && row.content_type.is_none()
-    {
+    if response.and_then(|m| m.content_type.as_ref()).is_some() && row.content_type.is_none() {
         row.omitted.push("unsupported_content_type".into());
     }
     let mut request_header_bytes = 0usize;
@@ -1052,7 +1050,7 @@ pub(crate) fn project_record_for_catalog(
             }
         }
     }
-    let Some(response) = &record.response else {
+    let Some(response) = response else {
         row.metadata_complete = row.omitted.is_empty();
         return Some(row);
     };
@@ -3962,6 +3960,25 @@ mod tests {
         assert!(!serde_json::to_string(&result).unwrap().contains("SENTINEL"));
         // Existing legacy extraction still recognizes only the leading Server product.
         assert_eq!(result.origins[0].technology_clues.len(), 2);
+    }
+
+    // The person wrote it: the site never had the request.
+    #[test]
+    fn what_a_script_replied_says_nothing_of_the_site() {
+        let mut row = record("/mock");
+        row.response.as_mut().unwrap().headers = headers(&[
+            ("Content-Type", "text/html"),
+            ("Server", "Apache/2.4.1"),
+            ("Location", "https://example.com/next"),
+        ]);
+        let of_the_site = project_record(&row, "a".into()).unwrap();
+        assert!(!of_the_site.technology_observations.unwrap().is_empty());
+        row.notes = vec![format!("{}: Mock", crate::model::REPLIED_NOTE)];
+        let replied = project_record(&row, "a".into()).unwrap();
+        assert!(replied.technology_observations.unwrap().is_empty());
+        assert!(replied.technology_clues.is_empty() && replied.redirect.is_none());
+        assert_eq!((replied.status, replied.content_type), (None, None));
+        assert_eq!(replied.path, "/mock");
     }
 
     #[tokio::test]
