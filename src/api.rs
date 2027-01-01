@@ -49,7 +49,9 @@ use crate::{
     event_log::{count_of, EventLevel, EventLogEntry},
     fuzzer::{self, FuzzerAttackPayload},
     history_selection::{host_counts, selection_token, HistorySelection},
-    match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
+    match_replace::{
+        self, MatchReplaceRule, MatchReplaceRulesPayload, MatchReplaceStore, UsedIn, WholeResponse,
+    },
     model::{
         places_in, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
         RequestTargetOverride,
@@ -660,6 +662,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/match-replace",
             get(list_match_replace_rules).post(update_match_replace_rules),
         )
+        .route("/api/match-replace/test", post(test_match_replace_rule))
         .route("/api/findings", get(list_findings).post(add_finding))
         .route("/api/findings/count", get(count_findings))
         .route("/api/findings/:id", get(get_finding))
@@ -3278,6 +3281,28 @@ fn validate_extraction_rule(
     Ok(())
 }
 
+/// The code of each script runs once, as it will with its first message: what is
+/// wrong with it is said now. One that is off runs too, or it could not be
+/// switched on.
+async fn validate_scripts(rules: &[MatchReplaceRule]) -> std::result::Result<(), String> {
+    for (at, rule) in rules.iter().enumerate() {
+        if rule.script.is_some() {
+            let script = crate::script::Script::default();
+            let checked = script.engine(&rule.replace).await.map(|_| ());
+            checked.map_err(|why| format!("Replace rule {}: {why}", rule_name(at, rule)))?;
+        }
+    }
+    Ok(())
+}
+
+/// The editor asks for no description, and names a rule by its number.
+fn rule_name(at: usize, rule: &MatchReplaceRule) -> String {
+    match rule.description.trim() {
+        "" => (at + 1).to_string(),
+        description => description.to_string(),
+    }
+}
+
 fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Result<(), String> {
     let mut annotation_note_bytes = 0usize;
     for rule in rules {
@@ -3312,6 +3337,13 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
             "Replace cannot contain more than {MAX_MATCH_REPLACE_RULES} rules"
         ));
     }
+    let scripts = (rules.iter()).filter(|rule| rule.script.is_some() && rule.is_enabled());
+    if scripts.count() > match_replace::MAX_SCRIPTS_ON {
+        return Err(format!(
+            "No more than {} scripts can be on in a session",
+            match_replace::MAX_SCRIPTS_ON
+        ));
+    }
     for (at, rule) in rules.iter().enumerate() {
         validate_text_field(
             "Replace rule description",
@@ -3334,16 +3366,18 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
         ] {
             validate_text_field(label, value, MAX_MATCH_REPLACE_FIELD_BYTES)?;
         }
+        if rule.used_in.as_ref().is_some_and(Vec::is_empty) {
+            let name = rule_name(at, rule);
+            return Err(format!(
+                "Replace rule {name} is used nowhere: used_in needs at least one place"
+            ));
+        }
         if rule.regex && !rule.search.is_empty() {
             RegexBuilder::new(&rule.search)
                 .case_insensitive(!rule.case_sensitive)
                 .build()
                 .map_err(|error| {
-                    // The editor asks for no description, and names a rule by its number.
-                    let name = match rule.description.trim() {
-                        "" => (at + 1).to_string(),
-                        description => description.to_string(),
-                    };
+                    let name = rule_name(at, rule);
                     format!("Replace rule {name} has invalid regex: {error}")
                 })?;
         }
@@ -6721,6 +6755,9 @@ async fn update_match_replace_rules(
     if let Err(error) = validate_match_replace_rules(&payload.rules) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
+    if let Err(error) = validate_scripts(&payload.rules).await {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     let _operation_guard = ok_or_return!(
         guard_session_write_operation(
             &state,
@@ -6770,6 +6807,146 @@ async fn update_match_replace_rules(
         return response;
     }
     Json(rules).into_response()
+}
+
+#[derive(Deserialize)]
+struct MatchReplaceTest {
+    session_id: Option<Uuid>,
+    /// It runs whether it is on or off, saved or not.
+    rule: MatchReplaceRule,
+    /// A row of HTTP by its ID or its number.
+    request: serde_json::Value,
+    /// Left out, the rule is asked as if it were used everywhere.
+    place: Option<UsedIn>,
+}
+
+#[derive(Serialize)]
+struct BeforeAfter<T> {
+    before: T,
+    after: T,
+}
+
+#[derive(Serialize)]
+struct MatchReplaceTested {
+    request: BeforeAfter<EditableRequest>,
+    /// None where the row has no answer, and for a request that is dropped.
+    /// What a script replies has nothing before it.
+    response: Option<BeforeAfter<Option<EditableResponse>>>,
+    answered: Option<&'static str>,
+    /// What a script wrote with `console.log`, by lines.
+    output: Vec<String>,
+    error: Option<String>,
+}
+
+/// Runs one rule on a captured request and its answer, as they were before any
+/// rule. A script runs in an engine of its own. Nothing is sent, and nothing changes.
+async fn test_match_replace_rule(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<MatchReplaceTest>,
+) -> Response {
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, payload.session_id).await);
+    let mut rule = payload.rule;
+    match &mut rule.annotation_only_enabled {
+        Some(on) => *on = true,
+        None => rule.enabled = true,
+    }
+    if payload.place.is_none() {
+        rule.used_in = None;
+    }
+    if let Err(error) = validate_match_replace_rules(std::slice::from_ref(&rule)) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    let named = match payload.request.as_str() {
+        Some(id) => id.to_string(),
+        None => payload.request.to_string(),
+    };
+    let row = match crate::access::named(&session, &named).await {
+        Ok(id) => session.store.get(id).await,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    let Some(row) = row.filter(|row| matches!(row.kind, crate::model::TrafficKind::Http)) else {
+        let why = "HTTP has no such request, or it is a tunnel, which no rule changes.";
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    };
+    Json(test_rule(rule, row, payload.place).await).into_response()
+}
+
+async fn test_rule(
+    rule: MatchReplaceRule,
+    mut row: crate::model::TransactionRecord,
+    place: Option<UsedIn>,
+) -> MatchReplaceTested {
+    // As they came, before a rule or an edit changed them.
+    row.request = row.original_request.take().unwrap_or(row.request);
+    row.method = row.original_method.take().unwrap_or(row.method);
+    row.path = row.original_path.take().unwrap_or(row.path);
+    row.response = row.original_response.take().or(row.response);
+    row.status = row.original_status.or(row.status);
+
+    let before = row.editable_request();
+    let used = place.unwrap_or(UsedIn::Proxy);
+    let store = MatchReplaceStore::from_rules(vec![rule]);
+    let rules = store.applying_to(used, &before.host, &before.path).await;
+    let not_for_it = (rules.is_empty())
+        .then(|| "The rule is not for this request: its host, its path or where it is used".into());
+    let applied = match_replace::apply_to_request(before.clone(), rules.clone()).await;
+    let (asked, _) = match_replace::as_a_script_reads_it(&applied.request);
+    let mut tested = MatchReplaceTested {
+        request: BeforeAfter {
+            before,
+            after: applied.request,
+        },
+        response: None,
+        answered: None,
+        output: Vec::new(),
+        error: not_for_it,
+    };
+    let mut ran = applied.annotations.scripts;
+    let as_shown = |status: StatusCode, headers: &HeaderMap, body: &[u8]| {
+        Some(EditableResponse::from_status_headers_body(
+            status.as_u16(),
+            headers,
+            body,
+        ))
+    };
+    if let Some(answer) = applied.answer {
+        if matches!(used, UsedIn::Fuzzer | UsedIn::Checks) {
+            tested.error = Some(answer.is_no_answer());
+        }
+        tested.answered = Some(answer.reply.as_ref().map_or("drop", |_| "reply"));
+        tested.response = answer.reply.map(|reply| BeforeAfter {
+            before: None,
+            after: as_shown(reply.status, &reply.headers, &reply.body),
+        });
+    } else if let Some(came) = &row.response {
+        let status = (row.status).and_then(|status| StatusCode::from_u16(status).ok());
+        let status = status.unwrap_or_default();
+        let headers = match_replace::header_map(crate::model::header_records_from_message(came));
+        let body = bytes::Bytes::from(came.body_bytes());
+        let before = as_shown(status, &headers, &body);
+        let method = &tested.request.after.method;
+        let whole = WholeResponse {
+            status,
+            headers,
+            body,
+            is_whole: !came.preview_truncated,
+            request: Some(asked),
+            is_bodyless: &|status| proxy::response_must_not_include_body(status, method),
+        };
+        let applied = match_replace::apply_to_response(whole, rules).await;
+        ran.extend(applied.annotations.scripts);
+        let status = applied.status.unwrap_or(status);
+        tested.response = Some(BeforeAfter {
+            before,
+            after: as_shown(status, &applied.headers, &applied.body),
+        });
+    }
+    for run in ran {
+        tested.output.extend(run.output.lines().map(str::to_string));
+        tested.error = tested.error.or(run.error);
+    }
+    tested
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

@@ -1305,7 +1305,7 @@ fn header_records_for_decoded_body(
     }
 }
 
-fn header_records_from_message(message: &MessageRecord) -> Vec<HeaderRecord> {
+pub(crate) fn header_records_from_message(message: &MessageRecord) -> Vec<HeaderRecord> {
     if message.content_decoded {
         sanitize_decoded_body_headers(message.headers.clone())
     } else {

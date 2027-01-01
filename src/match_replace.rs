@@ -265,19 +265,26 @@ impl MatchReplaceRule {
         };
         let name = self.script_name();
         let ran = script.run(&self.replace, request, response).await?;
-        let of_a_row = |text: String| script::cut(&text, MAX_SCRIPT_NOTE_BYTES).to_string();
-        if !ran.output.is_empty() {
-            let output = format!("{name} wrote at the {stage}: {}", ran.output);
-            annotations.notes.push(of_a_row(output));
-        }
-        let why = match ran.done {
-            Ok(done) => return Some(done),
-            Err(why) => why,
+        let (done, error) = match ran.done {
+            Ok(done) => (Some(done), None),
+            Err(why) => (None, Some(why)),
         };
-        let failed = format!("Replace rule failed on the {stage}: {name}: {why}");
-        annotations.notes.push(of_a_row(failed));
-        annotations.failed.push(name.to_string());
-        None
+        let wrote = (!ran.output.is_empty())
+            .then(|| format!("{name} wrote at the {stage}: {}", ran.output));
+        let failed = (error.as_ref())
+            .map(|why| format!("Replace rule failed on the {stage}: {name}: {why}"));
+        for note in wrote.iter().chain(&failed) {
+            let note = script::cut(note, MAX_SCRIPT_NOTE_BYTES);
+            annotations.notes.push(note.to_string());
+        }
+        if wrote.or(failed).is_some() {
+            annotations.scripts.push(ScriptRun {
+                rule: name.to_string(),
+                output: ran.output,
+                error,
+            });
+        }
+        done
     }
 
     /// A rule for header names with nothing to find adds the header written as
@@ -313,6 +320,18 @@ impl MatchReplaceRule {
             || self.annotation_color.is_some()
     }
 
+    /// A script has nothing to find and no target: the rules that find would
+    /// take it for one of them.
+    fn normalize_script(&mut self) {
+        if self.script.is_some() {
+            self.target = MatchReplaceTarget::Any;
+            self.search.clear();
+            self.regex = false;
+            self.enabled = self.is_enabled();
+            self.annotation_only_enabled = None;
+        }
+    }
+
     pub(crate) fn normalize_restored_activation(&mut self) {
         if self.enabled && self.annotation_only_enabled.is_some() {
             self.enabled = false;
@@ -325,9 +344,15 @@ impl MatchReplaceRule {
 pub struct RuleAnnotations {
     pub notes: Vec<String>,
     pub color: Option<String>,
-    /// The scripts that failed, by their names: all that the event log says, for
-    /// an error can have a part of the message in it.
-    pub failed: Vec<String>,
+    pub scripts: Vec<ScriptRun>,
+}
+
+/// What came of a script that failed or wrote something.
+#[derive(Clone, Debug)]
+pub struct ScriptRun {
+    pub rule: String,
+    pub output: String,
+    pub error: Option<String>,
 }
 
 impl RuleAnnotations {
@@ -338,7 +363,7 @@ impl RuleAnnotations {
             }
         }
         self.color = later.color.or(self.color.take());
-        self.failed.extend(later.failed);
+        self.scripts.extend(later.scripts);
     }
 }
 
@@ -683,6 +708,7 @@ pub fn sanitize_match_replace_rules(rules: Vec<MatchReplaceRule>) -> Vec<MatchRe
         .into_iter()
         .map(|mut rule| {
             rule.normalize_restored_activation();
+            rule.normalize_script();
             rule
         })
         .filter(valid_restored_match_replace_rule)
@@ -771,7 +797,8 @@ pub(crate) async fn apply_to_request(
             continue;
         };
         if rule.is_enabled() {
-            run_on_request(rule, script, &mut all).await;
+            // In a box, or each request without a script has room for one.
+            Box::pin(run_on_request(rule, script, &mut all)).await;
         }
         if all.answer.is_some() {
             break;
@@ -945,11 +972,8 @@ pub(crate) async fn scripts_for_responses(rules: &[MatchReplaceRule]) -> Vec<&st
     let mut names = Vec::new();
     for rule in rules.iter().filter(|rule| rule.is_enabled()) {
         let Some(script) = &rule.script else { continue };
-        if script
-            .engine(&rule.replace)
-            .await
-            .is_ok_and(|it| it.on_response)
-        {
+        let engine = Box::pin(script.engine(&rule.replace)).await;
+        if engine.is_ok_and(|it| it.on_response) {
             names.push(rule.script_name());
         }
     }
@@ -966,6 +990,8 @@ pub(crate) struct WholeResponse<'a> {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Bytes,
+    /// Whether all of the body is there: a script reads no part of one.
+    pub is_whole: bool,
     /// What was sent for it, as a script gets it.
     pub request: Option<script::Request>,
     /// Whether an answer with this status has no body.
@@ -981,6 +1007,7 @@ pub(crate) async fn apply_to_response(
         mut status,
         headers,
         body,
+        is_whole,
         request,
         is_bodyless,
     } = response;
@@ -1012,7 +1039,10 @@ pub(crate) async fn apply_to_response(
         let Some(request) = request.as_ref().filter(|_| rule.is_enabled()) else {
             continue;
         };
-        run_on_response(rule, script, request, status, &mut all).await;
+        Box::pin(run_on_response(
+            rule, script, request, status, is_whole, &mut all,
+        ))
+        .await;
         status = all.status.unwrap_or(status);
         if is_bodyless(status) {
             all.body.clear();
@@ -1027,6 +1057,7 @@ async fn run_on_response(
     script: &Script,
     request: &script::Request,
     status: StatusCode,
+    is_whole: bool,
     all: &mut AppliedResponse,
 ) {
     let content_type = all.headers.get(http::header::CONTENT_TYPE);
@@ -1036,7 +1067,10 @@ async fn run_on_response(
     let came = header_records(all.headers.clone());
     let opened = decode_content_encoding(&all.headers, &all.body).map(Bytes::from);
     let was_opened = opened.is_some();
-    let read = Ok(opened.unwrap_or_else(|| all.body.clone()));
+    let read = match is_whole {
+        true => Ok(opened.unwrap_or_else(|| all.body.clone())),
+        false => Err(PARTLY_THERE),
+    };
     let response = script::Response {
         status: status.as_u16(),
         headers: came.clone(),
@@ -2464,7 +2498,9 @@ mod tests {
         assert_eq!(notes[0], "Sign wrote at the request: at 1");
         let why = "Replace rule failed on the request: Sign: line 3: SyntaxError: ";
         assert!(notes[1].starts_with(why), "{notes:?}");
-        assert_eq!(applied.annotations.failed, ["Sign"]);
+        let run = &applied.annotations.scripts[0];
+        assert_eq!((&*run.rule, &*run.output), ("Sign", "at 1"));
+        assert!(run.error.as_ref().unwrap().starts_with("line 3: "));
 
         let applied = apply_to_request(post(&[], b"{}"), vec![failing]).await;
         assert_eq!(applied.request.path, "/x");
@@ -2488,6 +2524,7 @@ mod tests {
                 status: StatusCode::from_u16(status).unwrap(),
                 headers: headers.clone(),
                 body: body.into(),
+                is_whole: true,
                 request: Some(asked.clone()),
                 is_bodyless: &|status| status == StatusCode::NOT_MODIFIED,
             };

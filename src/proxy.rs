@@ -960,7 +960,7 @@ pub(crate) async fn send_replay_at_once(
                 && answered.answer.reply.is_some() =>
         {
             let (_, mut record) = answered.into_reply(&state, started_at, started, None);
-            store_sent_record(&state, &session, &mut record).await;
+            Box::pin(store_sent_record(&state, &session, &mut record)).await;
             return Ok(record);
         }
         Err(answered) => {
@@ -4273,7 +4273,7 @@ fn response_must_not_include_content_length(status: StatusCode) -> bool {
         || status == StatusCode::RESET_CONTENT
 }
 
-fn response_must_not_include_body(status: StatusCode, request_method: &str) -> bool {
+pub(crate) fn response_must_not_include_body(status: StatusCode, request_method: &str) -> bool {
     request_method.eq_ignore_ascii_case("HEAD")
         || status.is_informational()
         || status == StatusCode::NO_CONTENT
@@ -6370,9 +6370,8 @@ async fn forward_http_request(
                 Err(answered) => {
                     let version = Some(request_http_version);
                     let given = answered.or_original(intercept_original);
-                    return given
-                        .to_client(&state, &session, started_at, started, version)
-                        .await;
+                    let answer = given.to_client(&state, &session, started_at, started, version);
+                    return Box::pin(answer).await;
                 }
             }
         }
@@ -6746,9 +6745,8 @@ async fn forward_websocket_request(
             Err(answered) => {
                 let version = Some(request_http_version);
                 let given = answered.or_original(ws_intercept_original);
-                return given
-                    .to_client(&state, &session, started_at, started, version)
-                    .await;
+                let answer = given.to_client(&state, &session, started_at, started, version);
+                return Box::pin(answer).await;
             }
         };
     let mut original_request_capture = ws_intercept_original.or(match_replace_original);
@@ -10067,6 +10065,7 @@ async fn finish_buffered_http_exchange(
                 status,
                 headers: response_headers,
                 body: response_bytes,
+                is_whole: cut.is_none(),
                 request: asked,
                 is_bodyless: &|status| response_must_not_include_body(status, method.as_str()),
             };
@@ -10077,7 +10076,7 @@ async fn finish_buffered_http_exchange(
             log_rules(
                 &session,
                 &applied_response.notes,
-                &applied_response.annotations.failed,
+                &applied_response.annotations.scripts,
             )
             .await;
             notes.extend(applied_response.notes.clone());
@@ -10144,10 +10143,18 @@ fn intercept_request_original(before: &EditableRequest, preview_bytes: usize) ->
 
 /// Says in the event log which rules ran on a message, and which scripts
 /// failed. Not why: that can have a part of the message in it, and is in its row.
-async fn log_rules(session: &SessionContext, applied: &[String], failed: &[String]) {
+async fn log_rules(
+    session: &SessionContext,
+    applied: &[String],
+    scripts: &[match_replace::ScriptRun],
+) {
+    let failed: Vec<_> = (scripts.iter())
+        .filter(|script| script.error.is_some())
+        .map(|script| script.rule.clone())
+        .collect();
     for (level, title, rules) in [
         (EventLevel::Info, "Rules applied", applied),
-        (EventLevel::Warn, "Script failed", failed),
+        (EventLevel::Warn, "Script failed", &failed),
     ] {
         if !rules.is_empty() {
             let rules = rules.join(" | ");
@@ -10278,7 +10285,7 @@ async fn apply_request_match_replace(
     log_rules(
         session,
         &applied_request.notes,
-        &applied_request.annotations.failed,
+        &applied_request.annotations.scripts,
     )
     .await;
     let original_capture = if !applied_request.traffic_changed {
